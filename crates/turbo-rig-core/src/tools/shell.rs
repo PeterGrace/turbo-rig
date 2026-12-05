@@ -514,6 +514,21 @@ fn signalled(pid: Pid, signal: Signal) -> bool {
     }
 }
 
+fn wait_for_owned_leader(
+    timeout: Duration,
+    mut check: impl FnMut() -> rustix::io::Result<bool>,
+) -> bool {
+    let started = Instant::now();
+    loop {
+        match check() {
+            Ok(_) => return true,
+            Err(rustix::io::Errno::CHILD) => return false,
+            Err(_) if started.elapsed() >= timeout => return false,
+            Err(_) => thread::park_timeout(TICK.min(timeout.saturating_sub(started.elapsed()))),
+        }
+    }
+}
+
 fn exited(pid: Pid) -> rustix::io::Result<bool> {
     waitid(
         WaitId::Pid(pid),
@@ -623,7 +638,7 @@ fn run_after_validation(
         }
     }
     // Only signal after waitid confirms that the leader is still our unreaped child.
-    if exited(pid).is_err() {
+    if !wait_for_owned_leader(REAP_GRACE, || exited(pid)) {
         result.status = Status::CleanupUncertain;
         result.stdout.finish();
         result.stderr.finish();
@@ -657,7 +672,7 @@ fn run_after_validation(
             ),
         );
     }
-    cleanup_ok &= exited(pid).is_ok() && signalled(pid, Signal::KILL);
+    cleanup_ok &= wait_for_owned_leader(REAP_GRACE, || exited(pid)) && signalled(pid, Signal::KILL);
     let reap_start = Instant::now();
     loop {
         if pipes_ready && !read_pipes(&mut stdout, &mut stderr, &mut result) {
@@ -863,6 +878,26 @@ mod tests {
         let value = result.value();
         assert_eq!(value["status"], "spawn_failed");
         assert!(serde_json::to_vec(&value).unwrap().len() <= 128);
+    }
+
+    #[test]
+    fn ownership_confirmation_retries_transient_wait_failures_and_rejects_lost_child() {
+        let mut attempts = 0;
+        assert!(wait_for_owned_leader(Duration::from_secs(1), || {
+            attempts += 1;
+            if attempts == 1 {
+                Err(rustix::io::Errno::INTR)
+            } else {
+                Ok(false)
+            }
+        }));
+        assert_eq!(attempts, 2);
+        assert!(!wait_for_owned_leader(Duration::from_secs(1), || Err(
+            rustix::io::Errno::CHILD
+        )));
+        assert!(!wait_for_owned_leader(Duration::ZERO, || Err(
+            rustix::io::Errno::IO
+        )));
     }
 
     #[test]
