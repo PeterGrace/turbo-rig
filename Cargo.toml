@@ -28,6 +28,7 @@ thiserror = "2"
 tracing = "0.1"
 clap = { version = "4", features = ["derive"] }
 secrecy = "0.10"
+sha2 = "0.10.9"
 proptest = "1"
 tempfile = "3"
 

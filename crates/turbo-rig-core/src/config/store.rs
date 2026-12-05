@@ -1,0 +1,132 @@
+use std::sync::Mutex;
+
+use super::merge::parse;
+use super::schema::McpFile;
+use super::trust::{atomic_write, lock, read_files};
+use super::{CliOverrides, ConfigLoader, ConfigPaths, ConfigSnapshot, EnvOverrides, SettingsPatch};
+use crate::{AppError, Scope};
+
+/// Serializes scoped saves against the loaded generation and on-disk fingerprints.
+pub struct ConfigStore {
+    paths: ConfigPaths,
+    env: EnvOverrides,
+    cli: CliOverrides,
+    snapshot: Mutex<ConfigSnapshot>,
+}
+impl ConfigStore {
+    /// Create a store from an already inspected snapshot and its original overrides.
+    #[must_use]
+    pub fn new(
+        paths: ConfigPaths,
+        env: EnvOverrides,
+        cli: CliOverrides,
+        snapshot: ConfigSnapshot,
+    ) -> Self {
+        Self {
+            paths,
+            env,
+            cli,
+            snapshot: Mutex::new(snapshot),
+        }
+    }
+
+    /// Save one settings file atomically after rejecting stale generation or disk changes.
+    /// A project save does not itself approve new project contents.
+    ///
+    /// # Errors
+    /// Returns a conflict for stale input, an error for invalid patches, or an I/O error.
+    pub fn save(
+        &self,
+        scope: Scope,
+        patch: SettingsPatch,
+        expected_generation: u64,
+    ) -> Result<ConfigSnapshot, AppError> {
+        let mut current = self.snapshot.lock().map_err(|_| AppError::ConfigConflict)?;
+        super::paths::validate_external(&self.paths)?;
+        let _guard = lock(&self.paths.global)?;
+        let disk = ConfigLoader::load(&self.paths, &self.env, &self.cli)?;
+        if current.generation != expected_generation || disk.digest != current.digest {
+            return Err(AppError::ConfigConflict);
+        }
+        if scope == Scope::Project && !current.project_trusted {
+            return Err(AppError::ProjectUntrusted);
+        }
+        let next_generation = current
+            .generation
+            .checked_add(1)
+            .ok_or(AppError::ConfigConflict)?;
+        let root = match scope {
+            Scope::Global => &self.paths.global,
+            Scope::Project => &self.paths.project,
+        };
+        let mut existing = parse(&read_files(root)?)?;
+        let changes_config = patch.ui.is_some()
+            || !patch.providers.is_empty()
+            || patch.selected_model.is_some()
+            || patch.auto_model.is_some()
+            || patch.approval_mode.is_some()
+            || patch.limits.is_some();
+        let groups = usize::from(changes_config)
+            + usize::from(!patch.servers.is_empty())
+            + usize::from(patch.permissions.is_some())
+            + usize::from(patch.auto_prompt.is_some());
+        if groups != 1 {
+            return Err(AppError::InvalidConfig("save patch must address one file"));
+        }
+        let (name, bytes) = if changes_config {
+            if patch.ui.is_some() {
+                existing.ui = patch.ui;
+            }
+            existing.providers.extend(patch.providers);
+            if patch.selected_model.is_some() {
+                existing.selected_model = patch.selected_model;
+            }
+            if patch.auto_model.is_some() {
+                existing.auto_model = patch.auto_model;
+            }
+            if patch.approval_mode.is_some() {
+                existing.approval_mode = patch.approval_mode;
+            }
+            if let Some(limits) = patch.limits {
+                existing.limits.get_or_insert_default().merge(limits);
+            }
+            let bytes = toml::to_string_pretty(&existing)
+                .map_err(|_| AppError::InvalidConfig("config.toml"))?
+                .into_bytes();
+            ("config.toml", bytes)
+        } else if !patch.servers.is_empty() {
+            existing.servers.extend(patch.servers);
+            let bytes = serde_json::to_vec_pretty(&McpFile {
+                servers: existing.servers,
+            })
+            .map_err(|_| AppError::InvalidConfig("mcp.json"))?;
+            ("mcp.json", bytes)
+        } else if let Some(permissions) = patch.permissions {
+            (
+                "permissions.toml",
+                toml::to_string_pretty(&permissions)
+                    .map_err(|_| AppError::InvalidConfig("permissions.toml"))?
+                    .into_bytes(),
+            )
+        } else {
+            (
+                "prompts/auto-approval.md",
+                patch.auto_prompt.unwrap_or_default().into_bytes(),
+            )
+        };
+        let mut candidate = read_files(root)?;
+        if let Some((_, value)) = candidate.iter_mut().find(|(file, _)| *file == name) {
+            *value = Some(bytes.clone());
+        }
+        parse(&candidate)?;
+        let rechecked = ConfigLoader::load(&self.paths, &self.env, &self.cli)?;
+        if rechecked.digest != current.digest {
+            return Err(AppError::ConfigConflict);
+        }
+        atomic_write(&root.join(name), &bytes)?;
+        let mut next = ConfigLoader::load(&self.paths, &self.env, &self.cli)?;
+        next.generation = next_generation;
+        *current = next.clone();
+        Ok(next)
+    }
+}

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-/// Startup options; configuration loading is implemented in a later task.
+/// Startup options.
 #[derive(Clone, Debug, Parser)]
 #[command(version, about = "Native terminal coding harness")]
 pub struct Cli {
@@ -12,7 +12,7 @@ pub struct Cli {
     /// Global configuration directory.
     #[arg(long)]
     pub config_dir: Option<PathBuf>,
-    /// Validate configuration (not yet implemented).
+    /// Validate configuration without network access.
     #[arg(long)]
     pub check_config: bool,
 }
