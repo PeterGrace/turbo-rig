@@ -351,9 +351,16 @@ test_watchdog_builtin_flock_activity_survives_custom_patterns() {
     expect_start "$work/ex-builtin-flock" "lock wait"
     printf '\nAGENTIC_WATCHDOG_ACTIVITY_PATTERN="^no-match$"\nAGENTIC_WATCHDOG_GATE_PATTERN="^no-match$"\n' >>"$AGENTIC_CONFIG"
     mkdir -p "$fx/bin"; cp "$BASH" "$fx/bin/flock"
-    start_busy "$work/ex-builtin-flock" "$fx/bin/flock" -c 'sleep 30 & wait'
+    start_busy "$work/ex-builtin-flock" bash -c 'exec -a fixture "$1" -c "sleep 30 & wait"' _ "$fx/bin/flock"
+    [ "$(cat "/proc/${fake_pids[0]}/comm" 2>/dev/null)" = flock ] || die "flock fixture not alive"
+    local args
+    args=$(ps -o args= -p "${fake_pids[0]}")
+    [[ ! "$args" =~ (^|[\ /])flock([[:space:]]|$) ]] || die "flock arguments also match the gate pattern"
     expect_watchdog 3000
     want_rc 0
+    kill "${fake_pids[0]}"; wait "${fake_pids[0]}" 2>/dev/null || true
+    expect_watchdog 3000
+    want_rc 3
 }
 
 test_watchdog_default_log_path_is_language_neutral() {
@@ -385,8 +392,12 @@ test_watchdog_uses_configured_activity_names() {
     printf '\nAGENTIC_WATCHDOG_ACTIVITY_PATTERN="^example-worker$"\n' >>"$AGENTIC_CONFIG"
     mkdir -p "$fx/bin"; cp "$BASH" "$fx/bin/example-worker"
     start_busy "$work/ex-custom-process" "$fx/bin/example-worker" -c 'sleep 30 & wait'
+    [ "$(cat "/proc/${fake_pids[0]}/comm" 2>/dev/null)" = example-worker ] || die "worker fixture not alive"
     expect_watchdog 3000
     want_rc 0
+    kill "${fake_pids[0]}"; wait "${fake_pids[0]}" 2>/dev/null || true
+    expect_watchdog 3000
+    want_rc 3
 }
 
 # --- merge-reviewed.sh ---
@@ -2854,6 +2865,7 @@ start_busy() {
     (cd "$1" && shift && exec "$@") >/dev/null 2>&1 &
     fake_pids+=("$!")
     sleep 0.3
+    [ "$(readlink "/proc/${fake_pids[0]}/cwd" 2>/dev/null)" = "$1" ] || die "busy fixture not alive in its worktree"
 }
 
 test_watchdog_ignores_an_agent_with_a_gate_waiting_for_the_lock() {
@@ -2872,8 +2884,12 @@ test_watchdog_ignores_an_agent_with_a_cargo_build_running() {
     mkdir -p "$fx/bin"; cp "$BASH" "$fx/bin/cargo"
     mkdir -p "$work/ex-cargo/target"
     start_busy "$work/ex-cargo/target" "$fx/bin/cargo" -c 'sleep 30 & wait'
+    [ "$(cat "/proc/${fake_pids[0]}/comm" 2>/dev/null)" = cargo ] || die "cargo fixture not alive"
     expect_watchdog 3000
     want_rc 0
+    kill "${fake_pids[0]}"; wait "${fake_pids[0]}" 2>/dev/null || true
+    expect_watchdog 3000
+    want_rc 3
 }
 
 test_watchdog_alert_leaves_out_command_lines() {
