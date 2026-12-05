@@ -63,6 +63,7 @@ struct Permit {
     invalidated: CancellationToken,
 }
 struct Pending {
+    deadline: tokio::time::Instant,
     permit: Permit,
     cancel: CancellationToken,
     reply: oneshot::Sender<Option<Permit>>,

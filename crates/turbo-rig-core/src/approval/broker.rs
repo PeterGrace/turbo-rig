@@ -178,6 +178,7 @@ impl ApprovalBroker {
                 state.pending.insert(
                     proposal.id.clone(),
                     Pending {
+                        deadline,
                         permit: permit.clone(),
                         cancel: cancel.clone(),
                         reply: tx,
@@ -300,7 +301,8 @@ impl ApprovalBroker {
     ) -> Result<(), AppError> {
         let mut state = self.inner.lock()?;
         let pending = state.pending.get(id).ok_or(AppError::InvalidProposal)?;
-        if pending.cancel.is_cancelled()
+        if Instant::now() >= pending.deadline
+            || pending.cancel.is_cancelled()
             || pending.reply.is_closed()
             || self.inner.valid_permit(&state, &pending.permit).is_err()
         {
@@ -328,10 +330,7 @@ impl ApprovalBroker {
             None
         };
         let scope = if persistent {
-            Some(
-                self.inner
-                    .persist(&mut state, &permit.proposal.identity, action)?,
-            )
+            Some(self.inner.persist(&mut state, id, &permit, action)?)
         } else {
             None
         };

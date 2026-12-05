@@ -178,6 +178,16 @@ impl ConfigStore {
         patch: SettingsPatch,
         expected_generation: u64,
     ) -> Result<ConfigSnapshot, AppError> {
+        self.save_authorized(scope, patch, expected_generation, || Ok(()))
+    }
+
+    pub(crate) fn save_authorized(
+        &self,
+        scope: Scope,
+        patch: SettingsPatch,
+        expected_generation: u64,
+        authorize: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<ConfigSnapshot, AppError> {
         let mut current = self.snapshot.lock().map_err(|_| AppError::ConfigConflict)?;
         super::paths::validate_external(&self.paths)?;
         let _guard = lock(&self.paths.global)?;
@@ -267,6 +277,8 @@ impl ConfigStore {
         if rechecked.digest != current.digest {
             return Err(AppError::ConfigConflict);
         }
+        // The save commits authorization here: no async wait follows before writes begin.
+        authorize()?;
         if let Some(previous) = previous {
             let backup_root = match scope {
                 Scope::Global => self.paths.global.join("backups").join("global"),

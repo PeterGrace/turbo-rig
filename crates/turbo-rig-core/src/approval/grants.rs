@@ -1,4 +1,5 @@
-use super::{ApprovalAction, Inner, State, ToolIdentity};
+use super::{ApprovalAction, Inner, Permit, State, ToolIdentity};
+use crate::CallId;
 use crate::config::{Grant, Permissions, SettingsPatch};
 use crate::{AppError, Scope};
 
@@ -18,9 +19,11 @@ impl Inner {
     pub(super) fn persist(
         &self,
         state: &mut State,
-        identity: &ToolIdentity,
+        id: &CallId,
+        permit: &Permit,
         action: ApprovalAction,
     ) -> Result<Scope, AppError> {
+        let identity = &permit.proposal.identity;
         let scope = match action {
             ApprovalAction::AllowTool(s)
             | ApprovalAction::AllowSource(s)
@@ -47,13 +50,27 @@ impl Inner {
             }
             _ => return Err(AppError::InvalidProposal),
         }
-        state.snapshot = self.store.save(
+        let authorize = || {
+            let pending = state.pending.get(id).ok_or(AppError::InvalidProposal)?;
+            if tokio::time::Instant::now() >= pending.deadline
+                || pending.cancel.is_cancelled()
+                || pending.reply.is_closed()
+                || pending.permit.revision != permit.revision
+                || pending.permit.proposal != permit.proposal
+                || self.valid_permit(state, &pending.permit).is_err()
+            {
+                return Err(AppError::InvalidProposal);
+            }
+            Ok(())
+        };
+        state.snapshot = self.store.save_authorized(
             scope,
             SettingsPatch {
                 permissions: Some(permissions),
                 ..Default::default()
             },
             state.snapshot.generation,
+            authorize,
         )?;
         // Project saves intentionally suspend trust. A separate full-digest review is required.
         Ok(scope)

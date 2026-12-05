@@ -20,6 +20,7 @@ Distilled from okf_mcp's workflow incidents and reviews; implementation-specific
 - **Untrusted files can be unbounded or block before validation.** Open without following symlinks or blocking on special files, validate the opened descriptor, and cap actual bytes read; regress device symlinks, FIFOs and growing inputs safely.
 
 - **A regression test must detect the regression.** Run it without the fix where practical, then restore the fix and rerun. Ensure build caches see the restored content; a stale binary is not verification.
+- **A timer cannot enforce itself while its waiter is unpolled.** Store the absolute deadline with pending authority and recheck it at the side-effect commit boundary, including after blocking preparation; use a paused clock and an unpolled waiter to regress expiry.
 - **Synchronize races; do not guess delays.** Force the interleaving with barriers, held resources or observable conditions; bound every wait and release on assertion failure. Start a deadline when the operation it bounds begins. Assert only ordering the system guarantees.
 - **Test-owned fake processes need test-owned lifetimes.** Release them with a fixture signal or file, not a short sleep that expires before a loaded test reaches its assertion.
 - **Process fixtures must survive utility variations.** Multicall executables may not work when copied under another name, and a writer may enlarge its pipe enough to finish. Exercise actual process names and size blocked input beyond the host pipe limit; regress both behaviors.
