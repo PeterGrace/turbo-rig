@@ -11,9 +11,7 @@ use std::{
 
 use rustix::{
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
-    process::{
-        Pid, Signal, WaitId, WaitIdOptions, kill_process_group, test_kill_process_group, waitid,
-    },
+    process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid},
 };
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -501,12 +499,60 @@ fn nonblocking(fd: &impl AsFd) -> rustix::io::Result<()> {
     fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)
 }
 
-fn group_terminated(pid: Pid) -> bool {
-    matches!(test_kill_process_group(pid), Err(rustix::io::Errno::SRCH))
+fn wait_for_group_quiescence(timeout: Duration, mut quiet: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    loop {
+        if quiet() {
+            return true;
+        }
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        thread::park_timeout(TICK.min(timeout.saturating_sub(start.elapsed())));
+    }
 }
 
-fn group_cleanup_confirmed(signal_succeeded: bool, pid: Pid) -> bool {
-    signal_succeeded && group_terminated(pid)
+// The unreaped leader reserves the PGID. A zombie cannot execute, but kill(0)
+// still sees it, so inspect members rather than treating it as live.
+fn group_quiescent(pid: Pid) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for (index, entry) in entries.enumerate() {
+        if index >= 65_536 {
+            return false;
+        }
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let stat = match std::fs::read_to_string(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
+        let Some((_, tail)) = stat.rsplit_once(") ") else {
+            return false;
+        };
+        let mut fields = tail.split_whitespace();
+        let Some(state) = fields.next() else {
+            return false;
+        };
+        let _parent = fields.next();
+        let Some(group) = fields.next().and_then(|field| field.parse::<i32>().ok()) else {
+            return false;
+        };
+        if group == pid.as_raw_pid() && state != "Z" && state != "X" {
+            return false;
+        }
+    }
+    true
 }
 
 fn signalled(pid: Pid, signal: Signal) -> bool {
@@ -660,6 +706,9 @@ fn run_after_validation(
         );
     }
     cleanup_ok &= exited(pid).is_ok() && signalled(pid, Signal::KILL);
+    // KILL delivery is asynchronous. Confirm quiescence before reaping the
+    // leader, while its PID still pins the group identity.
+    cleanup_ok &= wait_for_group_quiescence(REAP_GRACE, || group_quiescent(pid));
     let reap_start = Instant::now();
     loop {
         if pipes_ready && !read_pipes(&mut stdout, &mut stderr, &mut result) {
@@ -699,9 +748,7 @@ fn run_after_validation(
             }
         }
     }
-    // After reaping the leader its numeric PGID can be reused; probe once without
-    // waiting or signalling a potentially unrelated future process group.
-    if !group_cleanup_confirmed(cleanup_ok, pid) {
+    if !cleanup_ok {
         result.status = Status::CleanupUncertain;
     }
     if stdout.is_some() {
@@ -867,6 +914,19 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_confirmation_waits_for_the_owned_group_boundary() {
+        let probes = std::cell::Cell::new(0);
+        let confirmed = wait_for_group_quiescence(Duration::from_secs(1), || {
+            let count = probes.get();
+            probes.set(count + 1);
+            count >= 2
+        });
+        assert!(confirmed);
+        assert_eq!(probes.get(), 3);
+        assert!(!wait_for_group_quiescence(Duration::ZERO, || false));
+    }
+
+    #[test]
     fn group_cleanup_requires_observed_termination() {
         if std::env::var_os("TURBO_RIG_CLEANUP_FIXTURE").is_none() {
             let status = Command::new(std::env::current_exe().unwrap())
@@ -896,13 +956,12 @@ mod tests {
         let mut child = Cleanup(child);
         let pid = Pid::from_raw(i32::try_from(child.0.id()).unwrap()).unwrap();
         assert!(
-            !group_cleanup_confirmed(true, pid),
+            !group_quiescent(pid),
             "successful signalling does not prove termination"
         );
         kill_process_group(pid, Signal::KILL).unwrap();
         child.0.wait().unwrap();
-        assert!(group_cleanup_confirmed(true, pid));
-        assert!(!group_cleanup_confirmed(false, pid));
+        assert!(group_quiescent(pid));
     }
 
     #[test]

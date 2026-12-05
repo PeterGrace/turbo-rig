@@ -88,6 +88,127 @@ fn add_ignore_file(
     parse_ignore(fd, match_root, limit).map(Some)
 }
 
+struct GitMetadata {
+    git: OwnedFd,
+    common: OwnedFd,
+}
+
+fn optional_file(parent: impl AsFd, name: &str) -> Result<Option<OwnedFd>, ()> {
+    use rustix::fs::{Mode, OFlags, openat};
+    match openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+fn optional_directory(parent: impl AsFd, name: &str) -> Result<Option<OwnedFd>, ()> {
+    use rustix::fs::{Mode, OFlags, openat};
+    match openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+// Resolve gitdir/commondir relative to the already-open directory, never through symlinks.
+fn open_relative_directory(base: impl AsFd, path: &Path) -> Result<OwnedFd, ()> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use std::path::Component;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut fd = if path.is_absolute() {
+        openat(rustix::fs::CWD, "/", flags, Mode::empty()).map_err(|_| ())?
+    } else {
+        openat(base, ".", flags, Mode::empty()).map_err(|_| ())?
+    };
+    for part in path.components() {
+        let name = match part {
+            Component::RootDir | Component::CurDir => continue,
+            Component::ParentDir => std::ffi::OsStr::new(".."),
+            Component::Normal(name) => name,
+            Component::Prefix(_) => return Err(()),
+        };
+        let before =
+            rustix::fs::statat(&fd, Path::new(name), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|_| ())?;
+        let next = openat(&fd, Path::new(name), flags, Mode::empty()).map_err(|_| ())?;
+        let after = rustix::fs::fstat(&next).map_err(|_| ())?;
+        if before.st_dev != after.st_dev || before.st_ino != after.st_ino {
+            return Err(());
+        }
+        fd = next;
+    }
+    Ok(fd)
+}
+
+fn git_metadata(dir: impl AsFd, limit: usize) -> Result<Option<GitMetadata>, ()> {
+    use rustix::fs::{AtFlags, FileType, statat};
+    let stat = match statat(&dir, ".git", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let git = match FileType::from_raw_mode(stat.st_mode) {
+        FileType::Directory => open_child(&dir, std::ffi::OsStr::new(".git"), true)?,
+        FileType::RegularFile => {
+            let marker = open_child(&dir, std::ffi::OsStr::new(".git"), false)?;
+            let opened = rustix::fs::fstat(&marker).map_err(|_| ())?;
+            if opened.st_dev != stat.st_dev || opened.st_ino != stat.st_ino {
+                return Err(());
+            }
+            let text = read_open_file(marker, limit)?;
+            let target = text
+                .strip_prefix("gitdir: ")
+                .ok_or(())?
+                .trim_end_matches(['\n', '\r']);
+            if target.is_empty() || target.contains(['\n', '\r']) {
+                return Err(());
+            }
+            open_relative_directory(&dir, Path::new(target))?
+        }
+        _ => return Err(()),
+    };
+    if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+        let opened = rustix::fs::fstat(&git).map_err(|_| ())?;
+        if opened.st_dev != stat.st_dev || opened.st_ino != stat.st_ino {
+            return Err(());
+        }
+    }
+    let common = if let Some(file) = optional_file(&git, "commondir")? {
+        let text = read_open_file(file, limit)?;
+        let target = text.trim_end_matches(['\n', '\r']);
+        if target.is_empty() || target.contains(['\n', '\r']) {
+            return Err(());
+        }
+        open_relative_directory(&git, Path::new(target))?
+    } else {
+        git.try_clone().map_err(|_| ())?
+    };
+    Ok(Some(GitMetadata { git, common }))
+}
+
+fn read_repo_config(git: &GitMetadata, limit: usize, value: &mut Option<String>) -> Result<(), ()> {
+    if let Some(file) = optional_file(&git.common, "config")? {
+        config_excludes(&read_open_file(file, limit)?, value)?;
+    }
+    // Worktree config is only meaningful with an extension flag; reject it until
+    // that precedence is supported instead of silently ignoring an override.
+    if optional_file(&git.git, "config.worktree")?.is_some() {
+        return Err(());
+    }
+    Ok(())
+}
+
 impl IgnoreRules {
     fn push(&mut self, dir: impl AsFd, path: &Path, limit: usize) -> Result<(), ()> {
         if let Some(rule) = add_ignore_file(&dir, std::ffi::OsStr::new(".ignore"), path, limit)? {
@@ -97,29 +218,12 @@ impl IgnoreRules {
         {
             self.gitignores.push(rule);
         }
-        match open_child(&dir, std::ffi::OsStr::new(".git"), true) {
-            Ok(git) => match open_child(&git, std::ffi::OsStr::new("info"), true) {
-                Ok(info) => {
-                    if let Some(rule) =
-                        add_ignore_file(&info, std::ffi::OsStr::new("exclude"), path, limit)?
-                    {
-                        self.excludes.push(rule);
-                    }
-                }
-                Err(()) => {
-                    let stat =
-                        rustix::fs::statat(&git, "info", rustix::fs::AtFlags::SYMLINK_NOFOLLOW);
-                    if !stat.is_err_and(|err| err == rustix::io::Errno::NOENT) {
-                        return Err(());
-                    }
-                }
-            },
-            Err(()) => {
-                let stat = rustix::fs::statat(&dir, ".git", rustix::fs::AtFlags::SYMLINK_NOFOLLOW);
-                if !stat.is_err_and(|err| err == rustix::io::Errno::NOENT) {
-                    return Err(());
-                }
-            }
+        if let Some(git) = git_metadata(&dir, limit)?
+            && let Some(info) = optional_directory(&git.common, "info")?
+            && let Some(rule) =
+                add_ignore_file(&info, std::ffi::OsStr::new("exclude"), path, limit)?
+        {
+            self.excludes.push(rule);
         }
         Ok(())
     }
@@ -206,7 +310,10 @@ fn config_excludes(text: &str, value: &mut Option<String>) -> Result<(), ()> {
             }
             let section = section.trim();
             let name = section.split([' ', '\t', '.']).next().ok_or(())?;
-            if name.eq_ignore_ascii_case("include") || name.eq_ignore_ascii_case("includeif") {
+            if name.eq_ignore_ascii_case("include")
+                || name.eq_ignore_ascii_case("includeif")
+                || name.eq_ignore_ascii_case("extensions")
+            {
                 return Err(());
             }
             core = section.eq_ignore_ascii_case("core");
@@ -293,6 +400,7 @@ struct SearchState<'a> {
     limits: &'a Limits,
     cancel: &'a CancellationToken,
     after_enumeration: &'a mut dyn FnMut(&Path),
+    repository: Option<(u64, u64)>,
     glob: Option<&'a globset::GlobMatcher>,
     regex: Option<&'a regex::Regex>,
     key: &'a str,
@@ -310,6 +418,13 @@ impl SearchState<'_> {
         if relative.components().count() > 128 {
             self.truncated = true;
             return Ok(());
+        }
+        if let Some(git) = git_metadata(&dir, self.limits.file_read_bytes)? {
+            let stat = rustix::fs::fstat(&git.common).map_err(|_| ())?;
+            if self.repository != Some((stat.st_dev, stat.st_ino)) {
+                // A nested repository has independent configuration and ignore rules.
+                return Err(());
+            }
         }
         let sizes = (
             rules.ignores.len(),
@@ -582,6 +697,9 @@ fn execute_with_hooks(
         || (home.is_none() && std::env::var_os("GIT_CONFIG_GLOBAL").is_none())
         || std::env::var_os("GIT_CONFIG_COUNT").is_some()
         || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some()
+        || std::env::var_os("GIT_DIR").is_some()
+        || std::env::var_os("GIT_COMMON_DIR").is_some()
+        || std::env::var_os("GIT_WORK_TREE").is_some()
         || configs.iter().any(|path| {
             read_config(
                 path,
@@ -593,6 +711,39 @@ fn execute_with_hooks(
         })
     {
         return files::bounded(json!({"error":"path_changed"}), limit);
+    }
+    // Discover the nearest repository from the pinned search root. Local config
+    // has higher precedence than system and global config.
+    let mut repository = None;
+    let mut probe = match bound_root.try_clone() {
+        Ok(fd) => fd,
+        Err(_) => return files::bounded(json!({"error":"path_changed"}), limit),
+    };
+    loop {
+        match git_metadata(&probe, limits.file_read_bytes) {
+            Ok(Some(git)) => {
+                let Ok(stat) = rustix::fs::fstat(&git.common) else {
+                    return files::bounded(json!({"error":"path_changed"}), limit);
+                };
+                if read_repo_config(&git, limits.file_read_bytes, &mut global_config).is_err() {
+                    return files::bounded(json!({"error":"path_changed"}), limit);
+                }
+                repository = Some((stat.st_dev, stat.st_ino));
+                break;
+            }
+            Ok(None) => {}
+            Err(()) => return files::bounded(json!({"error":"path_changed"}), limit),
+        }
+        let Ok(parent) = open_relative_directory(&probe, Path::new("..")) else {
+            return files::bounded(json!({"error":"path_changed"}), limit);
+        };
+        let (Ok(a), Ok(b)) = (rustix::fs::fstat(&probe), rustix::fs::fstat(&parent)) else {
+            return files::bounded(json!({"error":"path_changed"}), limit);
+        };
+        if a.st_dev == b.st_dev && a.st_ino == b.st_ino {
+            break;
+        }
+        probe = parent;
     }
     let global_path = match global_config {
         Some(value) if value == "~" => home.clone(),
@@ -681,6 +832,7 @@ fn execute_with_hooks(
         limits,
         cancel,
         after_enumeration,
+        repository,
         glob: glob.as_ref(),
         regex: regex.as_ref(),
         key,

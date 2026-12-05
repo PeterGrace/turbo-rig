@@ -356,6 +356,221 @@ async fn search_returns_deterministic_prefix_when_directory_exceeds_bound() {
     assert_eq!(value["truncated"], true);
 }
 
+fn isolated_git(root: &std::path::Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join(".fixture-config"))
+        .env("GIT_AUTHOR_NAME", "fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.com")
+        .env("GIT_COMMITTER_NAME", "fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git fixture failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn assert_search_tools(f: &Fixture, root: &std::path::Path, prefix: &str, blocked: bool) {
+    let tools = BuiltinTools::register(&f.executor, root, &Limits::default()).unwrap();
+    for (name, pattern) in [("search", "needle"), ("glob", "*")] {
+        let id = format!("{prefix}-{name}");
+        let proposal = tools
+            .proposal(
+                name,
+                &id,
+                json!({"pattern":pattern}),
+                root.to_path_buf(),
+                f.broker.generation().unwrap(),
+            )
+            .unwrap();
+        let result = f
+            .executor
+            .execute(proposal, CancellationToken::new())
+            .await
+            .unwrap();
+        if blocked {
+            assert_eq!(result, ToolOutcome::Error, "{name}: {result:?}");
+            assert!(tools.drain(std::time::Duration::from_secs(3)).await);
+            let value = tools.take_result(&turbo_rig_core::CallId(id)).unwrap();
+            assert_eq!(value["error"], "path_changed", "{name}: {value}");
+        } else {
+            let ToolOutcome::Success(value) = result else {
+                panic!("{name}: {result:?}")
+            };
+            assert!(value.to_string().contains("visible.txt"), "{name}: {value}");
+            assert!(
+                !value.to_string().contains("private.txt"),
+                "{name}: {value}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn linked_worktree_search_and_glob_honor_common_excludes() {
+    if std::env::var_os("TURBO_RIG_WORKTREE_FIXTURE").is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("empty-git-config");
+        std::fs::write(&global, "").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "linked_worktree_search_and_glob_honor_common_excludes",
+                "--nocapture",
+            ])
+            .env("TURBO_RIG_WORKTREE_FIXTURE", "1")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", global)
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let f = Fixture::new(ApprovalMode::Dangerous, 64);
+    let root = &f.paths.project_root;
+    let source = f._dir.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    isolated_git(&source, &["init", "-q"]);
+    std::fs::write(source.join("visible.txt"), "needle\n").unwrap();
+    isolated_git(&source, &["add", "visible.txt"]);
+    isolated_git(&source, &["commit", "-qm", "fixture"]);
+    isolated_git(
+        &source,
+        &["worktree", "add", "-q", "--detach", root.to_str().unwrap()],
+    );
+    assert!(root.join(".git").is_file());
+    std::fs::write(source.join(".git/info/exclude"), "private.txt\n").unwrap();
+    let gitdir = std::fs::read_to_string(root.join(".git")).unwrap();
+    let gitdir = std::path::PathBuf::from(gitdir.trim().strip_prefix("gitdir: ").unwrap());
+    std::fs::create_dir_all(gitdir.join("info")).unwrap();
+    std::fs::write(gitdir.join("info/exclude"), "visible.txt\n").unwrap();
+    std::fs::write(root.join("private.txt"), "needle\n").unwrap();
+    assert_search_tools(&f, root, "linked-worktree", false).await;
+}
+
+#[tokio::test]
+async fn local_git_excludes_override_is_honored_by_search_and_glob() {
+    if std::env::var_os("TURBO_RIG_LOCAL_EXCLUDES_FIXTURE").is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.conf");
+        let ignores = dir.path().join("global-ignore");
+        std::fs::write(&ignores, "visible.txt\n").unwrap();
+        std::fs::write(
+            &global,
+            format!("[core]\n excludesFile = {}\n", ignores.display()),
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local_git_excludes_override_is_honored_by_search_and_glob",
+                "--nocapture",
+            ])
+            .env("TURBO_RIG_LOCAL_EXCLUDES_FIXTURE", "1")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", global)
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let f = Fixture::new(ApprovalMode::Dangerous, 64);
+    let root = &f.paths.project_root;
+    isolated_git(root, &["init", "-q"]);
+    let ignores = f._dir.path().join("local-ignore");
+    std::fs::write(&ignores, "private.txt\n").unwrap();
+    isolated_git(
+        root,
+        &[
+            "config",
+            "--local",
+            "core.excludesFile",
+            ignores.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(root.join("visible.txt"), "needle\n").unwrap();
+    std::fs::write(root.join("private.txt"), "needle\n").unwrap();
+    assert_search_tools(&f, root, "local-excludes", false).await;
+}
+
+#[tokio::test]
+async fn local_git_include_fails_closed_for_search_and_glob() {
+    if std::env::var_os("TURBO_RIG_LOCAL_INCLUDE_FIXTURE").is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("empty-git-config");
+        std::fs::write(&global, "").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local_git_include_fails_closed_for_search_and_glob",
+                "--nocapture",
+            ])
+            .env("TURBO_RIG_LOCAL_INCLUDE_FIXTURE", "1")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", global)
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let f = Fixture::new(ApprovalMode::Dangerous, 64);
+    let root = &f.paths.project_root;
+    isolated_git(root, &["init", "-q"]);
+    isolated_git(root, &["config", "--local", "include.path", "missing"]);
+    std::fs::write(root.join("visible.txt"), "needle\n").unwrap();
+    assert_search_tools(&f, root, "local-include", true).await;
+}
+
 #[tokio::test]
 async fn search_returns_sorted_matching_paths() {
     let f = Fixture::new(ApprovalMode::Dangerous, 64);

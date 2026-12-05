@@ -52,11 +52,34 @@ async fn wait_for(path: &Path) {
     .expect("fixture did not become ready");
 }
 
-fn running(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|s| s.rsplit_once(") ").map(|(_, tail)| !tail.starts_with('Z')))
-        .unwrap_or(false)
+struct ProcessIdentity {
+    pid: u32,
+    start_time: String,
+}
+
+impl ProcessIdentity {
+    fn capture(pid: u32) -> Self {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let (_, tail) = stat.rsplit_once(") ").unwrap();
+        let start_time = tail.split_whitespace().nth(19).unwrap().to_owned();
+        Self { pid, start_time }
+    }
+
+    fn running(&self) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", self.pid)) else {
+            return false;
+        };
+        let Some((_, tail)) = stat.rsplit_once(") ") else {
+            return true;
+        };
+        let fields: Vec<_> = tail.split_whitespace().collect();
+        fields
+            .get(19)
+            .is_some_and(|start| *start == self.start_time)
+            && fields
+                .first()
+                .is_none_or(|state| *state != "Z" && *state != "X")
+    }
 }
 
 #[tokio::test]
@@ -114,26 +137,30 @@ async fn timeout_kills_owned_descendant_but_not_unrelated_process() {
         "sh -c 'trap \"\" TERM; echo ready > child-ready; exec sleep 30' & echo $! > child; while [ ! -f child-ready ]; do :; done; wait",
         2000,
     );
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(5),
-        f.executor.execute(p, CancellationToken::new()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let job = f.start(p, CancellationToken::new());
+    wait_for(&f.paths.project_root.join("child-ready")).await;
     let pid: u32 = std::fs::read_to_string(f.paths.project_root.join("child"))
         .unwrap()
         .trim()
         .parse()
         .unwrap();
+    let descendant = ProcessIdentity::capture(pid);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), job)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let unrelated_alive = unrelated.0.try_wait().unwrap().is_none();
     assert!(unrelated_alive, "unrelated process was signalled");
-    assert!(!running(pid), "owned descendant still running");
     assert!(matches!(
         outcome,
         ToolOutcome::TimedOut | ToolOutcome::Uncertain
     ));
     assert!(tools.drain(Duration::from_secs(2)).await);
+    assert!(
+        !descendant.running(),
+        "owned descendant still running after drain"
+    );
     let value = tools
         .take_shell_result(&CallId("timeout".into()))
         .expect("timeout result retained");
@@ -179,13 +206,14 @@ async fn cancellation_after_barrier_drains_and_retains_result() {
         .trim()
         .parse()
         .unwrap();
+    let descendant = ProcessIdentity::capture(pid);
     token.cancel();
     assert_eq!(
         support::approval::outcome(job).await,
         ToolOutcome::Uncertain
     );
     assert!(tools.drain(Duration::from_secs(3)).await);
-    assert!(!running(pid), "owned descendant still running");
+    assert!(!descendant.running(), "owned descendant still running");
     let result = tools
         .take_shell_result(&CallId("cancel".into()))
         .expect("retained completion");
@@ -232,27 +260,29 @@ async fn successful_shell_cleans_owned_descendant() {
         &f,
         &tools,
         "success-child",
-        "sh -c 'trap \"\" TERM; echo ready > child-ready; exec sleep 30' & echo $! > child; while [ ! -f child-ready ]; do :; done",
+        "sh -c 'trap \"\" TERM; echo ready > child-ready; exec sleep 30' & echo $! > child; while [ ! -f release ]; do :; done",
         2000,
     );
-    let result = tokio::time::timeout(
-        Duration::from_secs(3),
-        f.executor.execute(p, CancellationToken::new()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let job = f.start(p, CancellationToken::new());
+    wait_for(&f.paths.project_root.join("child-ready")).await;
     let pid: u32 = std::fs::read_to_string(f.paths.project_root.join("child"))
         .unwrap()
         .trim()
         .parse()
+        .unwrap();
+    let descendant = ProcessIdentity::capture(pid);
+    std::fs::write(f.paths.project_root.join("release"), "").unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), job)
+        .await
+        .unwrap()
+        .unwrap()
         .unwrap();
     assert!(matches!(
         result,
         ToolOutcome::Success(_) | ToolOutcome::Uncertain
     ));
     assert!(tools.drain(Duration::from_secs(2)).await);
-    assert!(!running(pid), "owned descendant still running");
+    assert!(!descendant.running(), "owned descendant still running");
 }
 
 #[tokio::test]
