@@ -24,6 +24,9 @@ impl ApprovalBroker {
         events: mpsc::Sender<RuntimeEvent>,
         deadline: Duration,
     ) -> Result<Self, AppError> {
+        if store.approval_snapshot(&paths)? != snapshot {
+            return Err(AppError::ConfigConflict);
+        }
         snapshot.settings.limits.clone().validated()?;
         if deadline.is_zero()
             || snapshot.project_id != paths.project_id
@@ -152,6 +155,7 @@ impl ApprovalBroker {
                 proposal: proposal.clone(),
                 revision: registration.revision,
                 snapshot: state.snapshot.clone(),
+                generation_transition: None,
                 invalidated: registration.invalidated.clone(),
             };
             let settings = &state.snapshot.settings;
@@ -188,7 +192,7 @@ impl ApprovalBroker {
         let Some((permit, decision, mode, dangerous, receiver)) = prepared else {
             if safe_id {
                 self.emit(
-                    RuntimeEvent::ApprovalDecision {
+                    RuntimeEvent::ApprovalAttemptRejected {
                         id: proposal.id,
                         record: DecisionRecord::new(
                             Decision::Deny,
@@ -331,6 +335,10 @@ impl ApprovalBroker {
         } else {
             None
         };
+        if scope == Some(Scope::Global) {
+            permit.generation_transition =
+                Some((permit.proposal.config_generation, state.snapshot.generation));
+        }
         permit.snapshot = state.snapshot.clone();
         if let Some(slot) = event_slot {
             slot.send(RuntimeEvent::ApprovalMode {

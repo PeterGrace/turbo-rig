@@ -14,4 +14,5 @@
 - Removing disk revalidation made `real_disk_edit_and_read_error_invalidate_pending` fail; restoring it passed.
 - First full gate stopped at clippy's single-pattern match lint in the new test helper. Corrected to `if let`; second full gate passed all 75 tests, rustdoc, dependency policy, and release build. No flakes or test retries.
 - Existing dependency-policy exception and 15 duplicate warnings unchanged; no workflow/CI executable changes.
-- Final current-head evidence, independent audit dispositions, and PR identity belong to the PR handoff.
+- Independent audit identified ambiguous duplicate-attempt decision events and unauthenticated mutable constructor snapshots. Added failing regressions, separated attempt rejection from original-call decisions, and reload/compare authoritative store inputs at construction. Made the own-save one-generation permit transition explicit; a second intervening generation is rejected (that behavioral check already passed before the clarification).
+- Audit regression development first failed compilation for an overlapping fixture borrow; using an independently cloned executor fixed the test harness. The next run reproduced both boundary defects. Final current-head gate evidence and PR identity belong to the PR handoff.

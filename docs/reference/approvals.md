@@ -42,7 +42,7 @@ settings/trust fail closed; reload only at a safe controller boundary.
 
 Construct `ApprovalBroker::new(paths, store, snapshot, events, approval_deadline)` with the
 original store/overrides, matching project snapshot, and a bounded Tokio control sender.
-Construction emits initial mode state and fails if it cannot be queued. The deadline bounds
+Construction reloads the store's files with its original overrides and rejects mismatched paths, stale state, or tampered effective snapshots. It emits initial mode state and fails if it cannot be queued. The deadline bounds
 both the human wait and control-channel backpressure. `generation()` supplies the generation
 for a new proposal. `request` waits for a final decision; it emits intermediate Ask separately.
 An Allow return is not an executable token and cannot be passed to the executor for reuse.
@@ -59,12 +59,16 @@ not the model's tools.
 the immutable exact proposal via `broker.proposal(id)` on a transient, non-history path. It must
 show actual arguments, cwd (including outside-project access), preview, source/name, scope, and
 grant breadth, with display sanitization/redaction as needed. Events carry no proposal arguments,
-preview, endpoint, credential, or backend error text. Decision reasons are fixed strings bounded
+preview, endpoint, credential, or backend error text. `ApprovalAttemptRejected` is not a terminal
+decision for an existing call with that ID; the controller must not dismiss the original prompt
+on duplicate-attempt rejection. Decision reasons are fixed strings bounded
 to 160 characters. Proposal/outcome Debug omits sensitive content. Arbitrary user tool input
 can still contain sensitive data; do not persist raw proposals or raw backend output.
 
 `resolve` binds an action to the stored proposal, not a replacement payload. A private permit
-binds the owned input, registry revision, project, and reviewed configuration snapshot. The
+binds the owned input, registry revision, project, and reviewed configuration snapshot. Only its
+own successful Global save can authorize a one-generation transition while preserving the
+original proposal delivered to the backend; any intervening generation invalidates that permit. The
 executor rechecks disk/trust immediately before dispatch and delivers that exact proposal.
 Replacement/removal invalidates pending calls even when fingerprints are unchanged; a source
 fingerprint change also removes other old tools at that source. A persistent save invalidates

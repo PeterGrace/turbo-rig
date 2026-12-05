@@ -110,7 +110,7 @@ pub struct CliOverrides {
 }
 
 /// Loaded state and the fingerprints needed to reject stale decisions and saves.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigSnapshot {
     /// Monotonically increasing generation within a store.
     pub generation: u64,

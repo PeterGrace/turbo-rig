@@ -14,6 +14,9 @@ Distilled from okf_mcp's workflow incidents and reviews; implementation-specific
 
 ## Verification
 
+- **An attempt is not the operation it references.** Rejecting a duplicate correlation ID must not emit a terminal decision for the original pending operation. Test event ordering as well as side-effect counts.
+- **A matching digest does not authenticate a mutable snapshot.** At authorization construction boundaries, reload authoritative inputs with their original overrides and compare effective state, not only the stored digest. Regress tampered snapshots even when both collaborating objects receive the same altered data.
+
 - **Untrusted files can be unbounded or block before validation.** Open without following symlinks or blocking on special files, validate the opened descriptor, and cap actual bytes read; regress device symlinks, FIFOs and growing inputs safely.
 
 - **A regression test must detect the regression.** Run it without the fix where practical, then restore the fix and rerun. Ensure build caches see the restored content; a stale binary is not verification.

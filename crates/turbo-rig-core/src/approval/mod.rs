@@ -58,6 +58,8 @@ struct Permit {
     proposal: ToolProposal,
     revision: u64,
     snapshot: ConfigSnapshot,
+    // Only this call's successful global persistence can advance its authorization generation.
+    generation_transition: Option<(u64, u64)>,
     invalidated: CancellationToken,
 }
 struct Pending {
@@ -126,12 +128,18 @@ impl Inner {
         {
             return Err(AppError::ConfigConflict);
         }
-        self.validate(
-            state,
-            &permit.proposal,
-            Some(permit.revision),
-            permit.proposal.config_generation,
-        )
+        let expected = match permit.generation_transition {
+            None => state.snapshot.generation,
+            Some((from, to))
+                if from == permit.proposal.config_generation
+                    && from.checked_add(1) == Some(to)
+                    && to == state.snapshot.generation =>
+            {
+                from
+            }
+            Some(_) => return Err(AppError::ConfigConflict),
+        };
+        self.validate(state, &permit.proposal, Some(permit.revision), expected)
     }
 }
 

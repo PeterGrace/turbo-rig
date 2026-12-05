@@ -132,6 +132,22 @@ impl ConfigStore {
         )
     }
 
+    pub(crate) fn approval_snapshot(
+        &self,
+        paths: &ConfigPaths,
+    ) -> Result<ConfigSnapshot, AppError> {
+        if paths != &self.paths {
+            return Err(AppError::ConfigConflict);
+        }
+        let current = self.snapshot.lock().map_err(|_| AppError::ConfigConflict)?;
+        let mut loaded = ConfigLoader::load(&self.paths, &self.env, &self.cli)?;
+        loaded.generation = current.generation;
+        if loaded != *current {
+            return Err(AppError::ConfigConflict);
+        }
+        Ok(loaded)
+    }
+
     pub(crate) fn permissions(
         &self,
         scope: Scope,
