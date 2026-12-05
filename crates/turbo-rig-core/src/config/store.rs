@@ -132,6 +132,25 @@ impl ConfigStore {
         )
     }
 
+    pub(crate) fn permissions(
+        &self,
+        scope: Scope,
+        expected_generation: u64,
+    ) -> Result<super::Permissions, AppError> {
+        let current = self.snapshot.lock().map_err(|_| AppError::ConfigConflict)?;
+        if current.generation != expected_generation || !current.revalidate(&self.paths)? {
+            return Err(AppError::ConfigConflict);
+        }
+        if scope == Scope::Project && !current.project_trusted {
+            return Err(AppError::ProjectUntrusted);
+        }
+        let root = match scope {
+            Scope::Project => &self.paths.project,
+            Scope::Global => &self.paths.global,
+        };
+        Ok(parse(&read_files(root)?)?.permissions.unwrap_or_default())
+    }
+
     /// Save one settings file atomically after rejecting stale generation or disk changes.
     /// A project save does not itself approve new project contents.
     ///

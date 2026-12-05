@@ -2,6 +2,15 @@
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AppError {
+    /// Proposal, registration, or call identity is invalid or stale.
+    #[error("tool proposal is invalid, stale, or already resolved")]
+    InvalidProposal,
+    /// Approval state or its bounded control channel is unavailable.
+    #[error("approval service unavailable; no tool was authorized")]
+    ApprovalUnavailable,
+    /// Dangerous bypass needs separate explicit confirmation.
+    #[error("dangerous bypass requires explicit confirmation")]
+    ConfirmationRequired,
     /// A configured resource bound cannot be zero.
     #[error("limit {0} must be greater than zero")]
     InvalidLimit(&'static str),
