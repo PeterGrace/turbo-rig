@@ -90,7 +90,7 @@ fn global_git_config_is_respected_in_child_process() {
     let system_ignore = dir.path().join("system-ignore");
     let global_ignore = dir.path().join("global ignore");
     std::fs::write(&system_ignore, "system-secret\n").unwrap();
-    std::fs::write(&global_ignore, "global-secret\n").unwrap();
+    std::fs::write(&global_ignore, "/global-secret\n").unwrap();
     std::fs::write(
         &system,
         format!("[core]\n excludesFile = {}\n", system_ignore.display()),

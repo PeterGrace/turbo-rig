@@ -619,13 +619,11 @@ fn execute_with_hooks(
             return files::bounded(json!({"error":"path_changed"}), limit);
         };
         match open_directory_path(parent) {
-            Ok(parent) => {
-                match add_ignore_file(&parent, name, &global_root, limits.file_read_bytes) {
-                    Ok(Some(rule)) => rule,
-                    Ok(None) => ignore::gitignore::Gitignore::empty(),
-                    Err(()) => return files::bounded(json!({"error":"path_changed"}), limit),
-                }
-            }
+            Ok(parent) => match add_ignore_file(&parent, name, root, limits.file_read_bytes) {
+                Ok(Some(rule)) => rule,
+                Ok(None) => ignore::gitignore::Gitignore::empty(),
+                Err(()) => return files::bounded(json!({"error":"path_changed"}), limit),
+            },
             Err(rustix::io::Errno::NOENT)
                 if std::fs::symlink_metadata(&path)
                     .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
