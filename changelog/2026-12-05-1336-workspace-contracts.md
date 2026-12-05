@@ -23,4 +23,5 @@ Create the initial native Rust workspace and verifiable shared boundaries withou
 
 - rmcp 3.9 and oauth2 5 require chrono, which has the unmaintained advisory RUSTSEC-2026-0543 and no fixed release. A narrow cargo-deny exception keeps all other advisory checks active; reassess on upstream upgrades.
 - The T01 scaffold temporarily permits Cargo's unused manifest-dependency lint so the declared later-task dependencies remain included in dependency-policy checks; Rust/Clippy warnings remain denied.
+- Hosted CI run 47555290862 exposed watchdog fixtures that renamed a multicall `sleep` and assumed a pipe held less than 1 MiB. Named Bash fixtures and input larger than the host pipe limit preserve the assertions across those environments; both failures were reproduced before the fix.
 - `--check-config` explicitly fails until T02 implements configuration validation; no network credentials or live service were used.

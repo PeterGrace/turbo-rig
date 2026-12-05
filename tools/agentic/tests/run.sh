@@ -350,8 +350,8 @@ test_watchdog_builtin_flock_activity_survives_custom_patterns() {
     new_fixtures; expect_wt ex-builtin-flock
     expect_start "$work/ex-builtin-flock" "lock wait"
     printf '\nAGENTIC_WATCHDOG_ACTIVITY_PATTERN="^no-match$"\nAGENTIC_WATCHDOG_GATE_PATTERN="^no-match$"\n' >>"$AGENTIC_CONFIG"
-    mkdir -p "$fx/bin"; cp "$(command -v sleep)" "$fx/bin/flock"
-    start_busy "$work/ex-builtin-flock" "$fx/bin/flock" 30
+    mkdir -p "$fx/bin"; cp "$BASH" "$fx/bin/flock"
+    start_busy "$work/ex-builtin-flock" "$fx/bin/flock" -c 'sleep 30 & wait'
     expect_watchdog 3000
     want_rc 0
 }
@@ -372,8 +372,9 @@ test_watchdog_defaults_do_not_count_cargo_as_activity() {
     new_fixtures; expect_wt ex-neutral
     expect_start "$work/ex-neutral" "no language defaults"
     printf '\nunset AGENTIC_WATCHDOG_ACTIVITY_PATTERN AGENTIC_WATCHDOG_GATE_PATTERN AGENTIC_WATCHDOG_TEST_PATTERN\n' >>"$AGENTIC_CONFIG"
-    mkdir -p "$fx/bin"; cp "$(command -v sleep)" "$fx/bin/cargo"
-    start_busy "$work/ex-neutral" "$fx/bin/cargo" 30
+    mkdir -p "$fx/bin"; cp "$BASH" "$fx/bin/cargo"
+    start_busy "$work/ex-neutral" "$fx/bin/cargo" -c 'sleep 30 & wait'
+    [ "$(cat "/proc/${fake_pids[0]}/comm" 2>/dev/null)" = cargo ] || die "cargo fixture not alive"
     expect_watchdog 3000
     want_rc 3
 }
@@ -382,8 +383,8 @@ test_watchdog_uses_configured_activity_names() {
     new_fixtures; expect_wt ex-custom-process
     expect_start "$work/ex-custom-process" "custom process"
     printf '\nAGENTIC_WATCHDOG_ACTIVITY_PATTERN="^example-worker$"\n' >>"$AGENTIC_CONFIG"
-    mkdir -p "$fx/bin"; cp "$(command -v sleep)" "$fx/bin/example-worker"
-    start_busy "$work/ex-custom-process" "$fx/bin/example-worker" 30
+    mkdir -p "$fx/bin"; cp "$BASH" "$fx/bin/example-worker"
+    start_busy "$work/ex-custom-process" "$fx/bin/example-worker" -c 'sleep 30 & wait'
     expect_watchdog 3000
     want_rc 0
 }
@@ -1920,9 +1921,12 @@ test_watchdog_ignores_a_sleep_and_a_cat_on_a_file() {
     fake_pids+=("$!")
     # A cat whose stdin is a regular file: fd 0 is not a pipe or socket. It must
     # still be alive during the scan, or the test proves nothing (a cat on an
-    # empty file exits at once). A 1 MiB file and a stdout pipe nobody reads
-    # keep it blocked in a write, and a SIGSTOP holds it in state T.
-    head -c 1048576 /dev/zero >"$work/regular-input"
+    # empty file exits at once). Exceed the host's maximum unprivileged pipe
+    # capacity: uutils cat can grow the pipe to 1 MiB before finishing a write.
+    # SIGSTOP then holds it in state T.
+    local pipe_max
+    read -r pipe_max </proc/sys/fs/pipe-max-size
+    head -c "$((pipe_max + 65536))" /dev/zero >"$work/regular-input"
     (cd "$work/wt" && exec cat < "$work/regular-input" > >(sleep 20)) >/dev/null 2>&1 &
     local file_cat=$!
     fake_pids+=("$file_cat")
@@ -2843,6 +2847,7 @@ test_watchdog_counts_a_checkout_of_an_old_commit_as_activity() {
 }
 
 # A fake working process with its cwd in the worktree: start_busy <dir> <cmd...>.
+# Named fixtures copy bash, not sleep: multicall sleep cannot be renamed.
 start_busy() {
     fake_pids=()
     trap 'kill "${fake_pids[@]}" 2>/dev/null' EXIT
@@ -2864,9 +2869,9 @@ test_watchdog_ignores_an_agent_with_a_gate_waiting_for_the_lock() {
 test_watchdog_ignores_an_agent_with_a_cargo_build_running() {
     new_fixtures; expect_wt ex-cargo
     expect_start "$work/ex-cargo" "task 7"
-    mkdir -p "$fx/bin"; cp "$(command -v sleep)" "$fx/bin/cargo"
+    mkdir -p "$fx/bin"; cp "$BASH" "$fx/bin/cargo"
     mkdir -p "$work/ex-cargo/target"
-    start_busy "$work/ex-cargo/target" "$fx/bin/cargo" 30
+    start_busy "$work/ex-cargo/target" "$fx/bin/cargo" -c 'sleep 30 & wait'
     expect_watchdog 3000
     want_rc 0
 }
