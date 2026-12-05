@@ -132,6 +132,41 @@ impl ConfigStore {
         )
     }
 
+    pub(crate) fn approval_snapshot(
+        &self,
+        paths: &ConfigPaths,
+    ) -> Result<ConfigSnapshot, AppError> {
+        if paths != &self.paths {
+            return Err(AppError::ConfigConflict);
+        }
+        let current = self.snapshot.lock().map_err(|_| AppError::ConfigConflict)?;
+        let mut loaded = ConfigLoader::load(&self.paths, &self.env, &self.cli)?;
+        loaded.generation = current.generation;
+        if loaded != *current {
+            return Err(AppError::ConfigConflict);
+        }
+        Ok(loaded)
+    }
+
+    pub(crate) fn permissions(
+        &self,
+        scope: Scope,
+        expected_generation: u64,
+    ) -> Result<super::Permissions, AppError> {
+        let current = self.snapshot.lock().map_err(|_| AppError::ConfigConflict)?;
+        if current.generation != expected_generation || !current.revalidate(&self.paths)? {
+            return Err(AppError::ConfigConflict);
+        }
+        if scope == Scope::Project && !current.project_trusted {
+            return Err(AppError::ProjectUntrusted);
+        }
+        let root = match scope {
+            Scope::Project => &self.paths.project,
+            Scope::Global => &self.paths.global,
+        };
+        Ok(parse(&read_files(root)?)?.permissions.unwrap_or_default())
+    }
+
     /// Save one settings file atomically after rejecting stale generation or disk changes.
     /// A project save does not itself approve new project contents.
     ///
@@ -142,6 +177,16 @@ impl ConfigStore {
         scope: Scope,
         patch: SettingsPatch,
         expected_generation: u64,
+    ) -> Result<ConfigSnapshot, AppError> {
+        self.save_authorized(scope, patch, expected_generation, || Ok(()))
+    }
+
+    pub(crate) fn save_authorized(
+        &self,
+        scope: Scope,
+        patch: SettingsPatch,
+        expected_generation: u64,
+        authorize: impl FnOnce() -> Result<(), AppError>,
     ) -> Result<ConfigSnapshot, AppError> {
         let mut current = self.snapshot.lock().map_err(|_| AppError::ConfigConflict)?;
         super::paths::validate_external(&self.paths)?;
@@ -232,6 +277,8 @@ impl ConfigStore {
         if rechecked.digest != current.digest {
             return Err(AppError::ConfigConflict);
         }
+        // The save commits authorization here: no async wait follows before writes begin.
+        authorize()?;
         if let Some(previous) = previous {
             let backup_root = match scope {
                 Scope::Global => self.paths.global.join("backups").join("global"),
