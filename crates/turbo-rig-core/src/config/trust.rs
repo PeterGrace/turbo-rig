@@ -36,14 +36,98 @@ pub(crate) fn fingerprint(parts: &[(&str, Option<Vec<u8>>)]) -> Fingerprint {
 }
 
 type SettingsFiles = Vec<(&'static str, Option<Vec<u8>>)>;
+const CONFIG_MAX_BYTES: u64 = 1024 * 1024;
+const PROMPT_MAX_BYTES: u64 = 256 * 1024;
+
+fn bounded_read(mut reader: impl Read, limit: u64) -> Result<Vec<u8>, AppError> {
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| AppError::ConfigIo("read configuration input"))?;
+    if bytes.len() as u64 > limit {
+        return Err(AppError::ConfigInputTooLarge);
+    }
+    Ok(bytes)
+}
+
+fn open_regular_at(
+    parent: impl std::os::fd::AsFd,
+    name: &str,
+) -> Result<Option<std::fs::File>, AppError> {
+    let fd = match openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::LOOP) => return Err(AppError::ConfigInputType),
+        Err(_) => return Err(AppError::ConfigIo("open configuration input")),
+    };
+    let file: std::fs::File = fd.into();
+    let metadata = file
+        .metadata()
+        .map_err(|_| AppError::ConfigIo("stat configuration input"))?;
+    if !metadata.is_file() {
+        return Err(AppError::ConfigInputType);
+    }
+    Ok(Some(file))
+}
+
+fn read_regular_at(
+    parent: impl std::os::fd::AsFd,
+    name: &str,
+    limit: u64,
+) -> Result<Option<Vec<u8>>, AppError> {
+    open_regular_at(parent, name)?
+        .map(|file| bounded_read(file, limit))
+        .transpose()
+}
 
 pub(crate) fn read_files(root: &Path) -> Result<SettingsFiles, AppError> {
+    let directory = match openat(
+        CWD,
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => {
+            return Ok(FILES.iter().map(|name| (*name, None)).collect());
+        }
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+            return Err(AppError::ConfigInputType);
+        }
+        Err(_) => return Err(AppError::ConfigIo("open settings directory")),
+    };
+    let prompts = match openat(
+        &directory,
+        "prompts",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Some(fd),
+        Err(rustix::io::Errno::NOENT) => None,
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+            return Err(AppError::ConfigInputType);
+        }
+        Err(_) => return Err(AppError::ConfigIo("open prompts directory")),
+    };
     FILES
         .iter()
-        .map(|name| match fs::read(root.join(name)) {
-            Ok(bytes) => Ok((*name, Some(bytes))),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok((*name, None)),
-            Err(_) => Err(AppError::ConfigIo("read settings file")),
+        .map(|name| {
+            let bytes = if *name == "prompts/auto-approval.md" {
+                match &prompts {
+                    Some(dir) => read_regular_at(dir, "auto-approval.md", PROMPT_MAX_BYTES)?,
+                    None => None,
+                }
+            } else {
+                read_regular_at(&directory, name, CONFIG_MAX_BYTES)?
+            };
+            Ok((*name, bytes))
         })
         .collect()
 }
@@ -102,6 +186,23 @@ pub(crate) fn lock(root: &Path) -> Result<std::fs::File, AppError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn actual_bytes_are_limited_even_when_initial_file_size_is_smaller() {
+        use std::io::Write;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"a").unwrap();
+        let initial = file.metadata().unwrap().len();
+        let mut writer = file.try_clone().unwrap();
+        writer.write_all(b"bcdef").unwrap();
+        use std::io::Seek;
+        file.rewind().unwrap();
+        assert_eq!(initial, 1);
+        assert!(matches!(
+            super::bounded_read(file, 3),
+            Err(crate::AppError::ConfigInputTooLarge)
+        ));
+    }
+
     #[test]
     fn failed_replace_preserves_original_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -168,17 +269,9 @@ impl TrustStore {
                 "trust directory must be owned and not writable by others",
             ));
         }
-        let fd = match openat(
-            &dir,
-            "trust.json",
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => return Ok(BTreeMap::new()),
-            Err(_) => return Err(AppError::ConfigIo("open trust records without symlinks")),
+        let Some(file) = open_regular_at(&dir, "trust.json")? else {
+            return Ok(BTreeMap::new());
         };
-        let mut file: std::fs::File = fd.into();
         let metadata = file
             .metadata()
             .map_err(|_| AppError::ConfigIo("stat trust records"))?;
@@ -191,9 +284,7 @@ impl TrustStore {
                 "trust records must be owner-private regular files",
             ));
         }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|_| AppError::ConfigIo("read trust records"))?;
+        let bytes = bounded_read(file, CONFIG_MAX_BYTES)?;
         serde_json::from_slice(&bytes).map_err(|_| AppError::InvalidConfig("trust.json"))
     }
 

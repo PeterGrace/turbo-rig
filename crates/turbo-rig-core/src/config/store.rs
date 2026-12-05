@@ -63,6 +63,20 @@ pub struct ConfigStore {
     env: EnvOverrides,
     cli: CliOverrides,
     snapshot: Mutex<ConfigSnapshot>,
+    #[cfg(test)]
+    hook: Option<TestHook>,
+}
+
+#[cfg(test)]
+type TestHook = Box<dyn Fn(TestStage) -> Result<(), AppError> + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TestStage {
+    Backup,
+    Suspend,
+    Replace,
+    Confirm,
 }
 impl ConfigStore {
     /// Create a store from an already inspected snapshot and its original overrides.
@@ -78,7 +92,17 @@ impl ConfigStore {
             env,
             cli,
             snapshot: Mutex::new(snapshot),
+            #[cfg(test)]
+            hook: None,
         }
+    }
+
+    #[cfg(test)]
+    fn test_stage(&self, stage: TestStage) -> Result<(), AppError> {
+        if let Some(hook) = &self.hook {
+            hook(stage)?;
+        }
+        Ok(())
     }
 
     /// Save one settings file atomically after rejecting stale generation or disk changes.
@@ -192,12 +216,16 @@ impl ConfigStore {
                 ),
             };
             let backup_name = name.replace('/', "_") + ".bak";
+            #[cfg(test)]
+            self.test_stage(TestStage::Backup)?;
             atomic_write(&backup_root.join(backup_name), &previous)?;
         }
         let mut project_directory = None;
         if scope == Scope::Project {
             use std::os::fd::AsRawFd;
             let directory = ensure_project_destination(&self.paths, name)?;
+            #[cfg(test)]
+            self.test_stage(TestStage::Suspend)?;
             super::TrustStore::new(&self.paths).suspend(&current.project_id)?;
             let basename = std::path::Path::new(name)
                 .file_name()
@@ -205,7 +233,11 @@ impl ConfigStore {
             let pinned =
                 std::path::PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
                     .join(basename);
+            #[cfg(test)]
+            self.test_stage(TestStage::Replace)?;
             atomic_write(&pinned, &bytes)?;
+            #[cfg(test)]
+            self.test_stage(TestStage::Confirm)?;
             check_directory_identity(
                 &directory,
                 root.join(name)
@@ -234,6 +266,161 @@ impl ConfigStore {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn public_save_failures_preserve_backup_and_suspend_trust_at_correct_boundary() {
+        for stage in [
+            TestStage::Backup,
+            TestStage::Suspend,
+            TestStage::Replace,
+            TestStage::Confirm,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join("project");
+            let global = dir.path().join("global");
+            std::fs::create_dir_all(project.join(".turbo-rig/prompts")).unwrap();
+            let target = project.join(".turbo-rig/prompts/auto-approval.md");
+            std::fs::write(&target, b"old prompt").unwrap();
+            let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
+            let env = EnvOverrides::default();
+            let cli = CliOverrides::default();
+            let preview = ConfigLoader::load(&paths, &env, &cli).unwrap();
+            super::super::TrustStore::new(&paths)
+                .approve(&preview.project_id, &preview.project_digest)
+                .unwrap();
+            let snapshot = ConfigLoader::load(&paths, &env, &cli).unwrap();
+            let backup = global
+                .join("backups/projects")
+                .join(
+                    super::super::trust::fingerprint(&[(
+                        "project",
+                        Some(snapshot.project_id.0.as_bytes().to_vec()),
+                    )])
+                    .0,
+                )
+                .join("prompts_auto-approval.md.bak");
+            let mut store = ConfigStore::new(paths.clone(), env.clone(), cli.clone(), snapshot);
+            store.hook = Some(Box::new(move |s| {
+                if s == stage {
+                    Err(if s == TestStage::Confirm {
+                        AppError::ConfigSaveUncertain
+                    } else {
+                        AppError::ConfigIo("injected save failure")
+                    })
+                } else {
+                    Ok(())
+                }
+            }));
+            let result = store.save(
+                Scope::Project,
+                SettingsPatch {
+                    auto_prompt: Some("new prompt".into()),
+                    ..Default::default()
+                },
+                0,
+            );
+            if stage == TestStage::Confirm {
+                assert!(matches!(result, Err(AppError::ConfigSaveUncertain)));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(AppError::ConfigIo("injected save failure"))
+                ));
+            }
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                if stage == TestStage::Confirm {
+                    b"new prompt"
+                } else {
+                    b"old prompt"
+                }
+            );
+            if stage == TestStage::Backup {
+                assert!(!backup.exists());
+            } else {
+                assert_eq!(std::fs::read(&backup).unwrap(), b"old prompt");
+                assert_eq!(
+                    std::fs::metadata(&backup).unwrap().permissions().mode() & 0o077,
+                    0
+                );
+            }
+            let reloaded = ConfigLoader::load(&paths, &env, &cli).unwrap();
+            assert_eq!(
+                reloaded.project_trusted,
+                stage == TestStage::Backup || stage == TestStage::Suspend
+            );
+        }
+    }
+
+    #[test]
+    fn public_save_detects_replaced_directory_and_preserves_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let global = dir.path().join("global");
+        let prompts = project.join(".turbo-rig/prompts");
+        let detached = project.join(".turbo-rig/detached");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::write(prompts.join("auto-approval.md"), b"old").unwrap();
+        let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
+        let env = EnvOverrides::default();
+        let cli = CliOverrides::default();
+        let preview = ConfigLoader::load(&paths, &env, &cli).unwrap();
+        super::super::TrustStore::new(&paths)
+            .approve(&preview.project_id, &preview.project_digest)
+            .unwrap();
+        let snapshot = ConfigLoader::load(&paths, &env, &cli).unwrap();
+        let backup = global
+            .join("backups/projects")
+            .join(
+                super::super::trust::fingerprint(&[(
+                    "project",
+                    Some(snapshot.project_id.0.as_bytes().to_vec()),
+                )])
+                .0,
+            )
+            .join("prompts_auto-approval.md.bak");
+        let mut store = ConfigStore::new(paths.clone(), env.clone(), cli.clone(), snapshot);
+        let p = prompts.clone();
+        let d = detached.clone();
+        store.hook = Some(Box::new(move |stage| {
+            if stage == TestStage::Replace {
+                std::fs::rename(&p, &d).unwrap();
+                std::fs::create_dir(&p).unwrap();
+                std::fs::write(p.join("auto-approval.md"), b"other").unwrap();
+            }
+            Ok(())
+        }));
+        let result = store.save(
+            Scope::Project,
+            SettingsPatch {
+                auto_prompt: Some("new".into()),
+                ..Default::default()
+            },
+            0,
+        );
+        assert!(matches!(result, Err(AppError::ConfigSaveUncertain)));
+        assert_eq!(
+            std::fs::read(prompts.join("auto-approval.md")).unwrap(),
+            b"other"
+        );
+        assert_eq!(
+            std::fs::read(detached.join("auto-approval.md")).unwrap(),
+            b"new"
+        );
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old");
+        assert_eq!(
+            std::fs::metadata(backup).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        assert!(
+            !ConfigLoader::load(&paths, &env, &cli)
+                .unwrap()
+                .project_trusted
+        );
+    }
+
     #[test]
     fn directory_replacement_is_reported_uncertain() {
         let tmp = tempfile::tempdir().unwrap();

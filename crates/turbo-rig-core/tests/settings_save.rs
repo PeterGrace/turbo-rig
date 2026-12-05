@@ -220,7 +220,12 @@ fn project_save_rejects_symlinked_prompt_directory() {
     fs::create_dir_all(project.join(".turbo-rig")).unwrap();
     fs::create_dir_all(&outside).unwrap();
     fs::write(outside.join("auto-approval.md"), "original").unwrap();
-    symlink(&outside, project.join(".turbo-rig/prompts")).unwrap();
+    fs::create_dir_all(project.join(".turbo-rig/prompts")).unwrap();
+    fs::write(
+        project.join(".turbo-rig/prompts/auto-approval.md"),
+        "original",
+    )
+    .unwrap();
     let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
     let env = EnvOverrides::default();
     let cli = CliOverrides::default();
@@ -230,6 +235,12 @@ fn project_save_rejects_symlinked_prompt_directory() {
         .unwrap();
     let approved = ConfigLoader::load(&paths, &env, &cli).unwrap();
     let store = ConfigStore::new(paths, env, cli, approved);
+    fs::rename(
+        project.join(".turbo-rig/prompts"),
+        project.join(".turbo-rig/original-prompts"),
+    )
+    .unwrap();
+    symlink(&outside, project.join(".turbo-rig/prompts")).unwrap();
     assert!(
         store
             .save(

@@ -14,6 +14,12 @@ pub enum AppError {
     /// The loaded configuration no longer matches disk.
     #[error("configuration changed on disk; reload before saving")]
     ConfigConflict,
+    /// Configuration input is not a regular file or uses a forbidden symlink.
+    #[error("configuration input must be a regular file without symlinks")]
+    ConfigInputType,
+    /// Configuration input exceeds its allowed byte limit.
+    #[error("configuration input exceeds its byte limit")]
+    ConfigInputTooLarge,
     /// Replacement occurred but its durability or refreshed state could not be confirmed.
     #[error(
         "settings may have been saved but confirmation failed; reload and inspect the backup before retrying"

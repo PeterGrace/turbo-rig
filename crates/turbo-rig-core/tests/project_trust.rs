@@ -106,6 +106,71 @@ fn project_controlled_trust_symlink_cannot_authorize_project() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn untrusted_symlink_and_fifo_are_rejected_without_blocking() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let global = dir.path().join("global");
+    fs::create_dir_all(project.join(".turbo-rig/prompts")).unwrap();
+    fs::create_dir_all(&global).unwrap();
+    let path = project.join(".turbo-rig/prompts/auto-approval.md");
+    symlink("/dev/zero", &path).unwrap();
+    // The bounded subprocess below exercises the loader without risking the test runner.
+    let output = Command::new("timeout")
+        .args(["3", "sh", "-c", "ulimit -v 131072; exec \"$@\"", "sh"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "untrusted_special_file_child", "--nocapture"])
+        .env("TURBO_TEST_PROJECT", &project)
+        .env("TURBO_TEST_GLOBAL", &global)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child failed or timed out: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::remove_file(&path).unwrap();
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &path,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .unwrap();
+    let output = Command::new("timeout")
+        .args(["3", "sh", "-c", "ulimit -v 131072; exec \"$@\"", "sh"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "untrusted_special_file_child", "--nocapture"])
+        .env("TURBO_TEST_PROJECT", &project)
+        .env("TURBO_TEST_GLOBAL", &global)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child failed or timed out: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn untrusted_special_file_child() {
+    let Some(project) = std::env::var_os("TURBO_TEST_PROJECT") else {
+        return;
+    };
+    let global = std::env::var_os("TURBO_TEST_GLOBAL").unwrap();
+    let paths = ConfigPaths::discover(
+        Some(std::path::Path::new(&project)),
+        Some(std::path::Path::new(&global)),
+    )
+    .unwrap();
+    let error =
+        ConfigLoader::load(&paths, &EnvOverrides::default(), &CliOverrides::default()).unwrap_err();
+    assert!(matches!(error, turbo_rig_core::AppError::ConfigInputType));
+}
+
 #[test]
 fn project_approval_is_invalidated_by_permission_edits() {
     let dir = tempfile::tempdir().unwrap();
