@@ -54,7 +54,7 @@ impl Limits {
     /// Validate all bounds, returning the original limits on success.
     ///
     /// # Errors
-    /// Returns [`AppError::InvalidLimit`] when any bound is zero.
+    /// Returns [`AppError::InvalidLimit`] when a bound is zero or output is below 128 bytes.
     pub fn validated(self) -> Result<Self, AppError> {
         for (name, zero) in [
             ("provider_request", self.provider_request.is_zero()),
@@ -63,7 +63,7 @@ impl Limits {
             ("shell", self.shell.is_zero()),
             ("oauth_flow", self.oauth_flow.is_zero()),
             ("shutdown_grace", self.shutdown_grace.is_zero()),
-            ("tool_output_bytes", self.tool_output_bytes == 0),
+            ("tool_output_bytes", self.tool_output_bytes < 128),
             ("file_read_bytes", self.file_read_bytes == 0),
             ("evaluator_input_bytes", self.evaluator_input_bytes == 0),
             ("tool_calls_per_turn", self.tool_calls_per_turn == 0),

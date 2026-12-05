@@ -1,0 +1,888 @@
+use super::files;
+use crate::Limits;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    io::Read,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
+    path::Path,
+};
+use tokio_util::sync::CancellationToken;
+
+fn fits(key: &str, entries: &[Value], limit: usize) -> bool {
+    serde_json::to_vec(&json!({key: entries, "truncated": true})).is_ok_and(|v| v.len() <= limit)
+}
+
+struct IgnoreRules {
+    ignores: Vec<ignore::gitignore::Gitignore>,
+    gitignores: Vec<ignore::gitignore::Gitignore>,
+    excludes: Vec<ignore::gitignore::Gitignore>,
+    global: ignore::gitignore::Gitignore,
+}
+
+fn read_open_file(fd: OwnedFd, limit: usize) -> Result<String, ()> {
+    let file = std::fs::File::from(fd);
+    if !file.metadata().map_err(|_| ())?.is_file() {
+        return Err(());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ())?;
+    if bytes.len() > limit || bytes.contains(&0) {
+        return Err(());
+    }
+    String::from_utf8(bytes).map_err(|_| ())
+}
+
+fn open_child(parent: impl AsFd, name: &std::ffi::OsStr, directory: bool) -> Result<OwnedFd, ()> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let mut flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    if directory {
+        flags |= OFlags::DIRECTORY;
+    }
+    openat(parent, Path::new(name), flags, Mode::empty()).map_err(|_| ())
+}
+
+fn parse_ignore(
+    fd: OwnedFd,
+    match_root: &Path,
+    limit: usize,
+) -> Result<ignore::gitignore::Gitignore, ()> {
+    let text = read_open_file(fd, limit)?;
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(match_root);
+    for (index, line) in text.lines().enumerate() {
+        let line = if index == 0 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            line
+        };
+        builder.add_line(None, line).map_err(|_| ())?;
+    }
+    builder.build().map_err(|_| ())
+}
+
+fn add_ignore_file(
+    parent: impl AsFd,
+    name: &std::ffi::OsStr,
+    match_root: &Path,
+    limit: usize,
+) -> Result<Option<ignore::gitignore::Gitignore>, ()> {
+    use rustix::io::Errno;
+    let fd = match rustix::fs::openat(
+        parent,
+        Path::new(name),
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    parse_ignore(fd, match_root, limit).map(Some)
+}
+
+impl IgnoreRules {
+    fn push(&mut self, dir: impl AsFd, path: &Path, limit: usize) -> Result<(), ()> {
+        if let Some(rule) = add_ignore_file(&dir, std::ffi::OsStr::new(".ignore"), path, limit)? {
+            self.ignores.push(rule);
+        }
+        if let Some(rule) = add_ignore_file(&dir, std::ffi::OsStr::new(".gitignore"), path, limit)?
+        {
+            self.gitignores.push(rule);
+        }
+        match open_child(&dir, std::ffi::OsStr::new(".git"), true) {
+            Ok(git) => match open_child(&git, std::ffi::OsStr::new("info"), true) {
+                Ok(info) => {
+                    if let Some(rule) =
+                        add_ignore_file(&info, std::ffi::OsStr::new("exclude"), path, limit)?
+                    {
+                        self.excludes.push(rule);
+                    }
+                }
+                Err(()) => {
+                    let stat =
+                        rustix::fs::statat(&git, "info", rustix::fs::AtFlags::SYMLINK_NOFOLLOW);
+                    if !stat.is_err_and(|err| err == rustix::io::Errno::NOENT) {
+                        return Err(());
+                    }
+                }
+            },
+            Err(()) => {
+                let stat = rustix::fs::statat(&dir, ".git", rustix::fs::AtFlags::SYMLINK_NOFOLLOW);
+                if !stat.is_err_and(|err| err == rustix::io::Errno::NOENT) {
+                    return Err(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ignored(&self, path: &Path, directory: bool) -> bool {
+        if path
+            .file_name()
+            .is_some_and(|name| name.as_bytes().starts_with(b"."))
+        {
+            return true;
+        }
+        let matched = self
+            .ignores
+            .iter()
+            .rev()
+            .chain(self.gitignores.iter().rev())
+            .chain(self.excludes.iter().rev())
+            .chain(std::iter::once(&self.global))
+            .map(|rule| rule.matched(path, directory))
+            .find(|m| !m.is_none());
+        match matched {
+            Some(m) => m.is_ignore(),
+            None => false,
+        }
+    }
+}
+
+fn open_directory_path(path: &Path) -> Result<OwnedFd, rustix::io::Errno> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    use std::path::Component;
+    if !path.is_absolute() {
+        return Err(rustix::io::Errno::INVAL);
+    }
+    let mut fd = openat(
+        CWD,
+        "/",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => {
+                let before = rustix::fs::statat(
+                    &fd,
+                    Path::new(name),
+                    rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+                )?;
+                let next = openat(
+                    &fd,
+                    Path::new(name),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?;
+                let after = rustix::fs::fstat(&next)?;
+                if before.st_dev != after.st_dev || before.st_ino != after.st_ino {
+                    return Err(rustix::io::Errno::STALE);
+                }
+                fd = next;
+            }
+            _ => return Err(rustix::io::Errno::INVAL),
+        }
+    }
+    Ok(fd)
+}
+
+fn config_excludes(text: &str, value: &mut Option<String>) -> Result<(), ()> {
+    let mut core = false;
+    let mut continuation = false;
+    let mut section_seen = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if continuation {
+            continuation = line.ends_with('\\');
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(line) = line.strip_prefix('[') {
+            let (section, trailing) = line.split_once(']').ok_or(())?;
+            if !trailing.trim().is_empty() && !trailing.trim_start().starts_with(['#', ';']) {
+                return Err(());
+            }
+            let section = section.trim();
+            let name = section.split([' ', '\t', '.']).next().ok_or(())?;
+            if name.eq_ignore_ascii_case("include") || name.eq_ignore_ascii_case("includeif") {
+                return Err(());
+            }
+            core = section.eq_ignore_ascii_case("core");
+            section_seen = true;
+            continue;
+        }
+        if !section_seen {
+            return Err(());
+        }
+        if line.ends_with('\\') {
+            if core {
+                return Err(());
+            }
+            continuation = true;
+            continue;
+        }
+        let (name, raw) = line
+            .split_once('=')
+            .map_or((line, None), |(k, v)| (k.trim(), Some(v.trim())));
+        if core
+            && !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err(());
+        }
+        if core && name.eq_ignore_ascii_case("excludesfile") {
+            let raw = raw.ok_or(())?;
+            let raw = if let Some(quoted) = raw.strip_prefix('"') {
+                quoted.strip_suffix('"').ok_or(())?
+            } else {
+                raw
+            };
+            if raw.is_empty() || raw.contains(['"', '\\', '#', ';']) {
+                return Err(());
+            }
+            *value = Some(raw.to_owned());
+        }
+    }
+    if continuation { Err(()) } else { Ok(()) }
+}
+
+fn read_config(
+    path: &Path,
+    cwd: &Path,
+    limit: usize,
+    value: &mut Option<String>,
+) -> Result<(), ()> {
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let parent = path.parent().ok_or(())?;
+    let name = path.file_name().ok_or(())?;
+    let dir = match open_directory_path(parent) {
+        Ok(dir) => dir,
+        Err(rustix::io::Errno::NOENT)
+            if std::fs::symlink_metadata(&path)
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(());
+        }
+        Err(_) => return Err(()),
+    };
+    let fd = match rustix::fs::openat(
+        &dir,
+        Path::new(name),
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(_) => return Err(()),
+    };
+    config_excludes(&read_open_file(fd, limit)?, value)
+}
+
+struct SearchState<'a> {
+    root: &'a Path,
+    limits: &'a Limits,
+    cancel: &'a CancellationToken,
+    after_enumeration: &'a mut dyn FnMut(&Path),
+    glob: Option<&'a globset::GlobMatcher>,
+    regex: Option<&'a regex::Regex>,
+    key: &'a str,
+    paths: Vec<Value>,
+    visited: usize,
+    truncated: bool,
+}
+
+impl SearchState<'_> {
+    fn walk(&mut self, dir: impl AsFd, relative: &Path, rules: &mut IgnoreRules) -> Result<(), ()> {
+        use rustix::fs::{AtFlags, Dir, FileType, statat};
+        if self.cancel.is_cancelled() {
+            return Err(());
+        }
+        if relative.components().count() > 128 {
+            self.truncated = true;
+            return Ok(());
+        }
+        let sizes = (
+            rules.ignores.len(),
+            rules.gitignores.len(),
+            rules.excludes.len(),
+        );
+        rules.push(&dir, &self.root.join(relative), self.limits.file_read_bytes)?;
+        let mut entries = BTreeSet::new();
+        let mut scanned = 0usize;
+        let mut directory_truncated = false;
+        self.visited = self.visited.saturating_add(1);
+        if self.visited > self.limits.tool_output_bytes {
+            self.truncated = true;
+            return Ok(());
+        }
+        for entry in Dir::read_from(&dir).map_err(|_| ())? {
+            if self.cancel.is_cancelled() {
+                return Err(());
+            }
+            let entry = entry.map_err(|_| ())?;
+            let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
+            if name == "." || name == ".." {
+                continue;
+            }
+            scanned = scanned.saturating_add(1);
+            if scanned > self.limits.tool_output_bytes.saturating_mul(16).max(1024) {
+                return Err(());
+            }
+            entries.insert((name.to_os_string(), entry.ino()));
+            if entries.len() > self.limits.tool_output_bytes.min(4096) {
+                entries.pop_last();
+                directory_truncated = true;
+            }
+        }
+        (self.after_enumeration)(relative);
+        for (name, inode) in entries {
+            if self.cancel.is_cancelled() {
+                return Err(());
+            }
+            self.visited += 1;
+            if self.visited > self.limits.tool_output_bytes {
+                self.truncated = true;
+                break;
+            }
+            let stat = statat(&dir, Path::new(&name), AtFlags::SYMLINK_NOFOLLOW).map_err(|_| ())?;
+            if stat.st_ino != inode {
+                return Err(());
+            }
+            let kind = FileType::from_raw_mode(stat.st_mode);
+            let is_dir = kind == FileType::Directory;
+            let rel = relative.join(&name);
+            if rules.ignored(&self.root.join(&rel), is_dir) {
+                continue;
+            }
+            if kind != FileType::Directory && kind != FileType::RegularFile {
+                continue;
+            }
+            let fd = open_child(&dir, &name, is_dir)?;
+            let metadata = rustix::fs::fstat(&fd).map_err(|_| ())?;
+            if metadata.st_dev != stat.st_dev
+                || metadata.st_ino != stat.st_ino
+                || FileType::from_raw_mode(metadata.st_mode) != kind
+            {
+                return Err(());
+            }
+            if is_dir {
+                self.walk(&fd, &rel, rules)?;
+                if self.truncated {
+                    break;
+                }
+            } else if let Some(glob) = self.glob {
+                if glob.is_match(&rel) {
+                    self.paths
+                        .push(json!(files::display(&rel.to_string_lossy())));
+                }
+                if !fits(self.key, &self.paths, self.limits.tool_output_bytes) {
+                    self.paths.pop();
+                    self.truncated = true;
+                    break;
+                }
+            } else if let Some(regex) = self.regex
+                && let Ok(text) = read_open_file(fd, self.limits.file_read_bytes)
+            {
+                let display = files::display(&rel.to_string_lossy());
+                for (index, line) in text.lines().enumerate() {
+                    if regex.is_match(line) {
+                        self.paths.push(
+                            json!({"path":display,"line":index+1,"text":files::display(line)}),
+                        );
+                        if !fits(self.key, &self.paths, self.limits.tool_output_bytes) {
+                            self.paths.pop();
+                            self.truncated = true;
+                            break;
+                        }
+                    }
+                }
+                if self.truncated {
+                    break;
+                }
+            }
+        }
+        self.truncated |= directory_truncated;
+        rules.ignores.truncate(sizes.0);
+        rules.gitignores.truncate(sizes.1);
+        rules.excludes.truncate(sizes.2);
+        Ok(())
+    }
+}
+
+pub(super) fn execute(
+    root: &Path,
+    name: &str,
+    args: &Value,
+    limits: &Limits,
+    cancel: &CancellationToken,
+    approved: &str,
+) -> Value {
+    execute_after_validation(root, name, args, limits, cancel, approved, || {})
+}
+
+fn execute_after_validation(
+    root: &Path,
+    name: &str,
+    args: &Value,
+    limits: &Limits,
+    cancel: &CancellationToken,
+    approved: &str,
+    after_validation: impl FnOnce(),
+) -> Value {
+    execute_with_hooks(
+        root,
+        name,
+        args,
+        limits,
+        cancel,
+        approved,
+        after_validation,
+        &mut |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_with_hooks(
+    root: &Path,
+    name: &str,
+    args: &Value,
+    limits: &Limits,
+    cancel: &CancellationToken,
+    approved: &str,
+    after_validation: impl FnOnce(),
+    after_enumeration: &mut dyn FnMut(&Path),
+) -> Value {
+    let limit = limits.tool_output_bytes;
+    if name == "list_directory" {
+        let path = args["path"].as_str().unwrap_or(".");
+        let Ok(dir) = files::target(root, path, false) else {
+            return files::bounded(json!({"error":"invalid_path"}), limit);
+        };
+        let Ok(bound) = super::BoundDirectory::open(&dir) else {
+            return files::bounded(json!({"error":"path_changed"}), limit);
+        };
+        if files::preview(root, name, args, limits).ok().as_deref() != Some(approved) {
+            return files::bounded(json!({"error":"path_changed"}), limit);
+        }
+        after_validation();
+        let Ok(entries) = std::fs::read_dir(bound.path()) else {
+            return files::bounded(json!({"error":"read_directory_failed"}), limit);
+        };
+        // Keep the lexicographically first bounded set, regardless of directory iteration order.
+        let mut names = BTreeSet::new();
+        let mut total = 0usize;
+        let mut truncated = false;
+        let mut visited = 0usize;
+        for entry in entries {
+            visited += 1;
+            if cancel.is_cancelled() {
+                return files::bounded(json!({"error":"cancelled"}), limit);
+            }
+            if visited > limit.saturating_mul(16).max(1024) {
+                return files::bounded(json!({"error":"directory_too_large"}), limit);
+            }
+            let Ok(entry) = entry else {
+                return files::bounded(json!({"error":"read_directory_failed"}), limit);
+            };
+            let name = entry.file_name();
+            total = total.saturating_add(name.len().saturating_add(1));
+            names.insert(name);
+            while total > limit && !names.is_empty() {
+                let last = names.pop_last().expect("nonempty set");
+                total = total.saturating_sub(last.len().saturating_add(1));
+                truncated = true;
+            }
+        }
+        let mut output = Vec::new();
+        for name in names {
+            let name = files::display(&name.to_string_lossy());
+            output.push(json!(name));
+            if !fits("entries", &output, limit) {
+                output.pop();
+                truncated = true;
+                break;
+            }
+        }
+        return files::bounded(json!({"entries":output,"truncated":truncated}), limit);
+    }
+    let pattern = args["pattern"].as_str().unwrap_or("");
+    let glob = if name == "glob" {
+        match globset::Glob::new(pattern) {
+            Ok(g) => Some(g.compile_matcher()),
+            Err(_) => return files::bounded(json!({"error":"invalid_pattern"}), limit),
+        }
+    } else {
+        None
+    };
+    let regex = if name == "search" {
+        match regex::Regex::new(pattern) {
+            Ok(r) => Some(r),
+            Err(_) => return files::bounded(json!({"error":"invalid_pattern"}), limit),
+        }
+    } else {
+        None
+    };
+    let key = if name == "glob" { "paths" } else { "matches" };
+    let Ok(bound_root) = open_directory_path(root) else {
+        return files::bounded(json!({"error":"path_changed"}), limit);
+    };
+    let Ok(no_follow_root) = bound_root.try_clone() else {
+        return files::bounded(json!({"error":"path_changed"}), limit);
+    };
+    after_validation();
+    let global_root = match std::env::current_dir() {
+        Ok(path) => path,
+        Err(_) => return files::bounded(json!({"error":"path_changed"}), limit),
+    };
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| home.as_ref().map(|path| path.join(".config")));
+    let mut global_config = None;
+    // Reject includes and unfamiliar syntax rather than silently losing ignore rules.
+    let system =
+        if std::env::var_os("GIT_CONFIG_NOSYSTEM").is_some_and(|v| !v.is_empty() && v != "0") {
+            None
+        } else {
+            Some(
+                std::env::var_os("GIT_CONFIG_SYSTEM")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| "/etc/gitconfig".into()),
+            )
+        };
+    let configs: Vec<_> = if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+        [system, Some(global.into())]
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        [
+            system,
+            xdg.as_ref().map(|path| path.join("git/config")),
+            home.as_ref().map(|path| path.join(".gitconfig")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    };
+    if xdg.as_ref().is_some_and(|path| !path.is_absolute())
+        || (home.is_none() && std::env::var_os("GIT_CONFIG_GLOBAL").is_none())
+        || std::env::var_os("GIT_CONFIG_COUNT").is_some()
+        || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some()
+        || configs.iter().any(|path| {
+            read_config(
+                path,
+                &global_root,
+                limits.file_read_bytes,
+                &mut global_config,
+            )
+            .is_err()
+        })
+    {
+        return files::bounded(json!({"error":"path_changed"}), limit);
+    }
+    let global_path = match global_config {
+        Some(value) if value == "~" => home.clone(),
+        Some(value) if value.starts_with("~/") => home.as_ref().map(|path| path.join(&value[2..])),
+        Some(value) if value.starts_with('~') => {
+            return files::bounded(json!({"error":"path_changed"}), limit);
+        }
+        Some(value) => Some(std::path::PathBuf::from(value)),
+        None => xdg.map(|path| path.join("git/ignore")),
+    };
+    if global_path.is_none() && home.is_none() {
+        return files::bounded(json!({"error":"path_changed"}), limit);
+    }
+    let global = if let Some(path) = global_path {
+        let path = if path.is_absolute() {
+            path
+        } else {
+            global_root.join(path)
+        };
+        let Some(parent) = path.parent() else {
+            return files::bounded(json!({"error":"path_changed"}), limit);
+        };
+        let Some(name) = path.file_name() else {
+            return files::bounded(json!({"error":"path_changed"}), limit);
+        };
+        match open_directory_path(parent) {
+            Ok(parent) => {
+                match add_ignore_file(&parent, name, &global_root, limits.file_read_bytes) {
+                    Ok(Some(rule)) => rule,
+                    Ok(None) => ignore::gitignore::Gitignore::empty(),
+                    Err(()) => return files::bounded(json!({"error":"path_changed"}), limit),
+                }
+            }
+            Err(rustix::io::Errno::NOENT)
+                if std::fs::symlink_metadata(&path)
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                ignore::gitignore::Gitignore::empty()
+            }
+            Err(_) => return files::bounded(json!({"error":"path_changed"}), limit),
+        }
+    } else {
+        ignore::gitignore::Gitignore::empty()
+    };
+    let mut rules = IgnoreRules {
+        ignores: Vec::new(),
+        gitignores: Vec::new(),
+        excludes: Vec::new(),
+        global,
+    };
+    let mut fd = no_follow_root;
+    let mut parent_path = root;
+    loop {
+        if cancel.is_cancelled() {
+            return files::bounded(json!({"error":"cancelled"}), limit);
+        }
+        let Ok(next) = rustix::fs::openat(
+            &fd,
+            "..",
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) else {
+            return files::bounded(json!({"error":"path_changed"}), limit);
+        };
+        let (Ok(current), Ok(parent)) = (rustix::fs::fstat(&fd), rustix::fs::fstat(&next)) else {
+            return files::bounded(json!({"error":"path_changed"}), limit);
+        };
+        if current.st_dev == parent.st_dev && current.st_ino == parent.st_ino {
+            break;
+        }
+        let Some(path) = parent_path.parent() else {
+            return files::bounded(json!({"error":"path_changed"}), limit);
+        };
+        if rules.push(&next, path, limits.file_read_bytes).is_err() {
+            return files::bounded(json!({"error":"path_changed"}), limit);
+        }
+        parent_path = path;
+        fd = next;
+    }
+    rules.ignores.reverse();
+    rules.gitignores.reverse();
+    rules.excludes.reverse();
+    let mut state = SearchState {
+        root,
+        limits,
+        cancel,
+        after_enumeration,
+        glob: glob.as_ref(),
+        regex: regex.as_ref(),
+        key,
+        paths: Vec::new(),
+        visited: 0,
+        truncated: false,
+    };
+    if state.walk(&bound_root, Path::new(""), &mut rules).is_err() {
+        return files::bounded(
+            json!({"error": if cancel.is_cancelled() { "cancelled" } else { "path_changed" }}),
+            limit,
+        );
+    }
+    files::bounded(json!({key:state.paths,"truncated":state.truncated}), limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn search_does_not_read_replaced_root() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("visible"), "needle original").unwrap();
+        let replacement = dir.path().join("replacement");
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::write(replacement.join("visible"), "needle secret").unwrap();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(0);
+        let (resume_tx, resume_rx) = mpsc::sync_channel(0);
+        let worker_root = root.clone();
+        let worker = std::thread::spawn(move || {
+            execute_after_validation(
+                &worker_root,
+                "search",
+                &json!({"pattern":"needle"}),
+                &Limits::default(),
+                &CancellationToken::new(),
+                "",
+                || {
+                    ready_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                },
+            )
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::fs::rename(&root, dir.path().join("moved")).unwrap();
+        std::fs::rename(&replacement, &root).unwrap();
+        resume_tx.send(()).unwrap();
+        let result = worker.join().unwrap();
+        assert_eq!(result["matches"][0]["text"], "needle original", "{result}");
+        assert!(!result.to_string().contains("secret"), "{result}");
+    }
+
+    #[test]
+    fn search_rejects_intermediate_replacement_after_enumeration() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let original = root.join("folder");
+        let replacement = root.join("replacement");
+        std::fs::create_dir_all(&original).unwrap();
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::write(original.join("visible"), "needle original").unwrap();
+        std::fs::write(replacement.join("visible"), "needle secret").unwrap();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(0);
+        let (resume_tx, resume_rx) = mpsc::sync_channel(0);
+        let worker_root = root.clone();
+        let worker = std::thread::spawn(move || {
+            let mut hook = |relative: &Path| {
+                if relative == Path::new("") {
+                    ready_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            };
+            execute_with_hooks(
+                &worker_root,
+                "search",
+                &json!({"pattern":"needle"}),
+                &Limits::default(),
+                &CancellationToken::new(),
+                "",
+                || {},
+                &mut hook,
+            )
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::fs::rename(&original, root.join("moved")).unwrap();
+        std::fs::rename(&replacement, &original).unwrap();
+        resume_tx.send(()).unwrap();
+        let result = worker.join().unwrap();
+        assert_eq!(result["error"], "path_changed", "{result}");
+        assert!(!result.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn search_rejects_replaced_file_after_enumeration() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("visible");
+        std::fs::write(&target, "needle original").unwrap();
+        let replacement = root.join("replacement");
+        std::fs::write(&replacement, "needle secret").unwrap();
+        let mut swapped = false;
+        let mut hook = |relative: &Path| {
+            if relative == Path::new("") && !swapped {
+                std::fs::rename(&target, root.join("moved")).unwrap();
+                std::fs::rename(&replacement, &target).unwrap();
+                swapped = true;
+            }
+        };
+        let result = execute_with_hooks(
+            root,
+            "search",
+            &json!({"pattern":"needle"}),
+            &Limits::default(),
+            &CancellationToken::new(),
+            "",
+            || {},
+            &mut hook,
+        );
+        assert_eq!(result["error"], "path_changed", "{result}");
+        assert!(!result.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn search_rejects_symlinked_ignore_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(dir.path().join("external"), "ignored\n").unwrap();
+        symlink(dir.path().join("external"), root.join(".gitignore")).unwrap();
+        std::fs::write(root.join("visible"), "needle").unwrap();
+        let result = execute(
+            &root,
+            "search",
+            &json!({"pattern":"needle"}),
+            &Limits::default(),
+            &CancellationToken::new(),
+            "",
+        );
+        assert_eq!(result["error"], "path_changed", "{result}");
+    }
+
+    #[test]
+    fn listing_rejects_retargeted_path_before_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let approved = dir.path().join("approved");
+        let outside = dir.path().join("outside");
+        let link = dir.path().join("link");
+        std::fs::create_dir(&approved).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "").unwrap();
+        symlink(&approved, &link).unwrap();
+        let args = json!({"path":"link"});
+        let limits = Limits::default();
+        let preview = files::preview(dir.path(), "list_directory", &args, &limits).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        symlink(&outside, &link).unwrap();
+        let result = execute(
+            dir.path(),
+            "list_directory",
+            &args,
+            &limits,
+            &CancellationToken::new(),
+            &preview,
+        );
+        assert_eq!(result["error"], "path_changed");
+    }
+
+    #[test]
+    fn listing_does_not_follow_replaced_directory_after_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let approved = dir.path().join("approved");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&approved).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(approved.join("allowed"), "").unwrap();
+        std::fs::write(outside.join("secret"), "").unwrap();
+        let args = json!({"path":"approved"});
+        let limits = Limits::default();
+        let approved_preview =
+            files::preview(dir.path(), "list_directory", &args, &limits).unwrap();
+        let result = execute_after_validation(
+            dir.path(),
+            "list_directory",
+            &args,
+            &limits,
+            &CancellationToken::new(),
+            &approved_preview,
+            || {
+                std::fs::rename(&approved, dir.path().join("moved")).unwrap();
+                symlink(&outside, &approved).unwrap();
+            },
+        );
+        assert_eq!(result["entries"], json!(["allowed"]), "{result}");
+    }
+}

@@ -7,6 +7,9 @@ license.workspace = true
 
 [dependencies]
 futures.workspace = true
+globset.workspace = true
+ignore.workspace = true
+regex.workspace = true
 rig-agent.workspace = true
 rig-core.workspace = true
 rig-rmcp.workspace = true
