@@ -266,7 +266,13 @@ pub(crate) fn apply(
     origin: Origin,
 ) -> Result<(), AppError> {
     macro_rules! scalar { ($($field:ident),* $(,)?) => { $(if let Some(value) = &patch.$field { settings.$field = value.clone(); origins.$field = origin; })* }; }
-    scalar!(ui, approval_mode, permissions);
+    scalar!(approval_mode, permissions);
+    if let Some(ui) = &patch.ui
+        && let Some(theme) = &ui.theme
+    {
+        settings.ui.theme = Some(theme.clone());
+        origins.ui = origin;
+    }
     if let Some(value) = &patch.selected_model {
         settings.selected_model = Some(value.clone());
         origins.selected_model = origin;

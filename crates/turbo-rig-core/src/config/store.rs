@@ -6,6 +6,36 @@ use super::trust::{atomic_write, lock, read_files};
 use super::{CliOverrides, ConfigLoader, ConfigPaths, ConfigSnapshot, EnvOverrides, SettingsPatch};
 use crate::{AppError, Scope};
 
+fn ensure_project_destination(paths: &ConfigPaths, name: &str) -> Result<std::fs::File, AppError> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    let root = openat(
+        CWD,
+        &paths.project_root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| AppError::ConfigIo("open project root"))?;
+    let config = openat(
+        &root,
+        ".turbo-rig",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| AppError::ConfigIo("open project settings without symlinks"))?;
+    let directory = if name.starts_with("prompts/") {
+        openat(
+            &config,
+            "prompts",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| AppError::ConfigIo("open project prompts without symlinks"))?
+    } else {
+        config
+    };
+    Ok(directory.into())
+}
+
 /// Serializes scoped saves against the loaded generation and on-disk fingerprints.
 pub struct ConfigStore {
     paths: ConfigPaths,
@@ -74,8 +104,10 @@ impl ConfigStore {
             return Err(AppError::InvalidConfig("save patch must address one file"));
         }
         let (name, bytes) = if changes_config {
-            if patch.ui.is_some() {
-                existing.ui = patch.ui;
+            if let Some(ui) = patch.ui
+                && ui.theme.is_some()
+            {
+                existing.ui.get_or_insert_default().theme = ui.theme;
             }
             existing.providers.extend(patch.providers);
             if patch.selected_model.is_some() {
@@ -141,7 +173,20 @@ impl ConfigStore {
             let backup_name = name.replace('/', "_") + ".bak";
             atomic_write(&backup_root.join(backup_name), &previous)?;
         }
-        atomic_write(&root.join(name), &bytes)?;
+        if scope == Scope::Project {
+            use std::os::fd::AsRawFd;
+            let directory = ensure_project_destination(&self.paths, name)?;
+            super::TrustStore::new(&self.paths).suspend(&current.project_id)?;
+            let basename = std::path::Path::new(name)
+                .file_name()
+                .ok_or(AppError::ConfigIo("settings filename"))?;
+            let pinned =
+                std::path::PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+                    .join(basename);
+            atomic_write(&pinned, &bytes)?;
+        } else {
+            atomic_write(&root.join(name), &bytes)?;
+        }
         let mut next = ConfigLoader::load(&self.paths, &self.env, &self.cli)
             .map_err(|_| AppError::ConfigSaveUncertain)?;
         next.generation = next_generation;

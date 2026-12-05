@@ -36,6 +36,32 @@ fn save_rejects_external_changes_and_preserves_them() {
 }
 
 #[test]
+fn empty_ui_save_preserves_existing_scoped_theme() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let global = dir.path().join("global");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&global).unwrap();
+    fs::write(global.join("config.toml"), "[ui]\ntheme = 'existing'\n").unwrap();
+    let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
+    let env = EnvOverrides::default();
+    let cli = CliOverrides::default();
+    let snapshot = ConfigLoader::load(&paths, &env, &cli).unwrap();
+    let store = ConfigStore::new(paths, env, cli, snapshot);
+    let saved = store
+        .save(
+            Scope::Global,
+            SettingsPatch {
+                ui: Some(UiSettings::default()),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    assert_eq!(saved.settings.ui.theme.as_deref(), Some("existing"));
+}
+
+#[test]
 fn saving_one_limit_preserves_other_scoped_limits() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");
@@ -180,6 +206,76 @@ fn trusted_project_save_requires_explicit_reapproval() {
         .unwrap();
     let reapproved = ConfigLoader::load(&paths, &env, &cli).unwrap();
     assert_eq!(reapproved.settings.ui.theme.as_deref(), Some("new"));
+}
+
+#[cfg(unix)]
+#[test]
+fn project_save_rejects_symlinked_prompt_directory() {
+    use std::os::unix::fs::symlink;
+    use turbo_rig_core::config::TrustStore;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let global = dir.path().join("global");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(project.join(".turbo-rig")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("auto-approval.md"), "original").unwrap();
+    symlink(&outside, project.join(".turbo-rig/prompts")).unwrap();
+    let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
+    let env = EnvOverrides::default();
+    let cli = CliOverrides::default();
+    let preview = ConfigLoader::load(&paths, &env, &cli).unwrap();
+    TrustStore::new(&paths)
+        .approve(&preview.project_id, &preview.project_digest)
+        .unwrap();
+    let approved = ConfigLoader::load(&paths, &env, &cli).unwrap();
+    let store = ConfigStore::new(paths, env, cli, approved);
+    assert!(
+        store
+            .save(
+                Scope::Project,
+                SettingsPatch {
+                    auto_prompt: Some("changed".into()),
+                    ..Default::default()
+                },
+                0
+            )
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("auto-approval.md")).unwrap(),
+        "original"
+    );
+}
+
+#[test]
+fn byte_identical_project_save_requires_reapproval() {
+    use turbo_rig_core::config::TrustStore;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let global = dir.path().join("global");
+    fs::create_dir_all(project.join(".turbo-rig/prompts")).unwrap();
+    fs::write(project.join(".turbo-rig/prompts/auto-approval.md"), "").unwrap();
+    let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
+    let env = EnvOverrides::default();
+    let cli = CliOverrides::default();
+    let preview = ConfigLoader::load(&paths, &env, &cli).unwrap();
+    TrustStore::new(&paths)
+        .approve(&preview.project_id, &preview.project_digest)
+        .unwrap();
+    let approved = ConfigLoader::load(&paths, &env, &cli).unwrap();
+    let store = ConfigStore::new(paths, env, cli, approved);
+    let saved = store
+        .save(
+            Scope::Project,
+            SettingsPatch {
+                auto_prompt: Some(String::new()),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    assert!(!saved.project_trusted);
 }
 
 #[test]

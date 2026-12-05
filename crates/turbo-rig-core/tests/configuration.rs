@@ -115,6 +115,22 @@ fn project_server_replaces_global_server_without_credential_mixing() {
 }
 
 #[test]
+fn empty_project_ui_does_not_erase_global_theme() {
+    let (_dir, paths) = fixture();
+    fs::write(paths.global.join("config.toml"), "[ui]\ntheme = 'global'\n").unwrap();
+    fs::write(paths.project.join("config.toml"), "[ui]\n").unwrap();
+    let preview =
+        ConfigLoader::load(&paths, &EnvOverrides::default(), &CliOverrides::default()).unwrap();
+    TrustStore::new(&paths)
+        .approve(&preview.project_id, &preview.project_digest)
+        .unwrap();
+    let result =
+        ConfigLoader::load(&paths, &EnvOverrides::default(), &CliOverrides::default()).unwrap();
+    assert_eq!(result.settings.ui.theme.as_deref(), Some("global"));
+    assert_eq!(result.origins.ui, Origin::Global);
+}
+
+#[test]
 fn unchanged_limits_keep_default_provenance() {
     let (_dir, paths) = fixture();
     fs::write(

@@ -197,6 +197,16 @@ impl TrustStore {
         serde_json::from_slice(&bytes).map_err(|_| AppError::InvalidConfig("trust.json"))
     }
 
+    pub(crate) fn suspend(&self, project: &ProjectId) -> Result<(), AppError> {
+        let mut records = self.records()?;
+        if records.remove(&project.0).is_some() {
+            let bytes = serde_json::to_vec_pretty(&records)
+                .map_err(|_| AppError::InvalidConfig("trust record"))?;
+            atomic_write(&self.paths.global.join("trust.json"), &bytes)?;
+        }
+        Ok(())
+    }
+
     /// Approve the currently observed project content, never an obsolete preview.
     ///
     /// # Errors
