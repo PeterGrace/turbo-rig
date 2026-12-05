@@ -18,6 +18,97 @@ fn fixture() -> (tempfile::TempDir, ConfigPaths) {
 }
 
 #[test]
+fn approval_mode_process_environment() {
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt;
+    use std::process::Command;
+
+    let cases = [
+        ("absent", None),
+        ("ask", Some(OsString::from("ask"))),
+        ("auto", Some(OsString::from("auto"))),
+        ("dangerous", Some(OsString::from("dangerous"))),
+        ("invalid", Some(OsString::from("invalid-private-value"))),
+        #[cfg(unix)]
+        (
+            "non_utf8",
+            Some(OsString::from_vec(b"private-value-\xff".to_vec())),
+        ),
+    ];
+    for (case, value) in cases {
+        let mut command = Command::new("timeout");
+        command
+            .args(["--kill-after=1s", "10s"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "approval_mode_process_environment_child",
+                "--nocapture",
+            ])
+            .env("TURBO_TEST_APPROVAL_CASE", case)
+            .env_remove("TURBO_RIG_APPROVAL_MODE");
+        if let Some(value) = value {
+            command.env("TURBO_RIG_APPROVAL_MODE", value);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{case}: child failed or timed out: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+}
+
+#[test]
+fn approval_mode_process_environment_child() {
+    let Ok(case) = std::env::var("TURBO_TEST_APPROVAL_CASE") else {
+        return;
+    };
+    let expected = match case.as_str() {
+        "absent" => None,
+        "ask" => Some(ApprovalMode::Ask),
+        "auto" => Some(ApprovalMode::Auto),
+        "dangerous" => Some(ApprovalMode::Dangerous),
+        "invalid" | "non_utf8" => {
+            let error = EnvOverrides::from_process().unwrap_err();
+            assert!(matches!(
+                error,
+                turbo_rig_core::AppError::InvalidConfig("TURBO_RIG_APPROVAL_MODE")
+            ));
+            assert_eq!(
+                error.to_string(),
+                "invalid configuration in TURBO_RIG_APPROVAL_MODE; check its syntax and supported keys"
+            );
+            assert_eq!(
+                format!("{error:?}"),
+                "InvalidConfig(\"TURBO_RIG_APPROVAL_MODE\")"
+            );
+            return;
+        }
+        _ => panic!("unknown approval test case"),
+    };
+    let env = EnvOverrides::from_process().unwrap();
+    assert_eq!(env.patch.approval_mode, expected);
+    let (_dir, paths) = fixture();
+    let snapshot = ConfigLoader::load(&paths, &env, &CliOverrides::default()).unwrap();
+    assert_eq!(
+        snapshot.settings.approval_mode,
+        expected.unwrap_or(ApprovalMode::Ask)
+    );
+    assert_eq!(
+        snapshot.origins.approval_mode,
+        if expected.is_some() {
+            Origin::Environment
+        } else {
+            Origin::Default
+        }
+    );
+}
+
+#[test]
 fn untrusted_project_entry_is_previewed_without_mixing_credentials() {
     let (_dir, paths) = fixture();
     fs::write(paths.global.join("config.toml"), "[providers.demo]\nbackend = 'openai'\nendpoint = 'https://global.example.com'\ncredential = 'GLOBAL_KEY'\n").unwrap();
