@@ -24,17 +24,25 @@ struct InputSnapshot {
 }
 
 impl InputSnapshot {
-    fn capture(parent: impl AsFd, name: &std::ffi::OsStr, limit: usize) -> Result<Self, ()> {
+    fn capture(
+        parent: impl AsFd,
+        name: &std::ffi::OsStr,
+        limit: usize,
+    ) -> Result<(Self, Option<String>), ()> {
         let name_str = name.to_str().ok_or(())?;
         let text = optional_file(&parent, name_str)?
-            .map(|file| read_open_file(file, limit).map(|text| Sha256::digest(text.as_bytes())))
+            .map(|file| read_open_file(file, limit))
             .transpose()?;
+        let digest = text.as_ref().map(|text| Sha256::digest(text.as_bytes()));
         let parent = open_relative_directory(parent, Path::new("."))?;
-        Ok(Self {
-            parent,
-            name: name.to_os_string(),
+        Ok((
+            Self {
+                parent,
+                name: name.to_os_string(),
+                text: digest,
+            },
             text,
-        })
+        ))
     }
 
     fn unchanged(&self, limit: usize) -> bool {
@@ -52,6 +60,7 @@ impl InputSnapshot {
 }
 
 struct IgnoreRules {
+    missing_info: Vec<OwnedFd>,
     inputs: Vec<InputSnapshot>,
     ignores: Vec<ignore::gitignore::Gitignore>,
     gitignores: Vec<ignore::gitignore::Gitignore>,
@@ -83,12 +92,7 @@ fn open_child(parent: impl AsFd, name: &std::ffi::OsStr, directory: bool) -> Res
     openat(parent, Path::new(name), flags, Mode::empty()).map_err(|_| ())
 }
 
-fn parse_ignore(
-    fd: OwnedFd,
-    match_root: &Path,
-    limit: usize,
-) -> Result<ignore::gitignore::Gitignore, ()> {
-    let text = read_open_file(fd, limit)?;
+fn parse_ignore_text(text: &str, match_root: &Path) -> Result<ignore::gitignore::Gitignore, ()> {
     let mut builder = ignore::gitignore::GitignoreBuilder::new(match_root);
     for (index, line) in text.lines().enumerate() {
         let line = if index == 0 {
@@ -99,29 +103,6 @@ fn parse_ignore(
         builder.add_line(None, line).map_err(|_| ())?;
     }
     builder.build().map_err(|_| ())
-}
-
-fn add_ignore_file(
-    parent: impl AsFd,
-    name: &std::ffi::OsStr,
-    match_root: &Path,
-    limit: usize,
-) -> Result<Option<ignore::gitignore::Gitignore>, ()> {
-    use rustix::io::Errno;
-    let fd = match rustix::fs::openat(
-        parent,
-        Path::new(name),
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::NONBLOCK
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(None),
-        Err(_) => return Err(()),
-    };
-    parse_ignore(fd, match_root, limit).map(Some)
 }
 
 struct GitMetadata {
@@ -290,35 +271,29 @@ impl IgnoreRules {
         if self.inputs.len().saturating_add(3) > limit.min(1024) {
             return Err(());
         }
-        self.inputs.push(InputSnapshot::capture(
-            &dir,
-            std::ffi::OsStr::new(".ignore"),
-            limit,
-        )?);
-        self.inputs.push(InputSnapshot::capture(
-            &dir,
-            std::ffi::OsStr::new(".gitignore"),
-            limit,
-        )?);
-        if let Some(rule) = add_ignore_file(&dir, std::ffi::OsStr::new(".ignore"), path, limit)? {
-            self.ignores.push(rule);
+        let (snapshot, text) =
+            InputSnapshot::capture(&dir, std::ffi::OsStr::new(".ignore"), limit)?;
+        self.inputs.push(snapshot);
+        if let Some(text) = text {
+            self.ignores.push(parse_ignore_text(&text, path)?);
         }
-        if let Some(rule) = add_ignore_file(&dir, std::ffi::OsStr::new(".gitignore"), path, limit)?
-        {
-            self.gitignores.push(rule);
+        let (snapshot, text) =
+            InputSnapshot::capture(&dir, std::ffi::OsStr::new(".gitignore"), limit)?;
+        self.inputs.push(snapshot);
+        if let Some(text) = text {
+            self.gitignores.push(parse_ignore_text(&text, path)?);
         }
-        if let Some(git) = git
-            && let Some(info) = optional_directory(&git.common, "info")?
-        {
-            self.inputs.push(InputSnapshot::capture(
-                &info,
-                std::ffi::OsStr::new("exclude"),
-                limit,
-            )?);
-            if let Some(rule) =
-                add_ignore_file(&info, std::ffi::OsStr::new("exclude"), path, limit)?
-            {
-                self.excludes.push(rule);
+        if let Some(git) = git {
+            if let Some(info) = optional_directory(&git.common, "info")? {
+                let (snapshot, text) =
+                    InputSnapshot::capture(&info, std::ffi::OsStr::new("exclude"), limit)?;
+                self.inputs.push(snapshot);
+                if let Some(text) = text {
+                    self.excludes.push(parse_ignore_text(&text, path)?);
+                }
+            } else {
+                self.missing_info
+                    .push(git.common.try_clone().map_err(|_| ())?);
             }
         }
         Ok(())
@@ -457,6 +432,7 @@ fn read_config(
     cwd: &Path,
     limit: usize,
     value: &mut Option<String>,
+    snapshots: &mut Vec<InputSnapshot>,
 ) -> Result<(), ()> {
     let path = if path.is_absolute() {
         path.to_path_buf()
@@ -475,20 +451,12 @@ fn read_config(
         }
         Err(_) => return Err(()),
     };
-    let fd = match rustix::fs::openat(
-        &dir,
-        Path::new(name),
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::NONBLOCK
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(()),
-        Err(_) => return Err(()),
-    };
-    config_excludes(&read_open_file(fd, limit)?, value)
+    let (snapshot, text) = InputSnapshot::capture(&dir, name, limit)?;
+    snapshots.push(snapshot);
+    if let Some(text) = text {
+        config_excludes(&text, value)?;
+    }
+    Ok(())
 }
 
 struct SearchState<'a> {
@@ -791,6 +759,7 @@ fn execute_with_hooks(
         .map(std::path::PathBuf::from)
         .or_else(|| home.as_ref().map(|path| path.join(".config")));
     let mut global_config = None;
+    let mut global_inputs = Vec::new();
     // Reject includes and unfamiliar syntax rather than silently losing ignore rules.
     let system =
         if std::env::var_os("GIT_CONFIG_NOSYSTEM").is_some_and(|v| !v.is_empty() && v != "0") {
@@ -830,6 +799,7 @@ fn execute_with_hooks(
                 &global_root,
                 limits.file_read_bytes,
                 &mut global_config,
+                &mut global_inputs,
             )
             .is_err()
         })
@@ -913,9 +883,15 @@ fn execute_with_hooks(
             return files::bounded(json!({"error":"path_changed"}), limit);
         };
         match open_directory_path(parent) {
-            Ok(parent) => match add_ignore_file(&parent, name, root, limits.file_read_bytes) {
-                Ok(Some(rule)) => rule,
-                Ok(None) => ignore::gitignore::Gitignore::empty(),
+            Ok(parent) => match InputSnapshot::capture(&parent, name, limits.file_read_bytes) {
+                Ok((snapshot, text)) => {
+                    global_inputs.push(snapshot);
+                    match text.map(|text| parse_ignore_text(&text, root)).transpose() {
+                        Ok(Some(rule)) => rule,
+                        Ok(None) => ignore::gitignore::Gitignore::empty(),
+                        Err(()) => return files::bounded(json!({"error":"path_changed"}), limit),
+                    }
+                }
                 Err(()) => return files::bounded(json!({"error":"path_changed"}), limit),
             },
             Err(rustix::io::Errno::NOENT)
@@ -930,7 +906,8 @@ fn execute_with_hooks(
         ignore::gitignore::Gitignore::empty()
     };
     let mut rules = IgnoreRules {
-        inputs: Vec::new(),
+        missing_info: Vec::new(),
+        inputs: global_inputs,
         ignores: Vec::new(),
         gitignores: Vec::new(),
         excludes: Vec::new(),
@@ -1005,6 +982,10 @@ fn execute_with_hooks(
         truncated: false,
     };
     if state.walk(&bound_root, Path::new(""), &mut rules).is_err()
+        || rules
+            .missing_info
+            .iter()
+            .any(|common| !matches!(optional_directory(common, "info"), Ok(None)))
         || rules
             .inputs
             .iter()
