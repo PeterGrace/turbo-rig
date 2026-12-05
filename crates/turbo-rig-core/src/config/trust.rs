@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
+
+use rustix::fs::{CWD, Mode, OFlags, openat};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -59,7 +62,10 @@ fn atomic_write_with(
     file.as_file()
         .sync_all()
         .map_err(|_| AppError::ConfigIo("sync settings file"))?;
-    replace(file, path)
+    replace(file, path)?;
+    std::fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| AppError::ConfigSaveUncertain)
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
@@ -72,13 +78,24 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
 
 pub(crate) fn lock(root: &Path) -> Result<std::fs::File, AppError> {
     fs::create_dir_all(root).map_err(|_| AppError::ConfigIo("create global settings directory"))?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(root.join(".settings.lock"))
-        .map_err(|_| AppError::ConfigIo("open settings lock"))?;
+    let fd = openat(
+        CWD,
+        root.join(".settings.lock"),
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|_| AppError::ConfigIo("open settings lock"))?;
+    let file: std::fs::File = fd.into();
+    let metadata = file
+        .metadata()
+        .map_err(|_| AppError::ConfigIo("stat settings lock"))?;
+    if !metadata.is_file()
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+    {
+        return Err(AppError::ConfigIo("settings lock must be owner-private"));
+    }
     file.try_lock().map_err(|_| AppError::ConfigConflict)?;
     Ok(file)
 }
@@ -123,13 +140,61 @@ impl TrustStore {
     }
 
     fn records(&self) -> Result<BTreeMap<String, String>, AppError> {
-        match fs::read(self.paths.global.join("trust.json")) {
-            Ok(bytes) => {
-                serde_json::from_slice(&bytes).map_err(|_| AppError::InvalidConfig("trust.json"))
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-            Err(_) => Err(AppError::ConfigIo("read trust records")),
+        super::paths::validate_external(&self.paths)?;
+        let directory = match openat(
+            CWD,
+            &self.paths.global,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(BTreeMap::new()),
+            Err(_) => return Err(AppError::ConfigIo("open external trust directory")),
+        };
+        let dir: std::fs::File = directory.into();
+        let resolved = fs::read_link(format!(
+            "/proc/self/fd/{}",
+            std::os::fd::AsRawFd::as_raw_fd(&dir)
+        ))
+        .map_err(|_| AppError::ConfigIo("validate trust directory"))?;
+        if resolved.starts_with(&self.paths.project_root) {
+            return Err(AppError::ConfigIo("trust directory inside project"));
         }
+        let metadata = dir
+            .metadata()
+            .map_err(|_| AppError::ConfigIo("stat trust directory"))?;
+        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
+            return Err(AppError::ConfigIo(
+                "trust directory must be owned and not writable by others",
+            ));
+        }
+        let fd = match openat(
+            &dir,
+            "trust.json",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(BTreeMap::new()),
+            Err(_) => return Err(AppError::ConfigIo("open trust records without symlinks")),
+        };
+        let mut file: std::fs::File = fd.into();
+        let metadata = file
+            .metadata()
+            .map_err(|_| AppError::ConfigIo("stat trust records"))?;
+        if !metadata.is_file()
+            || metadata.uid() != rustix::process::geteuid().as_raw()
+            || metadata.mode() & 0o077 != 0
+            || metadata.nlink() != 1
+        {
+            return Err(AppError::ConfigIo(
+                "trust records must be owner-private regular files",
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|_| AppError::ConfigIo("read trust records"))?;
+        serde_json::from_slice(&bytes).map_err(|_| AppError::InvalidConfig("trust.json"))
     }
 
     /// Approve the currently observed project content, never an obsolete preview.

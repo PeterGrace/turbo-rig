@@ -98,6 +98,131 @@ fn invalid_patch_preserves_existing_files() {
 }
 
 #[test]
+fn save_keeps_a_private_recoverable_previous_version() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let global = dir.path().join("global");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&global).unwrap();
+    let original = "[ui]\ntheme = 'original'\n";
+    fs::write(global.join("config.toml"), original).unwrap();
+    let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
+    let env = EnvOverrides::default();
+    let cli = CliOverrides::default();
+    let snapshot = ConfigLoader::load(&paths, &env, &cli).unwrap();
+    let store = ConfigStore::new(paths, env, cli, snapshot);
+    let patch = SettingsPatch {
+        ui: Some(UiSettings {
+            theme: Some("replacement".into()),
+        }),
+        ..Default::default()
+    };
+    store.save(Scope::Global, patch, 0).unwrap();
+    let backup = global.join("backups/global/config.toml.bak");
+    assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+    assert_eq!(
+        fs::metadata(&backup).unwrap().permissions().mode() & 0o077,
+        0
+    );
+    fs::copy(&backup, global.join("config.toml")).unwrap();
+    let recovered = ConfigLoader::load(
+        &ConfigPaths::discover(Some(&project), Some(&global)).unwrap(),
+        &EnvOverrides::default(),
+        &CliOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(recovered.settings.ui.theme.as_deref(), Some("original"));
+}
+
+#[test]
+fn trusted_project_save_requires_explicit_reapproval() {
+    use turbo_rig_core::config::TrustStore;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let global = dir.path().join("global");
+    fs::create_dir_all(project.join(".turbo-rig")).unwrap();
+    fs::write(
+        project.join(".turbo-rig/config.toml"),
+        "[ui]\ntheme = 'old'\n",
+    )
+    .unwrap();
+    let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
+    let env = EnvOverrides::default();
+    let cli = CliOverrides::default();
+    let preview = ConfigLoader::load(&paths, &env, &cli).unwrap();
+    TrustStore::new(&paths)
+        .approve(&preview.project_id, &preview.project_digest)
+        .unwrap();
+    let approved = ConfigLoader::load(&paths, &env, &cli).unwrap();
+    let store = ConfigStore::new(paths.clone(), env.clone(), cli.clone(), approved);
+    let saved = store
+        .save(
+            Scope::Project,
+            SettingsPatch {
+                ui: Some(UiSettings {
+                    theme: Some("new".into()),
+                }),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    assert!(!saved.project_trusted);
+    assert!(saved.unapplied_project.is_some());
+    assert!(
+        fs::read_to_string(project.join(".turbo-rig/config.toml"))
+            .unwrap()
+            .contains("new")
+    );
+    TrustStore::new(&paths)
+        .approve(&saved.project_id, &saved.project_digest)
+        .unwrap();
+    let reapproved = ConfigLoader::load(&paths, &env, &cli).unwrap();
+    assert_eq!(reapproved.settings.ui.theme.as_deref(), Some("new"));
+}
+
+#[test]
+fn two_cooperating_stores_cannot_silently_overwrite_one_another() {
+    use std::sync::{Arc, Barrier};
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let global = dir.path().join("global");
+    fs::create_dir_all(&project).unwrap();
+    let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
+    let env = EnvOverrides::default();
+    let cli = CliOverrides::default();
+    let snap = ConfigLoader::load(&paths, &env, &cli).unwrap();
+    let first = ConfigStore::new(paths.clone(), env.clone(), cli.clone(), snap.clone());
+    let second = ConfigStore::new(paths, env, cli, snap);
+    let barrier = Arc::new(Barrier::new(3));
+    let handles: Vec<_> = [first, second]
+        .into_iter()
+        .enumerate()
+        .map(|(i, store)| {
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                store.save(
+                    Scope::Global,
+                    SettingsPatch {
+                        ui: Some(UiSettings {
+                            theme: Some(format!("theme-{i}")),
+                        }),
+                        ..Default::default()
+                    },
+                    0,
+                )
+            })
+        })
+        .collect();
+    barrier.wait();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(results.iter().filter(|r| r.is_err()).count(), 1);
+}
+
+#[test]
 fn successful_save_increments_generation_and_rejects_stale_generation() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");

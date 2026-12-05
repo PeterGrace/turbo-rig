@@ -6,6 +6,28 @@ use turbo_rig_core::config::{CliOverrides, ConfigLoader, ConfigPaths, EnvOverrid
 
 proptest! {
     #[test]
+    fn project_digest_tracks_each_relevant_file_and_presence(seed in "[a-z]{1,12}") {
+        let dir = tempfile::tempdir().unwrap(); let project = dir.path().join("project");
+        fs::create_dir_all(project.join(".turbo-rig/prompts")).unwrap();
+        let paths = ConfigPaths::discover(Some(&project), Some(&dir.path().join("global"))).unwrap();
+        let empty = ConfigLoader::load(&paths, &EnvOverrides::default(), &CliOverrides::default()).unwrap().project_digest;
+        for (name, a, b) in [
+            ("config.toml", format!("# {seed}\n"), format!("# {seed}!\n")),
+            ("mcp.json", "{\"mcpServers\":{}}".to_string(), "{ \"mcpServers\":{} }".to_string()),
+            ("permissions.toml", format!("# {seed}\n"), format!("# {seed}!\n")),
+            ("prompts/auto-approval.md", seed.clone(), format!("{seed}!")),
+        ] {
+            let file = project.join(".turbo-rig").join(name);
+            fs::write(&file, a).unwrap();
+            let one = ConfigLoader::load(&paths, &EnvOverrides::default(), &CliOverrides::default()).unwrap().project_digest;
+            fs::write(&file, b).unwrap();
+            let two = ConfigLoader::load(&paths, &EnvOverrides::default(), &CliOverrides::default()).unwrap().project_digest;
+            prop_assert_ne!(&empty, &one); prop_assert_ne!(one, two);
+            fs::remove_file(file).unwrap();
+        }
+    }
+
+    #[test]
     fn project_digest_changes_when_prompt_bytes_change(a in "[a-z]{1,30}", b in "[A-Z]{1,30}") {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
@@ -46,6 +68,44 @@ fn trust_store_inside_project_is_rejected() {
     assert!(ConfigPaths::discover(Some(&project), Some(&project.join("nested"))).is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn project_controlled_trust_symlink_cannot_authorize_project() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let global = dir.path().join("global");
+    fs::create_dir_all(project.join(".turbo-rig")).unwrap();
+    fs::create_dir_all(&global).unwrap();
+    fs::write(
+        project.join(".turbo-rig/config.toml"),
+        "[providers.demo]\nbackend = 'openai'\n",
+    )
+    .unwrap();
+    let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
+    let preview =
+        ConfigLoader::load(&paths, &EnvOverrides::default(), &CliOverrides::default()).unwrap();
+    let fake = project.join("fake-trust.json");
+    fs::write(
+        &fake,
+        serde_json::to_vec(&std::collections::BTreeMap::from([(
+            preview.project_id.0.clone(),
+            preview.project_digest.0.clone(),
+        )]))
+        .unwrap(),
+    )
+    .unwrap();
+    symlink(&fake, global.join("trust.json")).unwrap();
+    assert!(
+        ConfigLoader::load(&paths, &EnvOverrides::default(), &CliOverrides::default()).is_err()
+    );
+    assert!(
+        TrustStore::new(&paths)
+            .approve(&preview.project_id, &preview.project_digest)
+            .is_err()
+    );
+}
+
 #[test]
 fn project_approval_is_invalidated_by_permission_edits() {
     let dir = tempfile::tempdir().unwrap();
@@ -58,6 +118,7 @@ fn project_approval_is_invalidated_by_permission_edits() {
         "[providers.demo]\nbackend = 'openai'\nendpoint = 'https://project.example.com'\n",
     )
     .unwrap();
+    fs::write(project.join(".turbo-rig/permissions.toml"), "[[grants]]\nsource_kind = 'mcp'\nsource_id = 'example'\nsource_fingerprint = 'source-fingerprint'\n").unwrap();
     let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
     let before =
         ConfigLoader::load(&paths, &EnvOverrides::default(), &CliOverrides::default()).unwrap();
@@ -78,6 +139,7 @@ fn project_approval_is_invalidated_by_permission_edits() {
             .providers
             .contains_key(&ProviderName("demo".into()))
     );
+    assert_eq!(approved.settings.permissions.grants.len(), 1);
     fs::write(
         project.join(".turbo-rig/permissions.toml"),
         "dangerous = true\n",
@@ -93,4 +155,5 @@ fn project_approval_is_invalidated_by_permission_edits() {
             .contains_key(&ProviderName("demo".into()))
     );
     assert!(!changed.settings.permissions.dangerous);
+    assert!(changed.settings.permissions.grants.is_empty());
 }

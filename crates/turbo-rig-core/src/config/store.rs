@@ -115,6 +115,10 @@ impl ConfigStore {
             )
         };
         let mut candidate = read_files(root)?;
+        let previous = candidate
+            .iter()
+            .find(|(file, _)| *file == name)
+            .and_then(|(_, bytes)| bytes.clone());
         if let Some((_, value)) = candidate.iter_mut().find(|(file, _)| *file == name) {
             *value = Some(bytes.clone());
         }
@@ -123,8 +127,23 @@ impl ConfigStore {
         if rechecked.digest != current.digest {
             return Err(AppError::ConfigConflict);
         }
+        if let Some(previous) = previous {
+            let backup_root = match scope {
+                Scope::Global => self.paths.global.join("backups").join("global"),
+                Scope::Project => self.paths.global.join("backups").join("projects").join(
+                    super::trust::fingerprint(&[(
+                        "project",
+                        Some(current.project_id.0.as_bytes().to_vec()),
+                    )])
+                    .0,
+                ),
+            };
+            let backup_name = name.replace('/', "_") + ".bak";
+            atomic_write(&backup_root.join(backup_name), &previous)?;
+        }
         atomic_write(&root.join(name), &bytes)?;
-        let mut next = ConfigLoader::load(&self.paths, &self.env, &self.cli)?;
+        let mut next = ConfigLoader::load(&self.paths, &self.env, &self.cli)
+            .map_err(|_| AppError::ConfigSaveUncertain)?;
         next.generation = next_generation;
         *current = next.clone();
         Ok(next)

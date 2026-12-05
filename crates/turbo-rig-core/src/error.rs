@@ -14,6 +14,11 @@ pub enum AppError {
     /// The loaded configuration no longer matches disk.
     #[error("configuration changed on disk; reload before saving")]
     ConfigConflict,
+    /// Replacement occurred but its durability or refreshed state could not be confirmed.
+    #[error(
+        "settings may have been saved but confirmation failed; reload and inspect the backup before retrying"
+    )]
+    ConfigSaveUncertain,
     /// An explicit project trust approval is required.
     #[error("project configuration is not trusted; review and approve it before applying")]
     ProjectUntrusted,

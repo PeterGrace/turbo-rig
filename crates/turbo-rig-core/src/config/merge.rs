@@ -22,7 +22,7 @@ pub enum Origin {
 }
 
 /// Origin of effective settings and each named entry.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Origins {
     /// UI origin.
     pub ui: Origin,
@@ -42,6 +42,39 @@ pub struct Origins {
     pub permissions: Origin,
     /// Evaluator prompt origin.
     pub auto_prompt: Origin,
+}
+
+impl Default for Origins {
+    fn default() -> Self {
+        let limits = [
+            "provider_request_seconds",
+            "mcp_request_seconds",
+            "auto_request_seconds",
+            "shell_seconds",
+            "oauth_flow_seconds",
+            "shutdown_grace_seconds",
+            "tool_output_bytes",
+            "file_read_bytes",
+            "evaluator_input_bytes",
+            "tool_calls_per_turn",
+            "control_events",
+            "session_window_bytes",
+        ]
+        .into_iter()
+        .map(|name| (name, Origin::Default))
+        .collect();
+        Self {
+            ui: Origin::Default,
+            providers: BTreeMap::new(),
+            servers: BTreeMap::new(),
+            selected_model: Origin::Default,
+            auto_model: Origin::Default,
+            approval_mode: Origin::Default,
+            limits,
+            permissions: Origin::Default,
+            auto_prompt: Origin::Default,
+        }
+    }
 }
 
 /// Explicit environment values; raw credentials are never configuration values.

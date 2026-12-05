@@ -106,6 +106,41 @@ fn xdg_config_home_is_used_and_no_git_project_falls_back_to_launch_directory() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("config.toml"));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn configured_check_config_uses_no_network_syscalls() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let global = dir.path().join("global");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&global).unwrap();
+    std::fs::write(
+        global.join("config.toml"),
+        "[providers.demo]\nbackend = 'openai'\nendpoint = 'https://example.com'\n",
+    )
+    .unwrap();
+    let trace = dir.path().join("network.trace");
+    let output = Command::new("strace")
+        .args(["-f", "-e", "trace=network", "-o"])
+        .arg(&trace)
+        .arg(env!("CARGO_BIN_EXE_turbo-rig"))
+        .env_clear()
+        .arg("--check-config")
+        .arg("--project")
+        .arg(&project)
+        .arg("--config-dir")
+        .arg(&global)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = std::fs::read_to_string(trace).unwrap();
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.contains("socket(") || line.contains("connect("))
+    );
+}
+
 #[test]
 fn config_check_succeeds_for_empty_configuration() {
     let dir = tempfile::tempdir().unwrap();

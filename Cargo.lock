@@ -3557,6 +3557,7 @@ dependencies = [
  "rig-core",
  "rig-rmcp",
  "rmcp",
+ "rustix",
  "secrecy",
  "serde",
  "serde_json",

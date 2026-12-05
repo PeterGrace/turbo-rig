@@ -4,7 +4,8 @@
 
 - Added typed configuration loading, whole-entry precedence and provenance, canonical project paths, and digest-bound external trust.
 - Added generation-checked scoped persistence, revalidation, offline configuration diagnostics, and configuration reference documentation.
-- Scoped each atomic save to one file; project saves require explicit reapproval. Uncoordinated filesystem writers can still race the final comparison and atomic replacement.
+- Scoped each atomic save to one file, serialized harness writers, and retained a private recoverable previous version; project saves require explicit reapproval. Uncoordinated filesystem writers can still race the final comparison and atomic replacement, per the user-approved boundary.
+- Hardened trust-record reads against symlinks and non-private files; added default-value provenance and trust/recovery/offline regression coverage.
 
 ## Verification
 

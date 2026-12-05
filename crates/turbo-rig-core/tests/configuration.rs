@@ -115,6 +115,27 @@ fn project_server_replaces_global_server_without_credential_mixing() {
 }
 
 #[test]
+fn unchanged_limits_keep_default_provenance() {
+    let (_dir, paths) = fixture();
+    fs::write(
+        paths.global.join("config.toml"),
+        "[limits]\nshell_seconds = 60\n",
+    )
+    .unwrap();
+    let snapshot =
+        ConfigLoader::load(&paths, &EnvOverrides::default(), &CliOverrides::default()).unwrap();
+    assert_eq!(
+        snapshot.origins.limits.get("shell_seconds"),
+        Some(&Origin::Global)
+    );
+    assert_eq!(
+        snapshot.origins.limits.get("provider_request_seconds"),
+        Some(&Origin::Default)
+    );
+    assert_eq!(snapshot.origins.limits.len(), 12);
+}
+
+#[test]
 fn invalid_types_are_rejected() {
     let (_dir, paths) = fixture();
     fs::write(
@@ -141,6 +162,19 @@ fn unknown_configuration_keys_are_rejected_without_echoing_values() {
 }
 
 proptest! {
+    #[test]
+    fn repeated_layered_merges_are_deterministic(global in "[a-z]{1,12}", project in "[a-z]{1,12}", env in "[a-z]{1,12}") {
+        let (_dir, paths) = fixture();
+        fs::write(paths.global.join("config.toml"), format!("[ui]\ntheme = '{global}'\n")).unwrap();
+        fs::write(paths.project.join("config.toml"), format!("[ui]\ntheme = '{project}'\n")).unwrap();
+        let empty = ConfigLoader::load(&paths, &EnvOverrides::default(), &CliOverrides::default()).unwrap();
+        TrustStore::new(&paths).approve(&empty.project_id, &empty.project_digest).unwrap();
+        let overrides = EnvOverrides { patch: SettingsPatch { ui: Some(turbo_rig_core::config::UiSettings { theme: Some(env) }), ..Default::default() } };
+        let one = ConfigLoader::load(&paths, &overrides, &CliOverrides::default()).unwrap();
+        let two = ConfigLoader::load(&paths, &overrides, &CliOverrides::default()).unwrap();
+        prop_assert_eq!(one.settings, two.settings); prop_assert_eq!(one.origins, two.origins);
+    }
+
     #[test]
     fn repeated_load_has_deterministic_digest(endpoint in "[a-z]{1,30}") {
         let (_dir, paths) = fixture();
