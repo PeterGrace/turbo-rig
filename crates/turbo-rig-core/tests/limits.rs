@@ -4,7 +4,7 @@ use turbo_rig_core::Limits;
 
 proptest! {
     #[test]
-    fn zero_bounds_are_rejected(index in 0usize..11) {
+    fn zero_bounds_are_rejected(index in 0usize..12) {
         let mut limits = Limits::default();
         match index {
             0 => limits.provider_request = Duration::ZERO,
@@ -18,6 +18,7 @@ proptest! {
             8 => limits.evaluator_input_bytes = 0,
             9 => limits.tool_calls_per_turn = 0,
             10 => limits.control_events = 0,
+            11 => limits.session_window_bytes = 0,
             _ => unreachable!(),
         }
         prop_assert!(limits.validated().is_err());
