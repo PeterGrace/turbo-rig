@@ -45,6 +45,7 @@ async fn expiry_or_cancellation_during_final_validation_cannot_persist() {
             let entered_tx = std::sync::Mutex::new(Some(entered_tx));
             let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
             let release_rx = std::sync::Mutex::new(release_rx);
+            let calls = f.calls.clone();
             f.executor
                 .register(
                     identity("server-a", "read"),
@@ -59,7 +60,13 @@ async fn expiry_or_cancellation_during_final_validation_cannot_persist() {
                         }
                         Ok(())
                     },
-                    |_, _| Box::pin(async { Ok(ToolOutcome::Success(serde_json::Value::Null)) }),
+                    move |_, _| {
+                        let calls = calls.clone();
+                        Box::pin(async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            Ok(ToolOutcome::Success(serde_json::Value::Null))
+                        })
+                    },
                 )
                 .unwrap();
             let proposal = f.proposal("race");
@@ -107,6 +114,7 @@ async fn expiry_or_cancellation_during_final_validation_cannot_persist() {
                 future.await.unwrap(),
                 ToolOutcome::Denied | ToolOutcome::Cancelled
             ));
+            assert_eq!(f.count(), 0);
         }
     }
 }
