@@ -15,25 +15,46 @@ fn ensure_project_destination(paths: &ConfigPaths, name: &str) -> Result<std::fs
         Mode::empty(),
     )
     .map_err(|_| AppError::ConfigIo("open project root"))?;
-    let config = openat(
-        &root,
-        ".turbo-rig",
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|_| AppError::ConfigIo("open project settings without symlinks"))?;
+    fn open_or_create(
+        parent: impl std::os::fd::AsFd,
+        name: &str,
+    ) -> Result<std::os::fd::OwnedFd, AppError> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        match openat(&parent, name, flags, Mode::empty()) {
+            Ok(fd) => Ok(fd),
+            Err(rustix::io::Errno::NOENT) => {
+                match rustix::fs::mkdirat(&parent, name, Mode::RUSR | Mode::WUSR | Mode::XUSR) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => (),
+                    Err(_) => return Err(AppError::ConfigIo("create project settings directory")),
+                }
+                openat(&parent, name, flags, Mode::empty())
+                    .map_err(|_| AppError::ConfigIo("open project settings without symlinks"))
+            }
+            Err(_) => Err(AppError::ConfigIo("open project settings without symlinks")),
+        }
+    }
+    let config = open_or_create(&root, ".turbo-rig")?;
     let directory = if name.starts_with("prompts/") {
-        openat(
-            &config,
-            "prompts",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|_| AppError::ConfigIo("open project prompts without symlinks"))?
+        open_or_create(&config, "prompts")?
     } else {
         config
     };
     Ok(directory.into())
+}
+
+fn check_directory_identity(
+    directory: &std::fs::File,
+    path: &std::path::Path,
+) -> Result<(), AppError> {
+    use std::os::unix::fs::MetadataExt;
+    let pinned = directory
+        .metadata()
+        .map_err(|_| AppError::ConfigSaveUncertain)?;
+    let named = std::fs::symlink_metadata(path).map_err(|_| AppError::ConfigSaveUncertain)?;
+    if !named.is_dir() || pinned.dev() != named.dev() || pinned.ino() != named.ino() {
+        return Err(AppError::ConfigSaveUncertain);
+    }
+    Ok(())
 }
 
 /// Serializes scoped saves against the loaded generation and on-disk fingerprints.
@@ -184,6 +205,12 @@ impl ConfigStore {
                 std::path::PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
                     .join(basename);
             atomic_write(&pinned, &bytes)?;
+            check_directory_identity(
+                &directory,
+                root.join(name)
+                    .parent()
+                    .ok_or(AppError::ConfigSaveUncertain)?,
+            )?;
         } else {
             atomic_write(&root.join(name), &bytes)?;
         }
@@ -192,5 +219,22 @@ impl ConfigStore {
         next.generation = next_generation;
         *current = next.clone();
         Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn directory_replacement_is_reported_uncertain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let named = tmp.path().join("prompts");
+        std::fs::create_dir(&named).unwrap();
+        let handle = std::fs::File::open(&named).unwrap();
+        std::fs::rename(&named, tmp.path().join("detached")).unwrap();
+        std::fs::create_dir(&named).unwrap();
+        assert!(matches!(
+            super::check_directory_identity(&handle, &named),
+            Err(crate::AppError::ConfigSaveUncertain)
+        ));
     }
 }

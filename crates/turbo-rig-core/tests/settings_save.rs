@@ -249,6 +249,55 @@ fn project_save_rejects_symlinked_prompt_directory() {
 }
 
 #[test]
+fn trusted_empty_project_can_create_first_settings_and_prompt() {
+    use turbo_rig_core::config::TrustStore;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let global = dir.path().join("global");
+    fs::create_dir_all(&project).unwrap();
+    let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
+    let env = EnvOverrides::default();
+    let cli = CliOverrides::default();
+    let first = ConfigLoader::load(&paths, &env, &cli).unwrap();
+    TrustStore::new(&paths)
+        .approve(&first.project_id, &first.project_digest)
+        .unwrap();
+    let approved = ConfigLoader::load(&paths, &env, &cli).unwrap();
+    let store = ConfigStore::new(paths.clone(), env.clone(), cli.clone(), approved);
+    let saved = store
+        .save(
+            Scope::Project,
+            SettingsPatch {
+                ui: Some(UiSettings {
+                    theme: Some("first".into()),
+                }),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    TrustStore::new(&paths)
+        .approve(&saved.project_id, &saved.project_digest)
+        .unwrap();
+    let approved = ConfigLoader::load(&paths, &env, &cli).unwrap();
+    let store = ConfigStore::new(paths, env, cli, approved);
+    store
+        .save(
+            Scope::Project,
+            SettingsPatch {
+                auto_prompt: Some("first prompt".into()),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(project.join(".turbo-rig/prompts/auto-approval.md")).unwrap(),
+        "first prompt"
+    );
+}
+
+#[test]
 fn byte_identical_project_save_requires_reapproval() {
     use turbo_rig_core::config::TrustStore;
     let dir = tempfile::tempdir().unwrap();
