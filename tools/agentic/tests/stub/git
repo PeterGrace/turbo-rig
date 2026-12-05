@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Virtualize discovery of fixture-local fetches only; otherwise use effective URLs.
+set -u
+real=${AGENTIC_FIXTURE_REAL_GIT:?}
+if [ "$#" = 3 ] && [ "$1 $2" = "remote get-url" ]; then
+    url=$("$real" "$@") || exit $?
+    if [ "$url" = "${AGENTIC_FIXTURE_LOCAL_ORIGIN:-}" ]; then
+        exec "$real" config --get "remote.$3.url"
+    fi
+    printf "%s\n" "$url"
+    exit 0
+fi
+# Successful merge fixtures fetch locally even when testing equivalent SSH URLs.
+case " $* " in
+    *" fetch -q origin "*)
+        [ "${AGENTIC_FIXTURE_FETCH_FAIL:-0}" != 1 ] || exit 101
+        exec "$real" -c "remote.origin.url=${AGENTIC_FIXTURE_LOCAL_ORIGIN:?}" "$@" ;;
+esac
+exec "$real" "$@"

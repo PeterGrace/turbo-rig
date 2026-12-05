@@ -1,0 +1,35 @@
+# Reusable agentic development lessons
+
+Distilled from okf_mcp's workflow incidents and reviews; implementation-specific prescriptions were removed. These supplement AGENTS.md, not expand a task's scope. Each new entry should identify the failure, preventive rule and evidence that demonstrates it. Put domain-specific rules in the adopting project's guidance.
+
+## Execution and supervision
+
+- **A timeout must bound shutdown too.** A command that ignores TERM can consume its whole shutdown grace after its run budget. Reserve cleanup time inside outer deadlines; test a stubborn child and assert actual elapsed time, not just tick counts.
+- **Captured output can defeat a timeout.** A detached descendant holding a command-substitution pipe open prevents EOF after its parent exits. Capture bounded calls to registered temporary files with closed stdin; test a detached output holder and preserve partial output. Use `agentic_run_captured`, not `$(agentic_run_bounded ...)`.
+- **A successful parent can leave work behind.** Stop owned process-group descendants on success and failure as well as timeout; keep the resource lock until cleanup ends. Test descendants that ignore TERM and children that would inherit the lock. Deliberately detached processes require explicit ownership outside this guarantee.
+- **Signal handling has acquisition gaps.** A signal between temp-file creation and registration leaks resources; cleanup inside a returning trap can resume into torn-down state. Use the library's atomic registration and deferred-signal protocol; test signals at acquisition and output boundaries.
+- **Background stdin may never close.** A leftover `cat`, `read` or `tee` can consume no CPU forever and prevent the next command from starting. Give background commands explicit input or closed stdin; inspect silent jobs rather than waiting indefinitely.
+- **An agent can stop without a hung process.** Record expected reports and inspect worktree activity with the watchdog. On an alert, inspect logs, commits and forge state yourself; do not just message the agent again. A completed process or quiet watchdog is not a completed handoff.
+- **Activity evidence must be plausible and private.** Process ages can wrap or become stale during exit. Compare against uptime and reread before alarming. Report PID/name/cwd, not command lines that may contain credentials. Failed scans establish unknown activity, not health.
+
+## Verification
+
+- **A regression test must detect the regression.** Run it without the fix where practical, then restore the fix and rerun. Ensure build caches see the restored content; a stale binary is not verification.
+- **Synchronize races; do not guess delays.** Force the interleaving with barriers, held resources or observable conditions; bound every wait and release on assertion failure. Start a deadline when the operation it bounds begins. Assert only ordering the system guarantees.
+- **Test-owned fake processes need test-owned lifetimes.** Release them with a fixture signal or file, not a short sleep that expires before a loaded test reaches its assertion.
+- **Green development checks can miss a broken shipping build.** Run the real production build with its pinned toolchain/configuration when affected. Include embedded scripts, templates and user-visible strings in syntax checks; a wording-only change can break executable content.
+- **Every check result has a revision.** Reverify affected behavior after merges and fixes; report one full green run on the final head, every flake and retry, and any skipped coverage. Do not borrow another agent's test counts.
+- **The test harness can become the bottleneck.** Make poll intervals configurable, measure real elapsed bounds, and parallelize independent fixtures in separate process groups. Keep timing-sensitive cases isolated; never discard timeout coverage merely to make the suite fast.
+
+## Review and integration
+
+- **A review of an earlier head is not a review of this head.** Track reviewed SHA, reviewer identity and rounds. At the explicit cap, earlier review can satisfy only the mechanical exception; final fixes still need verification and unresolved critical blockers still forbid integration.
+- **An answered thread is not a resolved finding.** Every inline comment gets a reply, but the coordinator must assess whether its content is fixed, disputed with evidence, or tracked. Scripts cannot judge correctness from the presence of a reply.
+- **API failure is not permission to downgrade.** Validate forge/repository identity before work. A failed lookup establishes nothing; do not treat it as no findings, no checks, or permission to use another integration path.
+- **Pin the state you inspected.** Merge the inspected head conditionally where supported; reject or reverify concurrent updates. A normal Git push alone does not establish review closure or head-pinned PR integration.
+- **Claims must match the final diff.** Recompute scope/file inventories after every final artifact or review fix, not before adding the last file. Update PR descriptions and handoffs from the actual final state.
+- **Cleanup must refuse before destroying.** Verify registered worktree identity, clean status, inactive resources and appropriate branch ancestry before cleanup actions. A cleanup hook must never delete shared caches or conceal dirty work. Test refusals with hooks that would leave a marker if invoked.
+
+## Applying lessons
+
+Inspect sibling paths when fixing a pattern, but keep changes within authorized scope; report adjacent findings rather than silently broadening the task. Preserve the underlying failure mechanism when generalizing a rule. Optional technical examples are in [lessons-technical.md](lessons-technical.md); they are not mandatory dependencies. See [README.md](README.md) for provenance.
