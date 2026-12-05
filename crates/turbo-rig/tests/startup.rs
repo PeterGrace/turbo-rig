@@ -57,12 +57,103 @@ fn unconfigured_launch_exits_without_a_provider() {
 }
 
 #[test]
-fn unsupported_config_check_fails_instead_of_claiming_success() {
+fn config_check_reports_errors_without_exposing_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let global = dir.path().join("global");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&global).unwrap();
+    std::fs::write(
+        global.join("config.toml"),
+        "unknown = 'fixture-secret-value'\n",
+    )
+    .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_turbo-rig"))
         .env_clear()
         .arg("--check-config")
+        .arg("--project")
+        .arg(&project)
+        .arg("--config-dir")
+        .arg(&global)
         .output()
-        .expect("run unimplemented config check");
+        .expect("run config check");
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("not implemented"));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(combined.contains("config.toml"));
+    assert!(!combined.contains("fixture-secret-value"));
+}
+
+#[test]
+fn xdg_config_home_is_used_and_no_git_project_falls_back_to_launch_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let xdg = dir.path().join("xdg");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(xdg.join("turbo-rig")).unwrap();
+    std::fs::write(xdg.join("turbo-rig/config.toml"), "bogus = true\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_turbo-rig"))
+        .env_clear()
+        .env("XDG_CONFIG_HOME", &xdg)
+        .current_dir(&project)
+        .arg("--check-config")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("config.toml"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn configured_check_config_uses_no_network_syscalls() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let global = dir.path().join("global");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&global).unwrap();
+    std::fs::write(
+        global.join("config.toml"),
+        "[providers.demo]\nbackend = 'openai'\nendpoint = 'https://example.com'\n",
+    )
+    .unwrap();
+    let trace = dir.path().join("network.trace");
+    let output = Command::new("strace")
+        .args(["-f", "-e", "trace=network", "-o"])
+        .arg(&trace)
+        .arg(env!("CARGO_BIN_EXE_turbo-rig"))
+        .env_clear()
+        .arg("--check-config")
+        .arg("--project")
+        .arg(&project)
+        .arg("--config-dir")
+        .arg(&global)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = std::fs::read_to_string(trace).unwrap();
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.contains("socket(") || line.contains("connect("))
+    );
+}
+
+#[test]
+fn config_check_succeeds_for_empty_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_turbo-rig"))
+        .env_clear()
+        .arg("--check-config")
+        .arg("--project")
+        .arg(&project)
+        .arg("--config-dir")
+        .arg(dir.path().join("config"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
 }

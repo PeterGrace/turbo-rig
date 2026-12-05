@@ -5,4 +5,27 @@ pub enum AppError {
     /// A configured resource bound cannot be zero.
     #[error("limit {0} must be greater than zero")]
     InvalidLimit(&'static str),
+    /// A configuration file or setting is invalid; values are deliberately omitted.
+    #[error("invalid configuration in {0}; check its syntax and supported keys")]
+    InvalidConfig(&'static str),
+    /// A filesystem operation failed without exposing file contents.
+    #[error("configuration filesystem operation failed: {0}")]
+    ConfigIo(&'static str),
+    /// The loaded configuration no longer matches disk.
+    #[error("configuration changed on disk; reload before saving")]
+    ConfigConflict,
+    /// Configuration input is not a regular file or uses a forbidden symlink.
+    #[error("configuration input must be a regular file without symlinks")]
+    ConfigInputType,
+    /// Configuration input exceeds its allowed byte limit.
+    #[error("configuration input exceeds its byte limit")]
+    ConfigInputTooLarge,
+    /// Replacement occurred but its durability or refreshed state could not be confirmed.
+    #[error(
+        "settings may have been saved but confirmation failed; reload and inspect the backup before retrying"
+    )]
+    ConfigSaveUncertain,
+    /// An explicit project trust approval is required.
+    #[error("project configuration is not trusted; review and approve it before applying")]
+    ProjectUntrusted,
 }

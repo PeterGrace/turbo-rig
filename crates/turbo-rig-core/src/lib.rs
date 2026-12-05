@@ -1,5 +1,7 @@
 //! Shared contracts for the turbo-rig runtime.
 
+pub mod config;
+
 mod error;
 mod events;
 mod limits;
