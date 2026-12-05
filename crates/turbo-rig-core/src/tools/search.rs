@@ -93,6 +93,18 @@ struct GitMetadata {
     common: OwnedFd,
 }
 
+type FileIdentity = (u64, u64);
+type RepositoryIdentity = (FileIdentity, FileIdentity);
+
+fn fd_identity(fd: impl AsFd) -> Result<FileIdentity, ()> {
+    let stat = rustix::fs::fstat(fd).map_err(|_| ())?;
+    Ok((stat.st_dev, stat.st_ino))
+}
+
+fn metadata_identity(git: &GitMetadata) -> Result<RepositoryIdentity, ()> {
+    Ok((fd_identity(&git.git)?, fd_identity(&git.common)?))
+}
+
 fn optional_file(parent: impl AsFd, name: &str) -> Result<Option<OwnedFd>, ()> {
     use rustix::fs::{Mode, OFlags, openat};
     match openat(
@@ -198,8 +210,15 @@ fn git_metadata(dir: impl AsFd, limit: usize) -> Result<Option<GitMetadata>, ()>
 }
 
 fn read_repo_config(git: &GitMetadata, limit: usize, value: &mut Option<String>) -> Result<(), ()> {
+    let mut local = None;
     if let Some(file) = optional_file(&git.common, "config")? {
-        config_excludes(&read_open_file(file, limit)?, value)?;
+        config_excludes(&read_open_file(file, limit)?, &mut local)?;
+    }
+    if let Some(local) = local {
+        if !Path::new(&local).is_absolute() && !local.starts_with("~/") {
+            return Err(());
+        }
+        *value = Some(local);
     }
     // Worktree config is only meaningful with an extension flag; reject it until
     // that precedence is supported instead of silently ignoring an override.
@@ -210,7 +229,13 @@ fn read_repo_config(git: &GitMetadata, limit: usize, value: &mut Option<String>)
 }
 
 impl IgnoreRules {
-    fn push(&mut self, dir: impl AsFd, path: &Path, limit: usize) -> Result<(), ()> {
+    fn push(
+        &mut self,
+        dir: impl AsFd,
+        path: &Path,
+        limit: usize,
+        git: Option<&GitMetadata>,
+    ) -> Result<(), ()> {
         if let Some(rule) = add_ignore_file(&dir, std::ffi::OsStr::new(".ignore"), path, limit)? {
             self.ignores.push(rule);
         }
@@ -218,7 +243,7 @@ impl IgnoreRules {
         {
             self.gitignores.push(rule);
         }
-        if let Some(git) = git_metadata(&dir, limit)?
+        if let Some(git) = git
             && let Some(info) = optional_directory(&git.common, "info")?
             && let Some(rule) =
                 add_ignore_file(&info, std::ffi::OsStr::new("exclude"), path, limit)?
@@ -400,7 +425,8 @@ struct SearchState<'a> {
     limits: &'a Limits,
     cancel: &'a CancellationToken,
     after_enumeration: &'a mut dyn FnMut(&Path),
-    repository: Option<(u64, u64)>,
+    repository: Option<RepositoryIdentity>,
+    repository_dir: Option<FileIdentity>,
     glob: Option<&'a globset::GlobMatcher>,
     regex: Option<&'a regex::Regex>,
     key: &'a str,
@@ -419,19 +445,27 @@ impl SearchState<'_> {
             self.truncated = true;
             return Ok(());
         }
-        if let Some(git) = git_metadata(&dir, self.limits.file_read_bytes)? {
-            let stat = rustix::fs::fstat(&git.common).map_err(|_| ())?;
-            if self.repository != Some((stat.st_dev, stat.st_ino)) {
-                // A nested repository has independent configuration and ignore rules.
-                return Err(());
-            }
+        let git = git_metadata(&dir, self.limits.file_read_bytes)?;
+        let is_repo_dir = self.repository_dir == Some(fd_identity(&dir)?);
+        if is_repo_dir != git.is_some() {
+            return Err(());
+        }
+        if let Some(git) = &git
+            && self.repository != Some(metadata_identity(git)?)
+        {
+            return Err(());
         }
         let sizes = (
             rules.ignores.len(),
             rules.gitignores.len(),
             rules.excludes.len(),
         );
-        rules.push(&dir, &self.root.join(relative), self.limits.file_read_bytes)?;
+        rules.push(
+            &dir,
+            &self.root.join(relative),
+            self.limits.file_read_bytes,
+            git.as_ref(),
+        )?;
         let mut entries = BTreeSet::new();
         let mut scanned = 0usize;
         let mut directory_truncated = false;
@@ -654,7 +688,26 @@ fn execute_with_hooks(
     let Ok(no_follow_root) = bound_root.try_clone() else {
         return files::bounded(json!({"error":"path_changed"}), limit);
     };
+    let root_metadata_before = match git_metadata(&bound_root, limits.file_read_bytes) {
+        Ok(Some(git)) => match metadata_identity(&git) {
+            Ok(id) => Some(id),
+            Err(()) => return files::bounded(json!({"error":"path_changed"}), limit),
+        },
+        Ok(None) => None,
+        Err(()) => return files::bounded(json!({"error":"path_changed"}), limit),
+    };
     after_validation();
+    let root_metadata_after = match git_metadata(&bound_root, limits.file_read_bytes) {
+        Ok(Some(git)) => match metadata_identity(&git) {
+            Ok(id) => Some(id),
+            Err(()) => return files::bounded(json!({"error":"path_changed"}), limit),
+        },
+        Ok(None) => None,
+        Err(()) => return files::bounded(json!({"error":"path_changed"}), limit),
+    };
+    if root_metadata_before != root_metadata_after {
+        return files::bounded(json!({"error":"path_changed"}), limit);
+    }
     let global_root = match std::env::current_dir() {
         Ok(path) => path,
         Err(_) => return files::bounded(json!({"error":"path_changed"}), limit),
@@ -715,6 +768,8 @@ fn execute_with_hooks(
     // Discover the nearest repository from the pinned search root. Local config
     // has higher precedence than system and global config.
     let mut repository = None;
+    let mut repository_dir = None;
+    let mut repository_metadata = None;
     let mut probe = match bound_root.try_clone() {
         Ok(fd) => fd,
         Err(_) => return files::bounded(json!({"error":"path_changed"}), limit),
@@ -722,13 +777,15 @@ fn execute_with_hooks(
     loop {
         match git_metadata(&probe, limits.file_read_bytes) {
             Ok(Some(git)) => {
-                let Ok(stat) = rustix::fs::fstat(&git.common) else {
+                let Ok(identity) = metadata_identity(&git) else {
                     return files::bounded(json!({"error":"path_changed"}), limit);
                 };
                 if read_repo_config(&git, limits.file_read_bytes, &mut global_config).is_err() {
                     return files::bounded(json!({"error":"path_changed"}), limit);
                 }
-                repository = Some((stat.st_dev, stat.st_ino));
+                repository = Some(identity);
+                repository_dir = fd_identity(&probe).ok();
+                repository_metadata = Some(git);
                 break;
             }
             Ok(None) => {}
@@ -818,7 +875,26 @@ fn execute_with_hooks(
         let Some(path) = parent_path.parent() else {
             return files::bounded(json!({"error":"path_changed"}), limit);
         };
-        if rules.push(&next, path, limits.file_read_bytes).is_err() {
+        let identity = match fd_identity(&next) {
+            Ok(identity) => identity,
+            Err(()) => return files::bounded(json!({"error":"path_changed"}), limit),
+        };
+        let git = match git_metadata(&next, limits.file_read_bytes) {
+            Ok(git) => git,
+            Err(()) => return files::bounded(json!({"error":"path_changed"}), limit),
+        };
+        let relevant = if Some(identity) == repository_dir {
+            if git.as_ref().and_then(|g| metadata_identity(g).ok()) != repository {
+                return files::bounded(json!({"error":"path_changed"}), limit);
+            }
+            repository_metadata.as_ref()
+        } else {
+            None
+        };
+        if rules
+            .push(&next, path, limits.file_read_bytes, relevant)
+            .is_err()
+        {
             return files::bounded(json!({"error":"path_changed"}), limit);
         }
         parent_path = path;
@@ -833,6 +909,7 @@ fn execute_with_hooks(
         cancel,
         after_enumeration,
         repository,
+        repository_dir,
         glob: glob.as_ref(),
         regex: regex.as_ref(),
         key,
@@ -840,7 +917,19 @@ fn execute_with_hooks(
         visited: 0,
         truncated: false,
     };
-    if state.walk(&bound_root, Path::new(""), &mut rules).is_err() {
+    if state.walk(&bound_root, Path::new(""), &mut rules).is_err()
+        || match (repository_dir, repository) {
+            (Some(_), Some(expected)) => {
+                git_metadata(&probe, limits.file_read_bytes)
+                    .ok()
+                    .flatten()
+                    .and_then(|git| metadata_identity(&git).ok())
+                    != Some(expected)
+            }
+            (None, None) => false,
+            _ => true,
+        }
+    {
         return files::bounded(
             json!({"error": if cancel.is_cancelled() { "cancelled" } else { "path_changed" }}),
             limit,
@@ -853,6 +942,113 @@ fn execute_with_hooks(
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn nested_gitdir_sharing_common_directory_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let common = root.join(".git");
+        let alternate = root.join(".alternate-git");
+        let nested = root.join("nested");
+        std::fs::create_dir(&common).unwrap();
+        std::fs::create_dir(&alternate).unwrap();
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(alternate.join("commondir"), common.to_str().unwrap()).unwrap();
+        std::fs::write(
+            alternate.join("config.worktree"),
+            "[include]\n path = ignored\n",
+        )
+        .unwrap();
+        std::fs::write(
+            nested.join(".git"),
+            format!("gitdir: {}\n", alternate.display()),
+        )
+        .unwrap();
+        std::fs::write(nested.join("private.txt"), "needle").unwrap();
+        for name in ["search", "glob"] {
+            let result = execute(
+                root,
+                name,
+                &json!({"pattern": if name == "search" {"needle"} else {"*"}}),
+                &Limits::default(),
+                &CancellationToken::new(),
+                "",
+            );
+            assert_eq!(result["error"], "path_changed", "{name}: {result}");
+        }
+    }
+
+    #[test]
+    fn repository_metadata_changed_after_discovery_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join("visible.txt"), "needle").unwrap();
+        for name in ["search", "glob"] {
+            let replacement = root.join(".replacement");
+            std::fs::create_dir(&replacement).unwrap();
+            let result = execute_after_validation(
+                root,
+                name,
+                &json!({"pattern": if name == "search" {"needle"} else {"*"}}),
+                &Limits::default(),
+                &CancellationToken::new(),
+                "",
+                || {
+                    std::fs::rename(root.join(".git"), root.join(".original-git")).unwrap();
+                    std::fs::rename(&replacement, root.join(".git")).unwrap();
+                },
+            );
+            assert_eq!(result["error"], "path_changed", "{name}: {result}");
+            std::fs::rename(root.join(".git"), root.join(format!(".unused-new-{name}"))).unwrap();
+            std::fs::rename(root.join(".original-git"), root.join(".git")).unwrap();
+        }
+    }
+
+    #[test]
+    fn repository_metadata_replacement_fails_closed_for_both_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(
+            root.join(".git/config"),
+            "[core]\n repositoryformatversion = 0\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("visible.txt"), "needle").unwrap();
+        std::fs::write(root.join(".gitignore"), "original-git/\n").unwrap();
+        for name in ["search", "glob"] {
+            let replacement = root.join("replacement");
+            std::fs::create_dir(&replacement).unwrap();
+            std::fs::write(
+                replacement.join("config"),
+                "[core]\n repositoryformatversion = 0\n",
+            )
+            .unwrap();
+            let mut swapped = false;
+            let mut hook = |relative: &Path| {
+                if relative == Path::new("") && !swapped {
+                    std::fs::rename(root.join(".git"), root.join("original-git")).unwrap();
+                    std::fs::rename(&replacement, root.join(".git")).unwrap();
+                    swapped = true;
+                }
+            };
+            let result = execute_with_hooks(
+                root,
+                name,
+                &json!({"pattern": if name == "search" {"needle"} else {"*"}}),
+                &Limits::default(),
+                &CancellationToken::new(),
+                "",
+                || {},
+                &mut hook,
+            );
+            assert_eq!(result["error"], "path_changed", "{name}: {result}");
+            std::fs::rename(root.join(".git"), &replacement).unwrap();
+            std::fs::rename(root.join("original-git"), root.join(".git")).unwrap();
+            std::fs::rename(replacement, root.join(format!(".unused-{name}"))).unwrap();
+        }
+    }
 
     #[test]
     fn search_does_not_read_replaced_root() {

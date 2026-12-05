@@ -532,6 +532,51 @@ async fn local_git_excludes_override_is_honored_by_search_and_glob() {
 }
 
 #[tokio::test]
+async fn relative_local_git_excludes_fail_closed_for_both_tools() {
+    if std::env::var_os("TURBO_RIG_RELATIVE_FIXTURE").is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("empty-config");
+        std::fs::write(&global, "").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "relative_local_git_excludes_fail_closed_for_both_tools",
+                "--nocapture",
+            ])
+            .env("TURBO_RIG_RELATIVE_FIXTURE", "1")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", global)
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let f = Fixture::new(ApprovalMode::Dangerous, 64);
+    let root = &f.paths.project_root;
+    isolated_git(root, &["init", "-q"]);
+    isolated_git(
+        root,
+        &["config", "--local", "core.excludesFile", "private-ignore"],
+    );
+    std::fs::write(root.join("private-ignore"), "private.txt\n").unwrap();
+    std::fs::write(root.join("visible.txt"), "needle\n").unwrap();
+    std::fs::write(root.join("private.txt"), "needle\n").unwrap();
+    assert_search_tools(&f, root, "relative-local", true).await;
+}
+
+#[tokio::test]
 async fn local_git_include_fails_closed_for_search_and_glob() {
     if std::env::var_os("TURBO_RIG_LOCAL_INCLUDE_FIXTURE").is_none() {
         let dir = tempfile::tempdir().unwrap();

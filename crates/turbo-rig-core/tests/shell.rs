@@ -55,30 +55,112 @@ async fn wait_for(path: &Path) {
 struct ProcessIdentity {
     pid: u32,
     start_time: String,
+    parent: String,
+}
+
+#[derive(Debug)]
+enum ProcessState {
+    Gone,
+    Reused {
+        current_start: String,
+    },
+    Zombie {
+        parent: String,
+        reparented: bool,
+    },
+    Live {
+        state: String,
+        parent: String,
+        reparented: bool,
+    },
+    Unknown(String),
 }
 
 impl ProcessIdentity {
     fn capture(pid: u32) -> Self {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
         let (_, tail) = stat.rsplit_once(") ").unwrap();
-        let start_time = tail.split_whitespace().nth(19).unwrap().to_owned();
-        Self { pid, start_time }
+        let fields: Vec<_> = tail.split_whitespace().collect();
+        let start_time = fields[19].to_owned();
+        let parent = fields[1].to_owned();
+        Self {
+            pid,
+            start_time,
+            parent,
+        }
     }
 
-    fn running(&self) -> bool {
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", self.pid)) else {
-            return false;
+    fn status(&self) -> ProcessState {
+        let stat = match std::fs::read_to_string(format!("/proc/{}/stat", self.pid)) {
+            Ok(stat) => stat,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ProcessState::Gone,
+            Err(e) => return ProcessState::Unknown(e.to_string()),
         };
         let Some((_, tail)) = stat.rsplit_once(") ") else {
-            return true;
+            return ProcessState::Unknown("malformed stat".into());
         };
         let fields: Vec<_> = tail.split_whitespace().collect();
-        fields
-            .get(19)
-            .is_some_and(|start| *start == self.start_time)
-            && fields
-                .first()
-                .is_none_or(|state| *state != "Z" && *state != "X")
+        let (Some(state), Some(parent), Some(start)) =
+            (fields.first(), fields.get(1), fields.get(19))
+        else {
+            return ProcessState::Unknown("short stat".into());
+        };
+        if *start != self.start_time {
+            return ProcessState::Reused {
+                current_start: (*start).to_owned(),
+            };
+        }
+        let parent = (*parent).to_owned();
+        let reparented = parent != self.parent;
+        if *state == "Z" || *state == "X" {
+            ProcessState::Zombie { parent, reparented }
+        } else {
+            ProcessState::Live {
+                state: (*state).to_owned(),
+                parent,
+                reparented,
+            }
+        }
+    }
+
+    async fn assert_stopped(&self) {
+        let result = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match self.status() {
+                    ProcessState::Live { .. } => tokio::time::sleep(Duration::from_millis(5)).await,
+                    state => return state,
+                }
+            }
+        })
+        .await;
+        match result.unwrap_or_else(|_| {
+            panic!(
+                "owned pid {} remained live after cleanup: {:?}",
+                self.pid,
+                self.status()
+            )
+        }) {
+            ProcessState::Gone => {}
+            ProcessState::Reused { current_start } => eprintln!(
+                "owned pid {} reused: old={} current={current_start}",
+                self.pid, self.start_time
+            ),
+            ProcessState::Zombie { parent, reparented } => eprintln!(
+                "owned pid {} zombie: parent={parent} reparented={reparented}",
+                self.pid
+            ),
+            ProcessState::Live {
+                state,
+                parent,
+                reparented,
+            } => panic!(
+                "owned pid {} still live: state={state} parent={parent} reparented={reparented}",
+                self.pid
+            ),
+            ProcessState::Unknown(reason) => {
+                panic!("owned pid {} status unknown: {reason}", self.pid)
+            }
+        }
     }
 }
 
@@ -157,10 +239,7 @@ async fn timeout_kills_owned_descendant_but_not_unrelated_process() {
         ToolOutcome::TimedOut | ToolOutcome::Uncertain
     ));
     assert!(tools.drain(Duration::from_secs(2)).await);
-    assert!(
-        !descendant.running(),
-        "owned descendant still running after drain"
-    );
+    descendant.assert_stopped().await;
     let value = tools
         .take_shell_result(&CallId("timeout".into()))
         .expect("timeout result retained");
@@ -213,7 +292,7 @@ async fn cancellation_after_barrier_drains_and_retains_result() {
         ToolOutcome::Uncertain
     );
     assert!(tools.drain(Duration::from_secs(3)).await);
-    assert!(!descendant.running(), "owned descendant still running");
+    descendant.assert_stopped().await;
     let result = tools
         .take_shell_result(&CallId("cancel".into()))
         .expect("retained completion");
@@ -282,7 +361,7 @@ async fn successful_shell_cleans_owned_descendant() {
         ToolOutcome::Success(_) | ToolOutcome::Uncertain
     ));
     assert!(tools.drain(Duration::from_secs(2)).await);
-    assert!(!descendant.running(), "owned descendant still running");
+    descendant.assert_stopped().await;
 }
 
 #[tokio::test]
