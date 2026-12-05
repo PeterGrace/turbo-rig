@@ -115,7 +115,13 @@ impl GuardedExecutor {
                     if self.broker.inner.valid_permit(&state, &permit).is_err() {
                         return Poll::Ready(Ok(ToolOutcome::Denied));
                     }
-                    // First poll is the dispatch linearization point under the registry lock.
+                    if cancel.is_cancelled() {
+                        return Poll::Ready(Ok(ToolOutcome::Cancelled));
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Poll::Ready(Ok(ToolOutcome::TimedOut));
+                    }
+                    // The last liveness check is the dispatch linearization point.
                     // No lock is held across subsequent backend waits or any human wait.
                     let registration = &state.registry[&permit.proposal.identity.key()];
                     let mut started = registration

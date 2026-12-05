@@ -81,8 +81,10 @@ at most 128 ASCII alphanumeric/`-_:`, identity fields at most 256 bytes, proposa
 at most `evaluator_input_bytes` each. The controller must generate unique session call IDs and
 apply the separate per-turn budget. Do not reconstruct a broker during an active turn to reset IDs.
 
-No policy lock spans a human wait. The final validation and first backend poll share the registry
-lock as the dispatch linearization point; later backend polls run without it. Backend closures
+No policy lock spans a human wait. The final validation, subsequent cancellation/deadline check,
+and first backend poll share the registry lock. The last liveness check is the dispatch
+linearization point; later cancellation or expiry cannot roll back dispatch. Later backend polls
+run without the lock. Backend closures
 must not synchronously re-enter the broker/registry during that first poll.
 
 ## Cancellation and outcomes
