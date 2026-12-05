@@ -16,7 +16,13 @@ use turbo_rig_core::{approval::*, config::ApprovalMode};
 
 #[tokio::test(start_paused = true)]
 async fn cancellation_or_deadline_during_final_dispatch_validation_prevents_backend_start() {
-    for mode in ["deadline", "cancel", "valid"] {
+    for mode in [
+        "deadline",
+        "cancel",
+        "valid",
+        "invalid-cancel",
+        "invalid-deadline",
+    ] {
         let mut f = Fixture::new(ApprovalMode::Ask, 64);
         let checks = Arc::new(AtomicUsize::new(0));
         let validator_checks = checks.clone();
@@ -38,7 +44,12 @@ async fn cancellation_or_deadline_during_final_dispatch_validation_prevents_back
                             .recv_timeout(Duration::from_secs(5))
                             .unwrap();
                     }
-                    Ok(())
+                    if mode.starts_with("invalid-") && validator_checks.load(Ordering::SeqCst) == 4
+                    {
+                        Err(turbo_rig_core::AppError::InvalidProposal)
+                    } else {
+                        Ok(())
+                    }
                 },
                 move |_, _| {
                     calls.fetch_add(1, Ordering::SeqCst);
@@ -79,8 +90,8 @@ async fn cancellation_or_deadline_during_final_dispatch_validation_prevents_back
         // Validation blocks only the dedicated thread, with a real bounded release wait.
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         match mode {
-            "cancel" => cancel.cancel(),
-            "deadline" => tokio::time::advance(Duration::from_secs(31)).await,
+            "cancel" | "invalid-cancel" => cancel.cancel(),
+            "deadline" | "invalid-deadline" => tokio::time::advance(Duration::from_secs(31)).await,
             _ => (),
         }
         release_tx.send(()).unwrap();
@@ -89,18 +100,23 @@ async fn cancellation_or_deadline_during_final_dispatch_validation_prevents_back
             .unwrap()
             .unwrap();
         assert_eq!(checks.load(Ordering::SeqCst), 4);
-        if mode == "valid" {
-            assert!(matches!(result, ToolOutcome::Success(_)));
-            assert_eq!(f.count(), 1);
-        } else {
-            assert!(
-                matches!(
-                    result,
-                    ToolOutcome::Cancelled | ToolOutcome::Denied | ToolOutcome::TimedOut
-                ),
-                "{mode}: {result:?}"
-            );
-            assert_eq!(f.count(), 0, "backend invoked after {mode}");
+        match mode {
+            "valid" => {
+                assert!(matches!(result, ToolOutcome::Success(_)));
+                assert_eq!(f.count(), 1);
+            }
+            "cancel" => {
+                assert_eq!(result, ToolOutcome::Cancelled);
+                assert_eq!(f.count(), 0);
+            }
+            "deadline" => {
+                assert_eq!(result, ToolOutcome::TimedOut);
+                assert_eq!(f.count(), 0);
+            }
+            _ => {
+                assert_eq!(result, ToolOutcome::Denied);
+                assert_eq!(f.count(), 0);
+            }
         }
     }
 }
