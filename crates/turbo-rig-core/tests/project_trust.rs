@@ -172,6 +172,32 @@ fn untrusted_special_file_child() {
 }
 
 #[test]
+fn approving_obsolete_preview_rejects_changed_permissions_without_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let global = dir.path().join("global");
+    fs::create_dir_all(project.join(".turbo-rig")).unwrap();
+    let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
+    let preview =
+        ConfigLoader::load(&paths, &EnvOverrides::default(), &CliOverrides::default()).unwrap();
+    fs::write(
+        project.join(".turbo-rig/permissions.toml"),
+        "dangerous = true\n",
+    )
+    .unwrap();
+    let result = TrustStore::new(&paths).approve(&preview.project_id, &preview.project_digest);
+    assert!(matches!(
+        result,
+        Err(turbo_rig_core::AppError::ConfigConflict)
+    ));
+    let changed =
+        ConfigLoader::load(&paths, &EnvOverrides::default(), &CliOverrides::default()).unwrap();
+    assert!(!changed.project_trusted);
+    assert!(!changed.settings.permissions.dangerous);
+    assert!(!global.join("trust.json").exists());
+}
+
+#[test]
 fn project_approval_is_invalidated_by_permission_edits() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");
