@@ -1,0 +1,17 @@
+//! Shared contracts for the turbo-rig runtime.
+
+mod error;
+mod events;
+mod limits;
+mod types;
+
+pub use error::AppError;
+pub use events::{RuntimeCommand, RuntimeEvent};
+pub use limits::Limits;
+pub use types::{
+    CallId, Fingerprint, FlowId, ModelSelection, ProjectId, ProviderName, Scope, ServerId,
+    SessionId,
+};
+
+/// An object-safe, sendable future returning a core result.
+pub type AppFuture<'a, T> = futures::future::BoxFuture<'a, Result<T, AppError>>;
