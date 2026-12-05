@@ -52,12 +52,12 @@ impl Inner {
         }
         let authorize = || {
             let pending = state.pending.get(id).ok_or(AppError::InvalidProposal)?;
-            if tokio::time::Instant::now() >= pending.deadline
-                || pending.cancel.is_cancelled()
-                || pending.reply.is_closed()
-                || pending.permit.revision != permit.revision
+            if pending.permit.revision != permit.revision
                 || pending.permit.proposal != permit.proposal
                 || self.valid_permit(state, &pending.permit).is_err()
+                || tokio::time::Instant::now() >= pending.deadline
+                || pending.cancel.is_cancelled()
+                || pending.reply.is_closed()
             {
                 return Err(AppError::InvalidProposal);
             }
