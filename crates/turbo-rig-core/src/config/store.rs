@@ -68,7 +68,7 @@ pub struct ConfigStore {
 }
 
 #[cfg(test)]
-type TestHook = Box<dyn Fn(TestStage) -> Result<(), AppError> + Send + Sync>;
+type TestHook = Box<dyn Fn(TestStage) -> std::io::Result<()> + Send + Sync>;
 
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,7 +99,7 @@ impl ConfigStore {
     }
 
     #[cfg(test)]
-    fn test_stage(&self, stage: TestStage) -> Result<(), AppError> {
+    fn test_stage(&self, stage: TestStage) -> std::io::Result<()> {
         if let Some(hook) = &self.hook {
             hook(stage)?;
         }
@@ -113,18 +113,23 @@ impl ConfigStore {
         bytes: &[u8],
         stage: TestStage,
     ) -> Result<(), AppError> {
-        super::trust::atomic_write_with(path, bytes, |file, path| {
-            self.test_stage(stage)?;
-            file.persist(path)
-                .map_err(|_| AppError::ConfigIo("replace settings file"))?;
-            if stage == TestStage::Replace {
-                self.test_stage(TestStage::Confirm)?;
-            }
-            if stage == TestStage::Suspend {
-                self.test_stage(TestStage::SuspendConfirm)?;
-            }
-            Ok(())
-        })
+        super::trust::atomic_write_with(
+            path,
+            bytes,
+            |file, path| {
+                self.test_stage(stage)?;
+                file.persist(path).map(|_| ()).map_err(|err| err.error)
+            },
+            |parent| {
+                if stage == TestStage::Replace {
+                    self.test_stage(TestStage::Confirm)?;
+                }
+                if stage == TestStage::Suspend {
+                    self.test_stage(TestStage::SuspendConfirm)?;
+                }
+                std::fs::File::open(parent)?.sync_all()
+            },
+        )
     }
 
     /// Save one settings file atomically after rejecting stale generation or disk changes.
@@ -336,13 +341,7 @@ mod tests {
             let mut store = ConfigStore::new(paths.clone(), env.clone(), cli.clone(), snapshot);
             store.hook = Some(Box::new(move |s| {
                 if s == stage {
-                    Err(
-                        if s == TestStage::Confirm || s == TestStage::SuspendConfirm {
-                            AppError::ConfigSaveUncertain
-                        } else {
-                            AppError::ConfigIo("injected save failure")
-                        },
-                    )
+                    Err(std::io::Error::other("injected operation failure"))
                 } else {
                     Ok(())
                 }
@@ -360,7 +359,7 @@ mod tests {
             } else {
                 assert!(matches!(
                     result,
-                    Err(AppError::ConfigIo("injected save failure"))
+                    Err(AppError::ConfigIo("replace settings file"))
                 ));
             }
             assert_eq!(

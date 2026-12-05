@@ -148,7 +148,8 @@ pub(crate) fn read_files(root: &Path) -> Result<SettingsFiles, AppError> {
 pub(crate) fn atomic_write_with(
     path: &Path,
     bytes: &[u8],
-    replace: impl FnOnce(tempfile::NamedTempFile, &Path) -> Result<(), AppError>,
+    replace: impl FnOnce(tempfile::NamedTempFile, &Path) -> std::io::Result<()>,
+    confirm: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<(), AppError> {
     let parent = path.parent().ok_or(AppError::ConfigIo("settings parent"))?;
     fs::create_dir_all(parent).map_err(|_| AppError::ConfigIo("create settings directory"))?;
@@ -159,18 +160,17 @@ pub(crate) fn atomic_write_with(
     file.as_file()
         .sync_all()
         .map_err(|_| AppError::ConfigIo("sync settings file"))?;
-    replace(file, path)?;
-    std::fs::File::open(parent)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|_| AppError::ConfigSaveUncertain)
+    replace(file, path).map_err(|_| AppError::ConfigIo("replace settings file"))?;
+    confirm(parent).map_err(|_| AppError::ConfigSaveUncertain)
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
-    atomic_write_with(path, bytes, |file, path| {
-        file.persist(path)
-            .map_err(|_| AppError::ConfigIo("replace settings file"))?;
-        Ok(())
-    })
+    atomic_write_with(
+        path,
+        bytes,
+        |file, path| file.persist(path).map(|_| ()).map_err(|err| err.error),
+        |parent| std::fs::File::open(parent)?.sync_all(),
+    )
 }
 
 pub(crate) fn lock(root: &Path) -> Result<std::fs::File, AppError> {
@@ -221,9 +221,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, b"original").unwrap();
-        let result = super::atomic_write_with(&path, b"replacement", |_, _| {
-            Err(crate::AppError::ConfigIo("injected replace failure"))
-        });
+        let result = super::atomic_write_with(
+            &path,
+            b"replacement",
+            |_, _| Err(std::io::Error::other("injected replace failure")),
+            |_| Ok(()),
+        );
         assert!(result.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"original");
     }
