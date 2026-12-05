@@ -194,6 +194,7 @@ impl ConfigStore {
             let backup_name = name.replace('/', "_") + ".bak";
             atomic_write(&backup_root.join(backup_name), &previous)?;
         }
+        let mut project_directory = None;
         if scope == Scope::Project {
             use std::os::fd::AsRawFd;
             let directory = ensure_project_destination(&self.paths, name)?;
@@ -211,11 +212,20 @@ impl ConfigStore {
                     .parent()
                     .ok_or(AppError::ConfigSaveUncertain)?,
             )?;
+            project_directory = Some(directory);
         } else {
             atomic_write(&root.join(name), &bytes)?;
         }
         let mut next = ConfigLoader::load(&self.paths, &self.env, &self.cli)
             .map_err(|_| AppError::ConfigSaveUncertain)?;
+        if let Some(directory) = project_directory {
+            check_directory_identity(
+                &directory,
+                root.join(name)
+                    .parent()
+                    .ok_or(AppError::ConfigSaveUncertain)?,
+            )?;
+        }
         next.generation = next_generation;
         *current = next.clone();
         Ok(next)

@@ -138,7 +138,7 @@ repository edits from self-authorizing through the configuration loader, not a h
 with the same user's filesystem authority: unrestricted shell access can tamper with user state,
 and this design does not claim resistance to that or OS confinement.
 
-> **Corrected (issue #5).** 2026-12-05: Harness saves serialize using a bounded lock, recheck the loaded generation and current disk digest, preserve an owner-private recoverable previous version, and atomically replace one file. Non-cooperating editors do not take this lock and can race the final check and rename; this is not a filesystem compare-and-swap guarantee. The user explicitly approved this boundary. Project saves require separate explicit approval of the resulting digest; neither a save nor recovery auto-approves project configuration.
+> **Corrected (issue #5).** 2026-12-05: Harness saves serialize using a bounded lock, recheck the loaded generation and current disk digest, preserve an owner-private recoverable previous version, and atomically replace one file. Non-cooperating editors do not take this lock and can race the final check and rename or replace a directory after the final identity check; this is not a filesystem compare-and-swap guarantee. The user explicitly approved this boundary. Project saves require separate explicit approval of the resulting digest; neither a save nor recovery auto-approves project configuration.
 
 Model provider identity and tool source identity are separate. A tool identity includes source
 kind, stable source ID, and tool name; source grants bind to an endpoint/launch-config fingerprint.
