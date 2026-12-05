@@ -91,6 +91,85 @@ fn saving_one_limit_preserves_other_scoped_limits() {
 }
 
 #[test]
+fn oversized_prompt_save_is_rejected_before_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let global = dir.path().join("global");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(global.join("prompts")).unwrap();
+    let target = global.join("prompts/auto-approval.md");
+    fs::write(&target, "old").unwrap();
+    let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
+    let env = EnvOverrides::default();
+    let cli = CliOverrides::default();
+    let snapshot = ConfigLoader::load(&paths, &env, &cli).unwrap();
+    let store = ConfigStore::new(paths, env, cli, snapshot);
+    let result = store.save(
+        Scope::Global,
+        SettingsPatch {
+            auto_prompt: Some("x".repeat(256 * 1024 + 1)),
+            ..Default::default()
+        },
+        0,
+    );
+    assert!(matches!(
+        result,
+        Err(turbo_rig_core::AppError::ConfigInputTooLarge)
+    ));
+    assert_eq!(fs::read_to_string(target).unwrap(), "old");
+}
+
+#[test]
+fn project_prompt_save_accepts_limit_and_rejects_over_limit_before_trust_changes() {
+    use turbo_rig_core::config::TrustStore;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let global = dir.path().join("global");
+    fs::create_dir_all(project.join(".turbo-rig/prompts")).unwrap();
+    let target = project.join(".turbo-rig/prompts/auto-approval.md");
+    fs::write(&target, "old").unwrap();
+    let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
+    let env = EnvOverrides::default();
+    let cli = CliOverrides::default();
+    let snapshot = ConfigLoader::load(&paths, &env, &cli).unwrap();
+    TrustStore::new(&paths)
+        .approve(&snapshot.project_id, &snapshot.project_digest)
+        .unwrap();
+    let snapshot = ConfigLoader::load(&paths, &env, &cli).unwrap();
+    let store = ConfigStore::new(paths.clone(), env.clone(), cli.clone(), snapshot);
+    let over = store.save(
+        Scope::Project,
+        SettingsPatch {
+            auto_prompt: Some("x".repeat(256 * 1024 + 1)),
+            ..Default::default()
+        },
+        0,
+    );
+    assert!(matches!(
+        over,
+        Err(turbo_rig_core::AppError::ConfigInputTooLarge)
+    ));
+    assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+    assert!(
+        ConfigLoader::load(&paths, &env, &cli)
+            .unwrap()
+            .project_trusted
+    );
+    let at_limit = store
+        .save(
+            Scope::Project,
+            SettingsPatch {
+                auto_prompt: Some("x".repeat(256 * 1024)),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    assert!(!at_limit.project_trusted);
+    assert_eq!(fs::metadata(target).unwrap().len(), 256 * 1024);
+}
+
+#[test]
 fn invalid_patch_preserves_existing_files() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");

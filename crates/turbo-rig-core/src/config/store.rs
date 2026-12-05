@@ -75,6 +75,7 @@ type TestHook = Box<dyn Fn(TestStage) -> Result<(), AppError> + Send + Sync>;
 enum TestStage {
     Backup,
     Suspend,
+    SuspendConfirm,
     Replace,
     Confirm,
 }
@@ -103,6 +104,27 @@ impl ConfigStore {
             hook(stage)?;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn test_write(
+        &self,
+        path: &std::path::Path,
+        bytes: &[u8],
+        stage: TestStage,
+    ) -> Result<(), AppError> {
+        super::trust::atomic_write_with(path, bytes, |file, path| {
+            self.test_stage(stage)?;
+            file.persist(path)
+                .map_err(|_| AppError::ConfigIo("replace settings file"))?;
+            if stage == TestStage::Replace {
+                self.test_stage(TestStage::Confirm)?;
+            }
+            if stage == TestStage::Suspend {
+                self.test_stage(TestStage::SuspendConfirm)?;
+            }
+            Ok(())
+        })
     }
 
     /// Save one settings file atomically after rejecting stale generation or disk changes.
@@ -191,6 +213,7 @@ impl ConfigStore {
                 patch.auto_prompt.unwrap_or_default().into_bytes(),
             )
         };
+        super::trust::validate_size(name, &bytes)?;
         let mut candidate = read_files(root)?;
         let previous = candidate
             .iter()
@@ -217,7 +240,12 @@ impl ConfigStore {
             };
             let backup_name = name.replace('/', "_") + ".bak";
             #[cfg(test)]
-            self.test_stage(TestStage::Backup)?;
+            self.test_write(
+                &backup_root.join(&backup_name),
+                &previous,
+                TestStage::Backup,
+            )?;
+            #[cfg(not(test))]
             atomic_write(&backup_root.join(backup_name), &previous)?;
         }
         let mut project_directory = None;
@@ -225,7 +253,11 @@ impl ConfigStore {
             use std::os::fd::AsRawFd;
             let directory = ensure_project_destination(&self.paths, name)?;
             #[cfg(test)]
-            self.test_stage(TestStage::Suspend)?;
+            super::TrustStore::new(&self.paths)
+                .suspend_with(&current.project_id, |path, bytes| {
+                    self.test_write(path, bytes, TestStage::Suspend)
+                })?;
+            #[cfg(not(test))]
             super::TrustStore::new(&self.paths).suspend(&current.project_id)?;
             let basename = std::path::Path::new(name)
                 .file_name()
@@ -234,10 +266,9 @@ impl ConfigStore {
                 std::path::PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
                     .join(basename);
             #[cfg(test)]
-            self.test_stage(TestStage::Replace)?;
+            self.test_write(&pinned, &bytes, TestStage::Replace)?;
+            #[cfg(not(test))]
             atomic_write(&pinned, &bytes)?;
-            #[cfg(test)]
-            self.test_stage(TestStage::Confirm)?;
             check_directory_identity(
                 &directory,
                 root.join(name)
@@ -274,6 +305,7 @@ mod tests {
         for stage in [
             TestStage::Backup,
             TestStage::Suspend,
+            TestStage::SuspendConfirm,
             TestStage::Replace,
             TestStage::Confirm,
         ] {
@@ -304,11 +336,13 @@ mod tests {
             let mut store = ConfigStore::new(paths.clone(), env.clone(), cli.clone(), snapshot);
             store.hook = Some(Box::new(move |s| {
                 if s == stage {
-                    Err(if s == TestStage::Confirm {
-                        AppError::ConfigSaveUncertain
-                    } else {
-                        AppError::ConfigIo("injected save failure")
-                    })
+                    Err(
+                        if s == TestStage::Confirm || s == TestStage::SuspendConfirm {
+                            AppError::ConfigSaveUncertain
+                        } else {
+                            AppError::ConfigIo("injected save failure")
+                        },
+                    )
                 } else {
                     Ok(())
                 }
@@ -321,7 +355,7 @@ mod tests {
                 },
                 0,
             );
-            if stage == TestStage::Confirm {
+            if stage == TestStage::Confirm || stage == TestStage::SuspendConfirm {
                 assert!(matches!(result, Err(AppError::ConfigSaveUncertain)));
             } else {
                 assert!(matches!(

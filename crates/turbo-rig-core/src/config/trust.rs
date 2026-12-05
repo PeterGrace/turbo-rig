@@ -39,6 +39,19 @@ type SettingsFiles = Vec<(&'static str, Option<Vec<u8>>)>;
 const CONFIG_MAX_BYTES: u64 = 1024 * 1024;
 const PROMPT_MAX_BYTES: u64 = 256 * 1024;
 
+pub(crate) fn validate_size(name: &str, bytes: &[u8]) -> Result<(), AppError> {
+    let limit = if name == "prompts/auto-approval.md" {
+        PROMPT_MAX_BYTES
+    } else {
+        CONFIG_MAX_BYTES
+    };
+    if bytes.len() as u64 > limit {
+        Err(AppError::ConfigInputTooLarge)
+    } else {
+        Ok(())
+    }
+}
+
 fn bounded_read(mut reader: impl Read, limit: u64) -> Result<Vec<u8>, AppError> {
     let mut bytes = Vec::new();
     reader
@@ -132,7 +145,7 @@ pub(crate) fn read_files(root: &Path) -> Result<SettingsFiles, AppError> {
         .collect()
 }
 
-fn atomic_write_with(
+pub(crate) fn atomic_write_with(
     path: &Path,
     bytes: &[u8],
     replace: impl FnOnce(tempfile::NamedTempFile, &Path) -> Result<(), AppError>,
@@ -288,14 +301,24 @@ impl TrustStore {
         serde_json::from_slice(&bytes).map_err(|_| AppError::InvalidConfig("trust.json"))
     }
 
-    pub(crate) fn suspend(&self, project: &ProjectId) -> Result<(), AppError> {
+    pub(crate) fn suspend_with(
+        &self,
+        project: &ProjectId,
+        write: impl FnOnce(&Path, &[u8]) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
         let mut records = self.records()?;
         if records.remove(&project.0).is_some() {
             let bytes = serde_json::to_vec_pretty(&records)
                 .map_err(|_| AppError::InvalidConfig("trust record"))?;
-            atomic_write(&self.paths.global.join("trust.json"), &bytes)?;
+            validate_size("trust.json", &bytes)?;
+            write(&self.paths.global.join("trust.json"), &bytes)?;
         }
         Ok(())
+    }
+
+    #[cfg(not(test))]
+    pub(crate) fn suspend(&self, project: &ProjectId) -> Result<(), AppError> {
+        self.suspend_with(project, atomic_write)
     }
 
     /// Approve the currently observed project content, never an obsolete preview.
@@ -318,6 +341,7 @@ impl TrustStore {
         records.insert(project.0.clone(), digest.0.clone());
         let bytes = serde_json::to_vec_pretty(&records)
             .map_err(|_| AppError::InvalidConfig("trust record"))?;
+        validate_size("trust.json", &bytes)?;
         atomic_write(&self.paths.global.join("trust.json"), &bytes)
     }
 }
