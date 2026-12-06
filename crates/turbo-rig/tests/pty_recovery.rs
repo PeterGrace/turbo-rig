@@ -254,6 +254,17 @@ fn a_closed_terminal_ends_the_process_and_its_owned_children() {
     wait_gone(&pid);
 }
 
+/// A state word redrawn only in part reads whole on the screen, though never in the stream:
+/// the row is drawn `[connecting]`, then only the differing cells (`ed] `) are redrawn.
+#[test]
+fn the_screen_reads_a_partly_redrawn_word_whole() {
+    let mut bytes = b"\x1b[?1049h\x1b[2J\x1b[3;5H docs [connecting] (global)".to_vec();
+    bytes.extend_from_slice(b"\x1b[3;19Hed] (global)  ");
+    assert!(!pty::visible(&bytes).contains("connected"));
+    let screen = pty::screen(&bytes, 40, 5);
+    assert_eq!(screen[2].trim_end(), "     docs [connected] (global)");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hang_up_after_a_remote_write_never_repeats_it_on_resume() {
     let fake = mcp_support::Fake::new(&[&["read", "write", "hold_write"]]);
@@ -274,37 +285,48 @@ async fn a_hang_up_after_a_remote_write_never_repeats_it_on_resume() {
     .unwrap();
     let mut pty = setup.launch(&[]);
     ready(&pty);
-    // Wait for the server to have been listed (its own count, not the drawn text: the screen
-    // is a stream of diffs, so a state word can arrive split by cursor moves). Wait
-    // asynchronously so the fake server is served while the machine is busy.
+    // Open the manager and wait for the server's row to read connected on the screen as a
+    // terminal shows it. Matching the drawn byte stream instead raced: a dialog opened
+    // while the server was still connecting draws `[connecting]` whole, and the later
+    // change redraws only the cells that differ (`ed] (global)`), so no contiguous
+    // `connected` ever arrives. F3 is pressed again only while the dialog is absent (the
+    // first press can come before the interface reads keys). Waits are asynchronous so the
+    // fake server is served while the machine is busy.
     let deadline = std::time::Instant::now() + pty::WAIT;
-    while fake.list_calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the MCP server was never connected to:\n{}",
-            pty.text()
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    // Open the manager, pressing F3 again only while the dialog is absent, until the row
-    // reads connected (the `nnected]` tail survives diff drawing; a failed state is
-    // `FAILED`, and `connecting` lacks the tail).
     let mut retry = std::time::Instant::now();
-    while !(pty.text().contains("MCP servers") && pty.text().contains("nnected]")) {
+    loop {
+        let screen = pty.screen();
+        let open = screen.iter().any(|row| row.contains("MCP servers"));
+        if open
+            && screen
+                .iter()
+                .any(|row| row.contains(" docs ") && row.contains("[connected]"))
+        {
+            break;
+        }
         assert!(
             std::time::Instant::now() < deadline,
             "the MCP manager never showed the server connected:\n{}",
-            pty.text()
+            screen.join("\n")
         );
-        if !pty.text().contains("MCP servers") && std::time::Instant::now() >= retry {
+        if !open && std::time::Instant::now() >= retry {
             pty.send(b"\x1bOR");
             retry = std::time::Instant::now() + std::time::Duration::from_secs(3);
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    // A lone Esc must reach the program as its own read, as a real keypress would.
+    // Close it with a lone Esc, sent as its own read as a real keypress would be, and wait
+    // until the dialog is gone so the request typed next cannot reach it.
     pty.send(b"\x1b");
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let deadline = std::time::Instant::now() + pty::WAIT;
+    while pty.screen().iter().any(|row| row.contains("MCP servers")) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the MCP manager did not close:\n{}",
+            pty.screen().join("\n")
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     pty.type_line("update the docs");
     allow_once(&mut pty);
     let deadline = std::time::Instant::now() + pty::WAIT;

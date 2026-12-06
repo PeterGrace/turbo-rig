@@ -41,19 +41,59 @@ tools/agentic/gate.sh gate     # just gate = fmt, lint, test, doc, deny, build-r
 Test counts (from the gate log): 70 test binaries and doc-test runs, **559 passed, 0 failed, 0
 ignored**: 542 in a narrow run on the unchanged base plus the 17 this task added (table below). Wall time for the whole gate: 152 s on a warm build
 cache (about 33 s of test execution; the rest is compilation, rustdoc, deny and the release build).
-The gate was run on this head (about 35 s, exit 0, 559 passed). The checks above ran with no retries, no failures and no flaky test. An earlier
-gate run on the tree before this head failed the lint step (duplicate `dead_code` allows on shared
-test-support modules); that was fixed and was not a flake. A later `fmt` check failed once on unformatted new test code and was fixed by `cargo fmt`; also not a flake. In CI one PTY test (`a_hang_up_after_a_remote_write_never_repeats_it_on_resume`) failed three times while waiting for the MCP manager to show the server connected. The drawn screen is a stream of diffs, so the state word can arrive split by cursor moves; the text match was unreliable on a busy machine (reproduced locally with busy loops). The test now waits on the fake server's own listing count and a diff-safe tail, and passed 8 of 8 runs under that load. Twice in this PR (once per review round, the second time on a documentation-only head), the known flake #31 (`successful_shell_cleans_owned_descendant`) failed in the local gate; the immediate rerun of the unchanged code passed each time, and both occurrences were added to #31.
+The gate was run on this head (about 35 s, exit 0, 559 passed). That run itself had no retry and no
+failure. It was not the only run, though, and the runs around it were not all clean; every failure
+seen during issue 16 and on the merged milestone head is listed under
+[Flakes and failures](#flakes-and-failures). An earlier gate run on the tree before this head failed
+the lint step (duplicate `dead_code` allows on shared test-support modules), and a later `fmt`
+check failed once on unformatted new test code; both were real errors, fixed, and not flakes.
 
 | New test file | Tests | Time |
 | --- | --- | --- |
 | `crates/turbo-rig/tests/end_to_end.rs` | 1 | 2.6 s |
-| `crates/turbo-rig/tests/pty_recovery.rs` | 9 | 1.7 s |
+| `crates/turbo-rig/tests/pty_recovery.rs` | 9 (10 since issue 39) | 1.7 s |
 | `crates/turbo-rig-tui/tests/complete_workflows.rs` | 3 | 0.02 s |
 | `crates/turbo-rig-tui/tests/runner.rs` | 9 (1 new) | 0.02 s |
 | `crates/turbo-rig-core/tests/approval_boundaries.rs` | 4 (1 new) | under 0.01 s |
 
-The known flaky shell tests (issue 31) both passed in the gate run; they were not retried.
+The known flaky shell tests (issue 31) both passed in that gate run; they failed in two other local
+gate runs of this pull request (below).
+
+## Flakes and failures
+
+A pass on a rerun does not erase a failure. Every occurrence seen while issue 16 was built and
+reviewed (PR 37), and on the milestone head it merged into:
+
+| Where | Head | Test | What happened |
+| --- | --- | --- | --- |
+| CI run 47681415989 (PR 37) | `85c6515` | `a_hang_up_after_a_remote_write_never_repeats_it_on_resume` | `timed out waiting for "onnected"` in the drawn text |
+| CI run 47682254780 (PR 37) | `64fa007` | same | `timed out waiting for "onnected"` in the drawn text |
+| CI run 47683021347 (PR 37) | `fe1dc30` | same | "the MCP manager never showed the server connected" |
+| Local gate (PR 37) | `e259a80` | `successful_shell_cleans_owned_descendant` (#31) | "owned pid ... status unknown"; the rerun of the same head passed |
+| Local gate (PR 37) | `0d2c57d` | `successful_shell_cleans_owned_descendant` (#31) | Same; documentation-only head; the rerun passed |
+| CI run 47688560678 (milestone push) | `c076e5b` | `a_hang_up_after_a_remote_write_never_repeats_it_on_resume` | "the MCP manager never showed the server connected" after the full 20 s bound |
+
+The PTY test failed four times in CI in all. During PR 37 it was changed to wait for the fake MCP
+server's `tools/list` count and then for the `nnected]` tail of the drawn text, and it then passed
+8 runs in a row under local load and in CI on PR 37's head `6e92663`. That change did not remove
+the race: the merged head `c076e5b`, whose tree is identical to `6e92663`, failed in CI.
+
+Cause (issue 39): the test searched the drawn byte stream. If F3 opened the MCP manager while the
+server was still connecting (the fake server counts `tools/list` before answering, and the
+interface updates after the answer arrives), the row was drawn whole as `[connecting]`, and the
+change to connected redrew only the cells that differ, `ed] (global)`. The CI log of run
+47688560678 shows both fragments and no `nnected]`. The interface redrew correctly; the test was
+wrong. Red: with a 1.5 s pause added to the fake server's `tools/list` (a local change, not
+committed), the old test failed 5 of 5 runs with the same message; the fixed test passed 5 of 5,
+and then 20 of 20 runs of the whole PTY suite on two CPUs shared with four busy loops. Without the
+pause it also passed 20 of 20 under that load, but so did the old test, so CPU load alone did not
+reproduce the race locally; the pause is what forces it.
+Fix: the PTY harness replays the output onto a screen grid (`Pty::screen`), and the test waits for
+the screen to show the row reading `[connected]`, and for the dialog to close after Esc instead of a
+150 ms pause. Bounds and the assertions about the write are unchanged. Evidence for the fix is in
+the pull request for issue 39.
+
+Issue 31 (shell cleanup tests) remains open; both occurrences above are recorded there.
 
 ## Skipped: live checks
 
@@ -158,5 +198,5 @@ Merged into the milestone branch: 17 (workspace), 19 (settings and trust), 21 (g
   The fix for the stale Permissions snapshot relies on that same announcement, so the interface can
   still show stale settings if it is dropped; a manual reload recovers.
 - 28: test the runtime outbox error cap and queue-dropped merging (test gap).
-- 31: flaky shell cleanup tests (not seen in this run).
+- 31: flaky shell cleanup tests (failed twice in local gate runs of PR 37; see above).
 - 32: test the MCP disconnect floor on reload and auto-connect paths (test gap).

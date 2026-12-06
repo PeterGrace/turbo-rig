@@ -33,6 +33,8 @@ pub struct Pty {
     eof: Arc<AtomicBool>,
     idle: Arc<AtomicU64>,
     child: Child,
+    /// Current terminal size (columns, rows), for `screen`.
+    size: Mutex<(u16, u16)>,
 }
 
 /// Remove CSI and OSC sequences so text drawn by the interface can be searched.
@@ -173,6 +175,7 @@ impl Pty {
             eof,
             idle,
             child,
+            size: Mutex::new((cols, rows)),
         }
     }
 
@@ -187,6 +190,7 @@ impl Pty {
     }
     pub fn resize(&self, cols: u16, rows: u16) {
         tcsetwinsize(self.master.as_ref().unwrap(), winsize(cols, rows)).expect("resize");
+        *self.size.lock().unwrap() = (cols, rows);
     }
     pub fn raw(&self) -> Vec<u8> {
         self.output.lock().unwrap().clone()
@@ -201,6 +205,12 @@ impl Pty {
     }
     pub fn text(&self) -> String {
         visible(&self.raw())
+    }
+    /// The rows a terminal would show now. Unlike `text`, a word redrawn only in part (the
+    /// interface sends just the cells that changed) reads whole here.
+    pub fn screen(&self) -> Vec<String> {
+        let (cols, rows) = *self.size.lock().unwrap();
+        screen(&self.raw(), cols, rows)
     }
     /// Wait until the drawn text contains `needle`.
     pub fn wait_text(&self, needle: &str) {
@@ -264,6 +274,112 @@ impl Pty {
         }
         self.master = None;
     }
+}
+
+/// Replay `bytes` onto a `cols` x `rows` grid: cursor positioning (`CSI row;col H`),
+/// erases (`CSI J`, `CSI K`), the alternate screen, CR/LF and printed text, which is all the
+/// interface's drawing uses. Other sequences (colours, modes) change no cell and are skipped. Each grapheme
+/// advances by its width as ratatui measures it, as the drawing assumes.
+pub fn screen(bytes: &[u8], cols: u16, rows: u16) -> Vec<String> {
+    use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+    let area = Rect::new(0, 0, cols, rows);
+    let mut grid = Buffer::empty(area);
+    let (mut x, mut y) = (0u16, 0u16);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            let end = bytes[i..]
+                .iter()
+                .position(|&b| b == 0x1b || b == b'\r' || b == b'\n')
+                .map_or(bytes.len(), |n| i + n);
+            if end > i {
+                if y < rows && x < cols {
+                    let text = String::from_utf8_lossy(&bytes[i..end]);
+                    (x, _) = grid.set_stringn(x, y, text, usize::MAX, Style::default());
+                }
+                i = end;
+                continue;
+            }
+            if bytes[i] == b'\r' {
+                x = 0;
+            } else {
+                y = (y + 1).min(rows.saturating_sub(1));
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+        match bytes.get(i) {
+            Some(b'[') => {
+                let start = i + 1;
+                i = start;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                let Some(&last) = bytes.get(i) else { break };
+                let params = String::from_utf8_lossy(&bytes[start..i]);
+                let number = |n: usize| -> u16 {
+                    params
+                        .split(';')
+                        .nth(n)
+                        .and_then(|p| p.parse().ok())
+                        .unwrap_or(0)
+                };
+                match last {
+                    b'H' | b'f' => {
+                        y = number(0).max(1) - 1;
+                        x = number(1).max(1) - 1;
+                    }
+                    // Entering the alternate screen clears it; leaving it is shown clear too (the
+                    // main screen is not kept).
+                    b'h' | b'l' if params == "?1049" => grid.reset(),
+                    b'J' if params.starts_with('?') => {}
+                    b'J' => {
+                        let at = usize::from(y) * usize::from(cols) + usize::from(x);
+                        let (from, to) = match number(0) {
+                            0 => (at, grid.content.len()),
+                            1 => (0, at + 1),
+                            _ => (0, grid.content.len()),
+                        };
+                        for cell in grid.content.iter_mut().take(to).skip(from) {
+                            cell.reset();
+                        }
+                    }
+                    b'K' if y < rows => {
+                        let (from, to) = match number(0) {
+                            0 => (x, cols),
+                            1 => (0, x.saturating_add(1).min(cols)),
+                            _ => (0, cols),
+                        };
+                        for column in from..to {
+                            grid[(column, y)].reset();
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            Some(b']') => {
+                while i < bytes.len() && bytes[i] != 0x07 {
+                    if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            Some(_) => i += 1,
+            None => {}
+        }
+    }
+    (0..rows)
+        .map(|row| {
+            (0..cols)
+                .map(|column| grid[(column, row)].symbol())
+                .collect::<String>()
+        })
+        .collect()
 }
 
 fn tail(text: &str) -> String {
