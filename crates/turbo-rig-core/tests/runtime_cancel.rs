@@ -360,8 +360,13 @@ async fn submission_sent_before_cancel_never_runs_even_when_held_by_backpressure
         .await;
     h.submit("held").await;
     h.send(RuntimeCommand::Cancel).await;
-    h.until(|e| matches!(e, RuntimeEvent::QueueDropped(_)))
-        .await;
+    h.until(|e| {
+        matches!(
+            e,
+            RuntimeEvent::QueueDropped(_) | RuntimeEvent::TurnStarted(_)
+        )
+    })
+    .await;
     assert!(
         h.trace.contains(&RuntimeEvent::QueueDropped(1)),
         "{:#?}",
@@ -376,8 +381,11 @@ async fn submission_sent_before_cancel_never_runs_even_when_held_by_backpressure
     h.handle.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Paused clock: every task runs until it blocks before the test continues, so a turn that
+/// was (wrongly) free to run has run. Deterministic, not a timing guess.
+#[tokio::test(start_paused = true)]
 async fn turn_events_stay_between_their_lifecycle_markers_under_backpressure() {
+    use turbo_rig_core::TurnId;
     let service = FakeService::scripted([Step::text("one"), Step::text("two")]);
     let mut waits = support::waits();
     let mut setup = Setup::new(&service);
@@ -391,21 +399,33 @@ async fn turn_events_stay_between_their_lifecycle_markers_under_backpressure() {
         .until(|e| matches!(e, RuntimeEvent::AssistantMessage { .. }))
         .await;
     h.submit("2").await;
-    // Reading one event lets turn 1's message in; its `TurnFinished` must then wait.
+    // One read lets turn 1's message in; its `TurnFinished` then has to wait.
     h.until(|_| true).await;
     waits
         .until(|e| matches!(e, RuntimeEvent::TurnFinished { .. }))
         .await;
+    support::quiescent().await;
     assert_eq!(
         service.request_count(),
         1,
-        "turn 2 must not run before turn 1's end and its own start are accepted"
+        "turn 2 ran before turn 1's end was accepted"
+    );
+    // One more read lets `TurnFinished(1)` in; `TurnStarted(2)` then has to wait.
+    h.until(|_| true).await;
+    waits
+        .until(|e| *e == RuntimeEvent::TurnStarted(TurnId(2)))
+        .await;
+    support::quiescent().await;
+    assert_eq!(
+        service.request_count(),
+        1,
+        "turn 2 ran before its start was accepted"
     );
     h.until(|e| {
         matches!(
             e,
             RuntimeEvent::TurnFinished {
-                turn: turbo_rig_core::TurnId(2),
+                turn: TurnId(2),
                 ..
             }
         )

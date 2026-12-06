@@ -468,3 +468,8 @@ pub fn assert_turn_order(trace: &[RuntimeEvent]) {
         );
     }
 }
+
+/// With a paused clock (`start_paused`), resolves only once every runtime task is idle.
+pub async fn quiescent() {
+    tokio::time::sleep(Duration::from_secs(1)).await;
+}
