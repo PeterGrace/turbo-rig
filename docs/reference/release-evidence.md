@@ -21,6 +21,8 @@ older run.
 Measured head: `186a682ce8530211109798595a746b45cf802ea6` (branch `feat-issue-16-release-acceptance`,
 based on the first-release milestone branch at `b9381b2`). The commit that adds this file changes
 documentation only; the full gate was run again on it and its result is in the pull request.
+The head, counts and timings in this section predate issue 39, which changed the PTY test and its
+harness; the gate result for that change is in its pull request.
 
 Command, run from the worktree on 2026-12-06 with the project's gate runner (exclusive gate lock,
 `--locked --jobs 4`):
@@ -74,8 +76,8 @@ reviewed (PR 37), and on the milestone head it merged into:
 | CI run 47688560678 (milestone push) | `c076e5b` | `a_hang_up_after_a_remote_write_never_repeats_it_on_resume` | "the MCP manager never showed the server connected" after the full 20 s bound |
 
 The PTY test failed four times in CI in all. During PR 37 it was changed to wait for the fake MCP
-server's `tools/list` count and then for the `nnected]` tail of the drawn text, and it then passed
-8 runs in a row under local load and in CI on PR 37's head `6e92663`. That change did not remove
+server's `tools/list` count and then for the `nnected]` tail of the drawn text. PR 37 reported 8
+passing runs in a row under local load (that log was not kept), and CI passed on its head `6e92663`. That change did not remove
 the race: the merged head `c076e5b`, whose tree is identical to `6e92663`, failed in CI.
 
 Cause (issue 39): the test searched the drawn byte stream. If F3 opened the MCP manager while the
