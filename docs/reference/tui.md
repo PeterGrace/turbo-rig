@@ -37,7 +37,7 @@ At least 100 columns: conversation (3/5) and inspector (2/5) side by side. Narro
 | Tab, Shift+Tab | Move focus |
 | PageUp/PageDown, wheel | Scroll the focused pane |
 
-Menus: Project (Reload settings), Session (New session, Cancel turn, Exit), Model (configured models), Help (Keys). MCP lists `Sign in: <server>` for servers needing credentials and `Sign out: <server>` for OAuth servers (otherwise a disabled "No server needs sign-in"); Settings is a disabled entry that says it is not available yet; only actions with working commands are bound.
+Menus: Project (Reload settings), Session (New session, Cancel turn, Exit), Model (configured models), Help (Keys). MCP lists, for each server configured for OAuth, `Sign in: <server>` when no credentials are stored (or the stored ones were rejected) and `Sign out: <server>` when they are, from configuration and stored state rather than failures seen this run (otherwise a disabled "No server needs sign-in"); Settings is a disabled entry that says it is not available yet; only actions with working commands are bound.
 
 ## Approval dialog
 
