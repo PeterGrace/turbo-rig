@@ -36,7 +36,21 @@ async fn sign_in_by_paste_connects_without_fetching_the_callback() {
 
     env.rig.connect(SERVER).await.unwrap();
     assert_eq!(env.rig.names(), ["mcp__alpha__read", "mcp__alpha__write"]);
-    env.rig.manager.shutdown().await;
+    // Invoked through the approval gate, with the issued bearer token.
+    let mut rig = env.rig;
+    let outcome = rig.call("c1", "mcp__alpha__read", json!({})).await;
+    assert!(
+        matches!(outcome, turbo_rig_core::approval::ToolOutcome::Success(_)),
+        "{outcome:?}"
+    );
+    assert!(
+        env.fake
+            .state
+            .authorized_mcp
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+    );
+    rig.manager.shutdown().await;
 }
 
 #[tokio::test]
@@ -360,4 +374,87 @@ async fn diagnostics_never_contain_urls_codes_or_state() {
     ] {
         assert!(!shown.contains(secret), "{secret} leaked in {shown}");
     }
+}
+
+#[tokio::test]
+async fn issuer_without_registration_needs_a_configured_client() {
+    let env = Env::with(|c| c.registration = false, json!({}), options()).await;
+    let e = env
+        .service
+        .begin(&id(), CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(kind_of(&e), K::Registration);
+    // With a configured public client the same issuer works.
+    let env = Env::with(
+        |c| c.registration = false,
+        json!({"client_id": "preset"}),
+        options(),
+    )
+    .await;
+    env.begin().await;
+}
+
+#[tokio::test]
+async fn an_authorization_server_at_a_private_address_is_refused() {
+    let env = Env::with(
+        |c| c.authorization_servers = vec!["http://169.254.169.254".into()],
+        json!({}),
+        options(),
+    )
+    .await;
+    let e = env
+        .service
+        .begin(&id(), CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(kind_of(&e), K::Discovery | K::Insecure), "{e:?}");
+}
+
+/// An https URL pointed at a plain-HTTP port is a TLS failure, reported without detail.
+#[tokio::test]
+async fn a_tls_failure_is_a_fixed_safe_error() {
+    let env = Env::new().await;
+    let https = env.fake.mcp_url.replacen("http://", "https://", 1);
+    let rig = mcp_support::Rig::new(
+        json!({SERVER: entry(&https, json!({}))}),
+        mcp_support::fast(),
+    );
+    env.service.configure(&rig.snapshot);
+    let e = env
+        .service
+        .begin(&id(), CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(kind_of(&e), K::Discovery | K::Timeout), "{e:?}");
+    assert!(!format!("{e}").contains("127.0.0.1"));
+}
+
+#[tokio::test]
+async fn a_configured_https_redirect_is_accepted_and_matched_exactly() {
+    let redirect = "https://app.example.com/oauth/callback";
+    let env = Env::with(|_| {}, json!({"redirect_uri": redirect}), options()).await;
+    let pending = env
+        .service
+        .begin(&id(), CancellationToken::new())
+        .await
+        .unwrap();
+    let url = pending.authorization_url.expose().to_owned();
+    assert_eq!(param(&url, "redirect_uri").as_deref(), Some(redirect));
+    let code = env.fake.arm(&url);
+    let wrong = redirect_back(&url, &code, Some(&env.fake.origin))
+        .replace("app.example.com", "evil.example.com");
+    let e = env
+        .service
+        .complete(&pending.id, paste(&wrong))
+        .await
+        .unwrap_err();
+    assert_eq!(kind_of(&e), K::RedirectMismatch);
+    env.service
+        .complete(
+            &pending.id,
+            paste(&redirect_back(&url, &code, Some(&env.fake.origin))),
+        )
+        .await
+        .unwrap();
 }
