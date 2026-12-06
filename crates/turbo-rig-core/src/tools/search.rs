@@ -452,6 +452,11 @@ fn git_boolean(value: &std::ffi::OsStr) -> Result<bool, ()> {
         .or_else(|| digits.strip_prefix("0X"))
     {
         (digits, 16)
+    } else if let Some(digits) = digits
+        .strip_prefix("0b")
+        .or_else(|| digits.strip_prefix("0B"))
+    {
+        (digits, 2)
     } else if digits.len() > 1 && digits.starts_with('0') {
         (digits, 8)
     } else {
@@ -1168,6 +1173,21 @@ mod tests {
                 "0K",
                 "-0M",
                 "2g",
+                "0b0",
+                "0B0",
+                "-0b0",
+                "+0b0",
+                "0b1",
+                "0B1",
+                "-0b1",
+                "0b1k",
+                "0b2",
+                "0b",
+                "0b-1",
+                "0b+1",
+                "0b1111111111111111111111111111111",
+                "0b10000000000000000000000000000000",
+                "0b10g",
             ] {
                 let dir = tempfile::tempdir().unwrap();
                 std::fs::write(dir.path().join("global"), "").unwrap();
@@ -1227,7 +1247,10 @@ mod tests {
             match enabled {
                 None => assert_eq!(result["error"], "path_changed", "{name}: {result}"),
                 Some(enabled) => assert_eq!(
-                    result[key].as_array().unwrap().is_empty(),
+                    result[key]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("{name}: {result}"))
+                        .is_empty(),
                     enabled,
                     "{name}: {result}"
                 ),
