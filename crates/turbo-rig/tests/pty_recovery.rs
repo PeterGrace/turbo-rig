@@ -274,29 +274,33 @@ async fn a_hang_up_after_a_remote_write_never_repeats_it_on_resume() {
     .unwrap();
     let mut pty = setup.launch(&[]);
     ready(&pty);
-    // Wait for the server to be connected: the MCP manager lists it.
-    // Wait asynchronously throughout: the fake server shares this runtime, so a blocking
-    // wait would starve it and the connection would never complete. F3 can also arrive
-    // before the interface reads input; press it again only if the dialog has not been
-    // drawn after a generous pause (a repeat while it is drawn would close it).
+    // Wait for the server to have been listed (its own count, not the drawn text: the screen
+    // is a stream of diffs, so a state word can arrive split by cursor moves). Wait
+    // asynchronously so the fake server is served while the machine is busy.
     let deadline = std::time::Instant::now() + pty::WAIT;
-    let step = std::time::Duration::from_millis(20);
-    let mut retry = std::time::Instant::now();
-    let connected = |text: &str| text.replace("disconnected", "").contains("connected");
-    loop {
-        let text = pty.text();
-        if text.contains("MCP servers") && connected(&text) {
-            break;
-        }
+    while fake.list_calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
         assert!(
             std::time::Instant::now() < deadline,
-            "the MCP server did not connect:\n{text}"
+            "the MCP server was never connected to:\n{}",
+            pty.text()
         );
-        if !text.contains("MCP servers") && std::time::Instant::now() >= retry {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // Open the manager, pressing F3 again only while the dialog is absent, until the row
+    // reads connected (the `nnected]` tail survives diff drawing; a failed state is
+    // `FAILED`, and `connecting` lacks the tail).
+    let mut retry = std::time::Instant::now();
+    while !(pty.text().contains("MCP servers") && pty.text().contains("nnected]")) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the MCP manager never showed the server connected:\n{}",
+            pty.text()
+        );
+        if !pty.text().contains("MCP servers") && std::time::Instant::now() >= retry {
             pty.send(b"\x1bOR");
-            retry = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            retry = std::time::Instant::now() + std::time::Duration::from_secs(3);
         }
-        tokio::time::sleep(step).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     // A lone Esc must reach the program as its own read, as a real keypress would.
     pty.send(b"\x1b");
