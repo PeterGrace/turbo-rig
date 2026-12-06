@@ -421,6 +421,104 @@ async fn assert_search_tools(f: &Fixture, root: &std::path::Path, prefix: &str, 
 }
 
 #[tokio::test]
+async fn anchored_global_excludes_use_repository_root_from_registered_subdirectory() {
+    const CHILD: &str = "TURBO_RIG_ANCHORED_EXCLUDES";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let excludes = dir.path().join("excludes");
+        std::fs::write(&excludes, "").unwrap();
+        let global = dir.path().join("global");
+        std::fs::write(
+            &global,
+            format!("[core]\n excludesFile = {}\n", excludes.display()),
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "anchored_global_excludes_use_repository_root_from_registered_subdirectory",
+                "--nocapture",
+            ])
+            .env(CHILD, excludes)
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("GIT_CONFIG_GLOBAL", global)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let excludes = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+    for repository in [true, false] {
+        let f = Fixture::new(ApprovalMode::Dangerous, 64);
+        let root = &f.paths.project_root;
+        if repository {
+            isolated_git(root, &["init", "-q"]);
+        }
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("private.txt"), "needle\n").unwrap();
+        let tools = BuiltinTools::register(&f.executor, &sub, &Limits::default()).unwrap();
+        for (index, pattern) in ["/sub/private.txt", "/private.txt"].into_iter().enumerate() {
+            std::fs::write(&excludes, format!("{pattern}\n")).unwrap();
+            let ignored = if repository {
+                let git = std::process::Command::new("git")
+                    .args(["check-ignore", "--no-index", "--quiet", "sub/private.txt"])
+                    .current_dir(root)
+                    .output()
+                    .unwrap();
+                assert!(
+                    matches!(git.status.code(), Some(0 | 1)),
+                    "{}",
+                    String::from_utf8_lossy(&git.stderr)
+                );
+                let ignored = git.status.success();
+                assert_eq!(ignored, index == 0);
+                ignored
+            } else {
+                index == 1
+            };
+            for (name, query) in [("search", "needle"), ("glob", "*")] {
+                let proposal = tools
+                    .proposal(
+                        name,
+                        &format!("anchor-{index}-{name}"),
+                        json!({"pattern":query}),
+                        sub.clone(),
+                        f.broker.generation().unwrap(),
+                    )
+                    .unwrap();
+                let outcome = f
+                    .executor
+                    .execute(proposal, CancellationToken::new())
+                    .await
+                    .unwrap();
+                let ToolOutcome::Success(value) = outcome else {
+                    panic!("{outcome:?}")
+                };
+                let key = if name == "search" { "matches" } else { "paths" };
+                assert_eq!(
+                    value[key].as_array().unwrap().is_empty(),
+                    ignored,
+                    "repository={repository}, {pattern}, {name}: {value}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn linked_worktree_search_and_glob_honor_common_excludes() {
     if std::env::var_os("TURBO_RIG_WORKTREE_FIXTURE").is_none() {
         let dir = tempfile::tempdir().unwrap();

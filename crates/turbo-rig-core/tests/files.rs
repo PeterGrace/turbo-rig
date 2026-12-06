@@ -164,6 +164,46 @@ async fn reads_real_utf8_and_reports_binary_or_oversize() {
     );
 }
 #[tokio::test]
+async fn overlapping_edits_are_rejected_without_mutation() {
+    let f = Fixture::new(ApprovalMode::Dangerous, 64);
+    let root = &f.paths.project_root;
+    let path = root.join("file");
+    let tools = BuiltinTools::register(&f.executor, root, &Limits::default()).unwrap();
+    for (index, (before, needle)) in [("aaa", "aa"), ("ééé", "éé"), ("🙂🙂🙂", "🙂🙂")]
+        .into_iter()
+        .enumerate()
+    {
+        std::fs::write(&path, before).unwrap();
+        let result = call(
+            &f,
+            &tools,
+            "edit_file",
+            &format!("overlap-{index}"),
+            json!({"path":"file", "old_text":needle, "new_text":"changed"}),
+        )
+        .await;
+        assert_eq!(result["error"], "non_unique_match", "{before}: {result}");
+        assert_eq!(std::fs::read(&path).unwrap(), before.as_bytes());
+    }
+    for (index, (before, needle, expected)) in [("aab", "aa", "xb"), ("éé🙂", "éé", "x🙂")]
+        .into_iter()
+        .enumerate()
+    {
+        std::fs::write(&path, before).unwrap();
+        let result = call(
+            &f,
+            &tools,
+            "edit_file",
+            &format!("unique-{index}"),
+            json!({"path":"file", "old_text":needle, "new_text":"x"}),
+        )
+        .await;
+        assert_eq!(result["after"], expected);
+        assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
+    }
+}
+
+#[tokio::test]
 async fn exact_edit_and_explicit_overwrite_preserve_bytes() {
     let f = Fixture::new(ApprovalMode::Dangerous, 64);
     let root = &f.paths.project_root;

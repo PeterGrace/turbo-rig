@@ -420,6 +420,54 @@ fn open_directory_path(path: &Path) -> Result<OwnedFd, rustix::io::Errno> {
     Ok(fd)
 }
 
+fn git_boolean(value: &std::ffi::OsStr) -> Result<bool, ()> {
+    let value = value.to_str().ok_or(())?;
+    if value.is_empty()
+        || ["false", "no", "off"]
+            .iter()
+            .any(|word| value.eq_ignore_ascii_case(word))
+    {
+        return Ok(false);
+    }
+    if ["true", "yes", "on"]
+        .iter()
+        .any(|word| value.eq_ignore_ascii_case(word))
+    {
+        return Ok(true);
+    }
+    // Git's numeric booleans use base-zero signed integers with optional units.
+    let value = value.trim_start_matches([' ', '\t', '\n', '\r', '\u{b}', '\u{c}']);
+    let (value, scale) = match value.as_bytes().last() {
+        Some(b'k' | b'K') => (&value[..value.len() - 1], 1_i64 << 10),
+        Some(b'm' | b'M') => (&value[..value.len() - 1], 1_i64 << 20),
+        Some(b'g' | b'G') => (&value[..value.len() - 1], 1_i64 << 30),
+        _ => (value, 1),
+    };
+    let digits = value
+        .strip_prefix('-')
+        .or_else(|| value.strip_prefix('+'))
+        .unwrap_or(value);
+    let (digits, radix) = if let Some(digits) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        (digits, 16)
+    } else if digits.len() > 1 && digits.starts_with('0') {
+        (digits, 8)
+    } else {
+        (digits, 10)
+    };
+    if digits.starts_with(['+', '-']) {
+        return Err(());
+    }
+    // Git bounds the magnitude to INT_MAX even for negative values.
+    let number = i64::from_str_radix(digits, radix)
+        .map_err(|_| ())?
+        .checked_mul(scale)
+        .ok_or(())?;
+    Ok(i32::try_from(number).map_err(|_| ())? != 0)
+}
+
 fn config_excludes(text: &str, value: &mut Option<String>) -> Result<(), ()> {
     let mut core = false;
     let mut continuation = false;
@@ -808,16 +856,23 @@ fn execute_with_hooks(
     let mut global_config = None;
     let mut global_inputs = Vec::new();
     // Reject includes and unfamiliar syntax rather than silently losing ignore rules.
-    let system =
-        if std::env::var_os("GIT_CONFIG_NOSYSTEM").is_some_and(|v| !v.is_empty() && v != "0") {
-            None
-        } else {
-            Some(
-                std::env::var_os("GIT_CONFIG_SYSTEM")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| "/etc/gitconfig".into()),
-            )
-        };
+    let no_system = match std::env::var_os("GIT_CONFIG_NOSYSTEM")
+        .as_deref()
+        .map(git_boolean)
+        .transpose()
+    {
+        Ok(value) => value.unwrap_or(false),
+        Err(()) => return files::bounded(json!({"error":"path_changed"}), limit),
+    };
+    let system = if no_system {
+        None
+    } else {
+        Some(
+            std::env::var_os("GIT_CONFIG_SYSTEM")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| "/etc/gitconfig".into()),
+        )
+    };
     let configs: Vec<_> = if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
         [system, Some(global.into())]
             .into_iter()
@@ -856,6 +911,8 @@ fn execute_with_hooks(
     // Discover the nearest repository from the pinned search root. Local config
     // has higher precedence than system and global config.
     let mut repository = None;
+    let mut repository_path = None;
+    let mut probe_path = root;
     let mut repository_dir = None;
     let mut repository_metadata = None;
     let mut repository_config = None;
@@ -882,6 +939,7 @@ fn execute_with_hooks(
                 };
                 ancestors.push((copy, Some(identity)));
                 repository = Some(identity);
+                repository_path = Some(probe_path);
                 repository_dir = fd_identity(&probe).ok();
                 repository_metadata = Some(git);
                 break;
@@ -903,6 +961,10 @@ fn execute_with_hooks(
         if a.st_dev == b.st_dev && a.st_ino == b.st_ino {
             break;
         }
+        let Some(parent_path) = probe_path.parent() else {
+            return files::bounded(json!({"error":"path_changed"}), limit);
+        };
+        probe_path = parent_path;
         probe = parent;
     }
     let global_path = match global_config {
@@ -926,7 +988,10 @@ fn execute_with_hooks(
         match PathInput::capture(&path, limits.file_read_bytes) {
             Ok((snapshot, text)) => {
                 global_inputs.push(snapshot);
-                match text.map(|text| parse_ignore_text(&text, root)).transpose() {
+                match text
+                    .map(|text| parse_ignore_text(&text, repository_path.unwrap_or(root)))
+                    .transpose()
+                {
                     Ok(Some(rule)) => rule,
                     Ok(None) => ignore::gitignore::Gitignore::empty(),
                     Err(()) => return files::bounded(json!({"error":"path_changed"}), limit),
@@ -1056,6 +1121,141 @@ fn execute_with_hooks(
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn nosystem_boolean_matches_git_and_revalidates_system_inputs() {
+        const CHILD: &str = "TURBO_RIG_NOSYSTEM_BOOLEAN";
+        if std::env::var_os(CHILD).is_none() {
+            let mut failures = Vec::new();
+            for value in [
+                "",
+                "false",
+                "FALSE",
+                "no",
+                "No",
+                "off",
+                "OFF",
+                "0",
+                "00",
+                "-0",
+                "+0",
+                "true",
+                "TRUE",
+                "yes",
+                "on",
+                "1",
+                "2",
+                "-1",
+                "+1",
+                "01",
+                "0x0",
+                "0x1",
+                "1k",
+                " 0",
+                "0 ",
+                "invalid",
+                "2147483648",
+                "-2147483648",
+                "08",
+                "1M",
+                "-2g",
+                "-2147483647",
+                "0x+1",
+                "0x-1",
+                "+-1",
+                "0x",
+                "-0x0",
+                "0K",
+                "-0M",
+                "2g",
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join("global"), "").unwrap();
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "tools::search::tests::nosystem_boolean_matches_git_and_revalidates_system_inputs", "--nocapture"])
+                    .env(CHILD, dir.path()).env("HOME", dir.path()).env("XDG_CONFIG_HOME", dir.path())
+                    .env("GIT_CONFIG_NOSYSTEM", value)
+                    .env("GIT_CONFIG_SYSTEM", dir.path().join("system"))
+                    .env("GIT_CONFIG_GLOBAL", dir.path().join("global"))
+                    .env_remove("GIT_CONFIG_COUNT").env_remove("GIT_CONFIG_PARAMETERS")
+                    .env_remove("GIT_DIR").env_remove("GIT_COMMON_DIR").env_remove("GIT_WORK_TREE")
+                    .output().unwrap();
+                if !output.status.success() {
+                    failures.push(format!(
+                        "{value:?}: {}{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    ));
+                }
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+            return;
+        }
+        let base = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let root = base.join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("private.txt"), "needle").unwrap();
+        let excludes = base.join("excludes");
+        std::fs::write(&excludes, "private.txt\n").unwrap();
+        let config = format!("[core]\n excludesFile = {}\n", excludes.display());
+        std::fs::write(base.join("system"), &config).unwrap();
+        let git = std::process::Command::new("git")
+            .args(["config", "--get", "core.excludesFile"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        let enabled = match git.status.code() {
+            Some(0) => Some(true),
+            Some(1) => Some(false),
+            Some(128) => None,
+            other => panic!("unexpected Git result: {other:?}"),
+        };
+        for name in ["search", "glob"] {
+            std::fs::write(base.join("system"), &config).unwrap();
+            let args = json!({"pattern":if name == "search" { "needle" } else { "*" }});
+            let result = execute_with_hooks(
+                &root,
+                name,
+                &args,
+                &Limits::default(),
+                &CancellationToken::new(),
+                "",
+                || {},
+                &mut |_| {},
+            );
+            let key = if name == "search" { "matches" } else { "paths" };
+            match enabled {
+                None => assert_eq!(result["error"], "path_changed", "{name}: {result}"),
+                Some(enabled) => assert_eq!(
+                    result[key].as_array().unwrap().is_empty(),
+                    enabled,
+                    "{name}: {result}"
+                ),
+            }
+            if enabled == Some(true) {
+                let mut change = |relative: &Path| {
+                    if relative == Path::new("") {
+                        std::fs::write(base.join("system"), "[include]\n path = changed\n")
+                            .unwrap();
+                    }
+                };
+                let result = execute_with_hooks(
+                    &root,
+                    name,
+                    &args,
+                    &Limits::default(),
+                    &CancellationToken::new(),
+                    "",
+                    || {},
+                    &mut change,
+                );
+                assert_eq!(
+                    result["error"], "path_changed",
+                    "system input must remain snapshotted for {name}: {result}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn captured_ignore_bytes_are_used_even_if_file_changes_before_parse() {

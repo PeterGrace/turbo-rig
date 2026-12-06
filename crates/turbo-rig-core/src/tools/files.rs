@@ -113,7 +113,14 @@ fn after(
             .get("new_text")
             .and_then(Value::as_str)
             .ok_or("invalid_arguments")?;
-        if before.match_indices(needle).count() != 1 {
+        let first = before.find(needle).ok_or("non_unique_match")?;
+        let next = first
+            + before[first..]
+                .chars()
+                .next()
+                .ok_or("non_unique_match")?
+                .len_utf8();
+        if before[next..].contains(needle) {
             return Err("non_unique_match");
         }
         if before
