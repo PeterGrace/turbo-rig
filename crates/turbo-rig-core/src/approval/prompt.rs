@@ -146,9 +146,6 @@ fn secret_text() -> &'static regex::Regex {
         const WORD: &str = r"(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization|credential|cookie)";
         let pattern = [
             r"bearer\s+[A-Za-z0-9._~+/=-]{8,}".to_owned(),
-            // Basic credentials have a digit, `+`, `/` or padding; prose such as "basic
-            // validation" does not.
-            r"basic\s+(?:[A-Za-z0-9+/]*[0-9+/][A-Za-z0-9+/]*={0,2}|[A-Za-z0-9+/]{4,}={1,2})".to_owned(),
             // key=value, key: value, "key":"value" and \"key\":\"value\" forms.
             format!(r#"\b[A-Za-z0-9_.-]*{WORD}[A-Za-z0-9_-]*[\\"']*\s*[=:]\s*{VALUE}"#),
             // Command-line flags: --password value.
@@ -170,6 +167,24 @@ fn secret_text() -> &'static regex::Regex {
     })
 }
 
+/// `Basic` and a base64-like word; [`basic_credential`] tells a credential from prose.
+fn basic() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\bbasic\s+([A-Za-z0-9+/]{8,}={0,2})").expect("static pattern")
+    })
+}
+
+/// A credential has a digit, `+`, `/`, padding or an upper-case letter after the first
+/// character; a word such as "validation" or "Validation" has none of these.
+fn basic_credential(token: &str) -> bool {
+    token
+        .chars()
+        .any(|c| c.is_ascii_digit() || matches!(c, '+' | '/' | '='))
+        || (token.chars().skip(1).any(|c| c.is_ascii_uppercase())
+            && token.chars().any(|c| c.is_ascii_lowercase()))
+}
+
 /// Long base64-like runs mixing upper case, lower case and digits, such as key bodies and
 /// unprefixed tokens. Hex digests, UUIDs and paths do not mix all three.
 fn high_entropy() -> &'static regex::Regex {
@@ -179,6 +194,13 @@ fn high_entropy() -> &'static regex::Regex {
 
 fn scrub_text(text: &str, redacted: &mut bool) -> String {
     let out = secret_text().replace_all(text, "[REDACTED]");
+    let out = basic().replace_all(&out, |c: &regex::Captures<'_>| {
+        if basic_credential(&c[1]) {
+            "[REDACTED]".to_owned()
+        } else {
+            c[0].to_owned()
+        }
+    });
     let out = high_entropy().replace_all(&out, |c: &regex::Captures<'_>| {
         let run = &c[0];
         let count = |f: fn(&char) -> bool| run.chars().filter(f).count();
@@ -197,16 +219,24 @@ fn scrub_text(text: &str, redacted: &mut bool) -> String {
     out.into_owned()
 }
 
-fn has_private_key(value: &serde_json::Value) -> bool {
+fn strings<'v>(value: &'v serde_json::Value, out: &mut Vec<&'v str>) {
     use serde_json::Value;
     match value {
-        Value::String(s) => private_key().is_match(s),
-        Value::Array(items) => items.iter().any(has_private_key),
-        Value::Object(map) => map
-            .iter()
-            .any(|(k, v)| private_key().is_match(k) || has_private_key(v)),
-        _ => false,
+        Value::String(s) => out.push(s),
+        Value::Array(items) => items.iter().for_each(|v| strings(v, out)),
+        Value::Object(map) => map.iter().for_each(|(k, v)| {
+            out.push(k);
+            strings(v, out);
+        }),
+        _ => {}
     }
+}
+
+/// A marker in any one value, or split across consecutive values.
+fn has_private_key(value: &serde_json::Value) -> bool {
+    let mut all = Vec::new();
+    strings(value, &mut all);
+    all.iter().any(|s| private_key().is_match(s)) || private_key().is_match(&all.concat())
 }
 
 fn scrub(value: &serde_json::Value, redacted: &mut bool) -> serde_json::Value {

@@ -673,6 +673,8 @@ async fn private_key_material_in_any_form_is_never_sent() {
         json!({"content": format!("-----BEGIN PRIVATE KEY-----\n{PEM_BODY}")}),
         // Split across values.
         json!({"lines": ["-----BEGIN PRIVATE KEY-----", PEM_BODY, "-----END PRIVATE KEY-----"]}),
+        // The marker itself split across values.
+        json!({"parts": ["-----BEGIN PRIVATE", " KEY-----", PEM_BODY]}),
         // JSON text inside a string, and in an object key.
         json!({"body": json!({"key": block("PRIVATE KEY")}).to_string()}),
         json!({ block("PRIVATE KEY"): 1 }),
@@ -711,6 +713,11 @@ async fn inline_secret_forms_are_withheld_and_force_ask() {
         (
             json!({"command": "curl -H 'Authorization: Basic dXNlcjpwYXNzd29yZA=='"}),
             "dXNlcjpwYXNzd29yZA",
+        ),
+        // Bare Basic credentials, without digits, `+`, `/` or padding.
+        (
+            json!({"command": "curl -H 'X-Auth: Basic dXNlcjpwYXNz'"}),
+            "dXNlcjpwYXNz",
         ),
         (
             json!({"content": concat!("ghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij")}),
@@ -772,6 +779,7 @@ async fn ordinary_identifiers_are_not_mistaken_for_secrets() {
         "uuid": "550E8400-E29B-41D4-A716-446655440000",
         "command": "cargo test --test auto_approval",
         "author": "someone",
+        "note": "add Basic validation and basic authentication",
     }))
     .await;
     assert_eq!(decision, Decision::Allow);
