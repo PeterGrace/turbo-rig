@@ -173,7 +173,16 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
     )
 }
 
-pub(crate) fn lock(root: &Path) -> Result<std::fs::File, AppError> {
+pub(crate) struct SettingsLock(std::fs::File);
+
+impl Drop for SettingsLock {
+    fn drop(&mut self) {
+        // Closing alone leaves the lock held by copies inherited across fork.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn lock(root: &Path) -> Result<SettingsLock, AppError> {
     fs::create_dir_all(root).map_err(|_| AppError::ConfigIo("create global settings directory"))?;
     let fd = openat(
         CWD,
@@ -194,11 +203,31 @@ pub(crate) fn lock(root: &Path) -> Result<std::fs::File, AppError> {
         return Err(AppError::ConfigIo("settings lock must be owner-private"));
     }
     file.try_lock().map_err(|_| AppError::ConfigConflict)?;
-    Ok(file)
+    Ok(SettingsLock(file))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dropping_lock_releases_it_while_an_inherited_descriptor_remains_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = super::lock(dir.path()).unwrap();
+        let inherited = guard.0.try_clone().unwrap();
+        assert!(matches!(
+            super::lock(dir.path()),
+            Err(crate::AppError::ConfigConflict)
+        ));
+        drop(guard);
+        let next = super::lock(dir.path()).expect("a retained duplicate must not retain authority");
+        drop(inherited);
+        assert!(matches!(
+            super::lock(dir.path()),
+            Err(crate::AppError::ConfigConflict)
+        ));
+        drop(next);
+        assert!(super::lock(dir.path()).is_ok());
+    }
+
     #[test]
     fn actual_bytes_are_limited_even_when_initial_file_size_is_smaller() {
         use std::io::Write;

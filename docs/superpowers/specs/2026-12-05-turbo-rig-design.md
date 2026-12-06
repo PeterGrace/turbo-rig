@@ -288,6 +288,21 @@ sanitized output, and reports exit/timeout/cancel separately. Shell can access t
 project and is not a confinement boundary. Escape terminal control sequences from external output
 before rendering. File or command failures become structured tool results the model can handle.
 
+**Accepted T04 boundaries (2026-12-05, issue #7):** If the OS cannot confirm leader/group
+ownership before TERM or KILL, stop unsafe numeric group signalling. Prominently report
+`cleanup_uncertain`, retain the structured result, and drain the worker within a bound; surviving
+descendants may require operator intervention. Never claim successful cleanup or automatically
+replay the command. Unconditional cleanup under lost ownership is not required. Force persistent
+wait errors through the real execution path at both stages with an owned descendant and an
+unrelated process, verify residual state and safety, then clean only fixture-owned processes.
+
+Search/glob ignore filtering is a convenience, not a security boundary. Matchers and digests must
+use the same captured bytes; record and revalidate effective system/global/repository/worktree
+Git config, global excludes, and `info/exclude` absence/presence (unsupported config fails
+closed). Earlier capture-to-parse and missing-input revalidation gaps are bugs, not accepted
+limits. Only the unavoidable final-validation-to-return race with noncooperating writers is
+accepted; do not claim transactional ignore security.
+
 Use Rig's streamed agent/tool loop with a configurable turn/tool budget. On context exhaustion,
 stop with a recoverable error; automatic lossy compaction is out of scope. Do not resend uncertain
 writes after a network retry. User text sent during an active turn is queued, not a concurrent
