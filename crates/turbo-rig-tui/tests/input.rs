@@ -178,17 +178,22 @@ fn multiline_input_and_bracketed_paste() {
     app.handle(ctrl('j'));
     type_str(&mut app, "three");
     assert_eq!(app.prompt(), "one\ntwo\nthree");
-    // Up/Down move between lines, keeping the column.
+    // Up/Down move between lines, keeping the column. The cursor is at column 5 of "three";
+    // Up lands on the end of the shorter "two" (column 3), so the X goes after "two".
     app.handle(key(KeyCode::Up));
     type_str(&mut app, "X");
-    assert_eq!(
-        app.prompt(),
-        "one\ntwoX\nthree"
-            .replace("twoX", "twXo")
-            .replace("twXo", "two\u{0}")
-            .replace("two\u{0}", "twoX")
-            .replace("twoX", app.prompt().lines().nth(1).unwrap())
-    );
+    assert_eq!(app.prompt(), "one\ntwoX\nthree");
+    // Move left to column 2 of "twoX", then Down keeps column 2 on "three".
+    app.handle(key(KeyCode::Left));
+    app.handle(key(KeyCode::Left));
+    app.handle(key(KeyCode::Down));
+    type_str(&mut app, "Y");
+    assert_eq!(app.prompt(), "one\ntwoX\nthYree");
+    // Up keeps column 3 on "twoX"; Up again lands on "one" at column 3 (its end).
+    app.handle(key(KeyCode::Up));
+    app.handle(key(KeyCode::Up));
+    type_str(&mut app, "Z");
+    assert_eq!(app.prompt(), "oneZ\ntwoX\nthYree");
     // A paste is inserted verbatim (newlines kept, controls neutralized) and never submits.
     app.handle(key(KeyCode::End));
     let cmds = app.handle(Event::Paste("\nline a\r\nline b\u{1b}[31m\ttab".into()));
@@ -200,7 +205,7 @@ fn multiline_input_and_bracketed_paste() {
     // Submit sends the whole multi-line text.
     let cmds = app.handle(key(KeyCode::Enter));
     assert!(
-        matches!(&cmds[..], [RuntimeCommand::Submit(t)] if t.contains("one\n") && t.contains("line b"))
+        matches!(&cmds[..], [RuntimeCommand::Submit(t)] if t.contains("oneZ\n") && t.contains("line b"))
     );
 }
 

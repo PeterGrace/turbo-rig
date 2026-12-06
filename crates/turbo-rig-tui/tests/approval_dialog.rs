@@ -519,3 +519,105 @@ fn oversized_proposals_say_what_was_not_shown() {
     assert!(text.contains(&"[arguments truncated: the rest was NOT shown]"));
     assert!(text.contains(&"[preview truncated: the rest was NOT shown]"));
 }
+
+fn shrink(app: &mut turbo_rig_tui::TuiApp) -> String {
+    app.handle(Event::Resize(40, 10));
+    screen(app, 40, 10)
+}
+
+fn restore(app: &mut turbo_rig_tui::TuiApp) {
+    app.handle(Event::Resize(100, 30));
+    screen(app, 100, 30);
+}
+
+#[test]
+fn no_decision_is_accepted_while_the_dialog_is_hidden() {
+    let (mut app, root) = app();
+    open(&mut app, &root);
+    let small = shrink(&mut app);
+    assert!(
+        small.contains("Terminal too small") && !small.contains("Approve tool call"),
+        "{small}"
+    );
+    // Every shortcut, focus key, paste and click is inert; none resolves the hidden approval.
+    let mut cmds = Vec::new();
+    for c in "odtsegpy ".chars() {
+        cmds.extend(app.handle(ch(c)));
+    }
+    for k in [
+        KeyCode::Enter,
+        KeyCode::Tab,
+        KeyCode::BackTab,
+        KeyCode::Left,
+        KeyCode::Right,
+    ] {
+        cmds.extend(app.handle(key(k)));
+    }
+    cmds.extend(app.handle(Event::Paste("o".into())));
+    cmds.extend(app.handle(click(5, 5)));
+    assert_eq!(cmds, vec![], "nothing may be decided while invisible");
+    assert_eq!(app.prompt(), "");
+    // Cancel and exit stay available.
+    assert_eq!(app.handle(key(KeyCode::Esc)), vec![RuntimeCommand::Cancel]);
+    // Once visible again the same shortcut works, and the dialog was untouched.
+    restore(&mut app);
+    assert_eq!(
+        keys(&mut app, "o"),
+        vec![resolve("t1-c1", ApprovalAction::AllowOnce, false)]
+    );
+}
+
+#[test]
+fn the_dangerous_confirmation_is_inert_while_hidden() {
+    let (mut app, root) = app();
+    open(&mut app, &root);
+    keys(&mut app, "e");
+    assert!(screen(&mut app, 100, 30).contains("Confirm: allow everything"));
+    shrink(&mut app);
+    let mut cmds = Vec::new();
+    for c in "yY ".chars() {
+        cmds.extend(app.handle(ch(c)));
+    }
+    cmds.extend(app.handle(key(KeyCode::Enter)));
+    cmds.extend(app.handle(key(KeyCode::Tab)));
+    assert_eq!(
+        cmds,
+        vec![],
+        "a hidden confirmation must not enable dangerous mode"
+    );
+    assert_eq!(app.handle(ctrl('q')), vec![RuntimeCommand::Shutdown]);
+    let (mut app, root) = self::app();
+    open(&mut app, &root);
+    keys(&mut app, "e");
+    shrink(&mut app);
+    restore(&mut app);
+    assert!(
+        screen(&mut app, 100, 30).contains("Confirm: allow everything"),
+        "still waiting"
+    );
+    assert_eq!(keys(&mut app, "y").len(), 1);
+}
+
+#[test]
+fn menus_and_help_are_inert_while_hidden() {
+    let (mut app, _) = app();
+    app.handle(key(KeyCode::F(10)));
+    app.handle(key(KeyCode::Down));
+    screen(&mut app, 100, 30);
+    shrink(&mut app);
+    let mut cmds = app.handle(key(KeyCode::Enter));
+    cmds.extend(app.handle(ch('n')));
+    assert_eq!(cmds, vec![], "a hidden menu must not run an action");
+    restore(&mut app);
+    assert!(
+        screen(&mut app, 100, 30).contains("New session")
+            || screen(&mut app, 100, 30).contains("Reload")
+    );
+    // Help also stays open rather than closing unseen.
+    let (mut app, _) = self::app();
+    app.handle(key(KeyCode::F(1)));
+    shrink(&mut app);
+    app.handle(key(KeyCode::Esc));
+    restore(&mut app);
+    assert!(screen(&mut app, 100, 30).contains("Keys"));
+}

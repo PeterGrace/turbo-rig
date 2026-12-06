@@ -594,6 +594,12 @@ impl TuiApp {
         std::mem::take(&mut self.commands)
     }
 
+    /// True while the terminal is below the minimum size: every dialog is hidden then, so none
+    /// may accept input. Only exit and cancel stay available.
+    fn hidden(&self) -> bool {
+        self.size.width < layout::MIN_WIDTH || self.size.height < layout::MIN_HEIGHT
+    }
+
     fn resize(&mut self, w: u16, h: u16) {
         self.size = Rect::new(0, 0, w, h);
         // Stale regions must not receive clicks before the next render rebuilds them.
@@ -632,6 +638,12 @@ impl TuiApp {
             && matches!(key.code, KeyCode::Char('c' | 'q'))
         {
             self.exit();
+            return;
+        }
+        if self.hidden() {
+            if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press {
+                self.cancel_turn();
+            }
             return;
         }
         match self.top() {
@@ -1072,7 +1084,7 @@ impl TuiApp {
     fn paste(&mut self, text: &str) {
         // Modals own the keyboard; a paste must never type into the hidden prompt or act as a
         // confirmation.
-        if matches!(self.top(), Top::None) {
+        if !self.hidden() && matches!(self.top(), Top::None) {
             self.focus = Focus::Prompt;
             self.editor.insert_str(text);
         }
@@ -1081,6 +1093,9 @@ impl TuiApp {
     // ---- mouse ----------------------------------------------------------------------
 
     fn mouse(&mut self, mouse: MouseEvent) {
+        if self.hidden() {
+            return;
+        }
         let position = Position::new(mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {

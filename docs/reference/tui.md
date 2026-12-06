@@ -43,6 +43,7 @@ Shows the exact proposal: source, tool, canonical path, an outside-project warni
 
 - All external text (model output, tool output, paths, diffs) is sanitised: C0, C1, DEL, bidi and invisible format characters are removed, tabs expanded. Joiners emoji need are kept. Text never passes through the widget crate's `~` mnemonic markup.
 - Retention is bounded: 2000 entries, 1 MiB total, 64 KiB per entry, 512 tools, 64 KiB output per tool, 64 pending approvals (more are denied), 64 KiB prompt.
+- Below the minimum size every dialog is hidden, so none accepts input (keys, paste, mouse); only exit (Ctrl+Q/Ctrl+C) and Esc (cancel the turn) work, and the dialogs are untouched when the terminal grows again.
 - A Cancel invalidates `Submit`s still buffered in the frontend before it (the runtime numbers a command when its `send` is first polled, so a buffered one would otherwise start a turn after the Cancel). Proposal fetch tasks are reaped as they finish; one that panics denies its call. Model choices come from `ModelsChanged`, so Reload settings and New session refresh the Model menu.
 - The loop never awaits a send inline: two pump tasks mirror the runtime's urgent and ordered lanes, so events keep draining and Cancel and approvals stay live when the ordered lane stalls. Drawing is throttled to about 30 frames per second.
 - The terminal guard restores the screen on normal exit, error, panic unwind and a failed or partial enter. Tracing goes to `<config dir>/logs/turbo-rig.log`, never to the terminal.
