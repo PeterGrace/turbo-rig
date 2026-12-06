@@ -74,7 +74,8 @@ impl RuntimePort for RuntimeHandle {
 enum Internal {
     Proposal(CallId, Box<Result<Option<ToolProposal>, AppError>>),
     Settings(Box<Result<ConfigSnapshot, AppError>>),
-    SendFailed,
+    /// A command could not be delivered; the flag says whether it was a configuration change.
+    SendFailed(bool),
 }
 
 /// A command with the cancel generation it was typed in.
@@ -96,8 +97,9 @@ async fn pump<P: RuntimePort>(
         {
             continue;
         }
+        let change = TuiApp::is_change(&command);
         if port.send(command).await.is_err() {
-            let _ = notes.try_send(Internal::SendFailed);
+            let _ = notes.try_send(Internal::SendFailed(change));
         }
     }
 }
@@ -171,7 +173,11 @@ impl Lanes {
                 _ => &self.ordered,
             };
             let stamp = self.cancels.load(Ordering::SeqCst);
+            let change = TuiApp::is_change(&command);
             if lane.try_send((stamp, command)).is_err() {
+                if change {
+                    app.change_not_delivered();
+                }
                 let _ = app.update(RuntimeEvent::Error(
                     "Command not sent: the runtime queue is full.".into(),
                 ));
@@ -254,7 +260,10 @@ where
                             app.set_snapshot(snapshot);
                         }
                     }
-                    Some(Internal::SendFailed) => {
+                    Some(Internal::SendFailed(change)) => {
+                        if change {
+                            app.change_not_delivered();
+                        }
                         let _ = app.update(RuntimeEvent::Error(
                             "A command could not be delivered; the runtime may have stopped.".into(),
                         ));

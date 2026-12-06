@@ -29,6 +29,9 @@ struct FakePort {
     /// Ordered commands never complete, like a runtime whose ordered lane is stalled.
     stall_ordered: bool,
     fail_proposal: bool,
+    /// Configuration changes cannot be delivered; `attempts` counts them.
+    fail_changes: bool,
+    attempts: Arc<std::sync::atomic::AtomicUsize>,
     panic_proposal: bool,
     /// When set, ordered sends wait for a permit; `started` counts those that began.
     gate: Option<Arc<tokio::sync::Semaphore>>,
@@ -44,6 +47,11 @@ impl FakePort {
 impl RuntimePort for FakePort {
     fn send(&self, command: RuntimeCommand) -> AppFuture<'_, ()> {
         Box::pin(async move {
+            if self.fail_changes && matches!(command, RuntimeCommand::SaveSettings { .. }) {
+                self.attempts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(AppError::RuntimeUnavailable);
+            }
             let ordered = !matches!(
                 command,
                 RuntimeCommand::Cancel | RuntimeCommand::ResolveApproval { .. }
@@ -446,6 +454,45 @@ async fn many_completed_proposal_fetches_do_not_stall_the_loop() {
     tokio::time::timeout(WAIT, task)
         .await
         .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_undeliverable_save_releases_the_dialog_so_the_user_can_retry() {
+    let (app, _) = app();
+    let port = FakePort {
+        fail_changes: true,
+        ..Default::default()
+    };
+    let (input_tx, input_rx) = input();
+    let (_events_tx, events_rx) = mpsc::channel(16);
+    let mut term = terminal();
+    let task = tokio::spawn({
+        let port = port.clone();
+        async move { run_loop(&mut term, input_rx, app, port, events_rx).await }
+    });
+    // Open Settings > Edit settings and change the coding model.
+    input_tx.send(Ok(alt('t'))).await.unwrap();
+    input_tx.send(Ok(key(KeyCode::Enter))).await.unwrap();
+    for c in "local/beta".chars() {
+        input_tx.send(Ok(ch(c))).await.unwrap();
+    }
+    let attempts = |n| {
+        let port = port.clone();
+        until("a delivery attempt", move || {
+            (port.attempts.load(std::sync::atomic::Ordering::SeqCst) >= n).then_some(())
+        })
+    };
+    input_tx.send(Ok(key(KeyCode::Enter))).await.unwrap();
+    attempts(1).await;
+    // The failed delivery must release the latch: a second Enter sends again.
+    input_tx.send(Ok(key(KeyCode::Enter))).await.unwrap();
+    attempts(2).await;
+    input_tx.send(Ok(ctrl('q'))).await.unwrap();
+    tokio::time::timeout(WAIT, task)
+        .await
+        .expect("loop exits")
         .unwrap()
         .unwrap();
 }

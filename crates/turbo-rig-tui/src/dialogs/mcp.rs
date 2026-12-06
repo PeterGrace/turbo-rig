@@ -23,6 +23,16 @@ const CREDENTIAL_HELP: &str = "Credential variable must be the NAME of an enviro
     clippy::large_enum_variant,
     reason = "one short-lived value per open dialog"
 )]
+/// Arguments are edited as a JSON list of strings, so spaces and empty arguments survive.
+fn parse_args(text: &str) -> Result<Vec<String>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str::<Vec<String>>(text)
+        .map_err(|_| "Arguments must be a JSON list of strings, e.g. [\"--flag\", \"a b\"].".into())
+}
+
 enum Mode {
     List,
     Edit {
@@ -120,7 +130,7 @@ impl McpDialog {
                 id.0.clone(),
                 "stdio",
                 command.clone(),
-                args.join(" "),
+                serde_json::to_string(args).unwrap_or_default(),
                 auth.clone().unwrap_or_else(|| "none".into()),
                 credential.clone().unwrap_or_default(),
                 *enabled,
@@ -166,7 +176,7 @@ impl McpDialog {
                 Field::choice("Transport", &["stdio", "http"], transport)
             },
             Field::text("Command or URL", &target),
-            Field::text("Arguments", &args),
+            Field::text("Arguments (JSON list)", &args),
             Field::choice("Auth", &["none", "bearer", "oauth"], &auth),
             Field::text("Credential variable", &credential),
             Field::choice(
@@ -240,11 +250,7 @@ impl McpDialog {
             }
             McpServer::Stdio {
                 command: target,
-                args: form
-                    .get("Arguments")
-                    .split_whitespace()
-                    .map(str::to_owned)
-                    .collect(),
+                args: parse_args(form.get("Arguments (JSON list)"))?,
                 enabled,
                 auth: auth_value,
                 credential,

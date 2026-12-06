@@ -221,6 +221,8 @@ pub struct TuiApp {
     saving: bool,
     /// Changes waiting for the previous one to succeed.
     chain: VecDeque<RuntimeCommand>,
+    /// The action of the configuration change awaiting its `SettingsResult`.
+    inflight: Option<SettingsAction>,
     inventories: BTreeMap<ProviderName, ModelInventory>,
     auto_reasons: BTreeMap<CallId, String>,
     /// Last known state of each MCP server, from runtime events.
@@ -290,6 +292,7 @@ impl TuiApp {
             snapshot: snapshot.clone(),
             saving: false,
             chain: VecDeque::new(),
+            inflight: None,
             inventories: BTreeMap::new(),
             auto_reasons: BTreeMap::new(),
             mcp_states: BTreeMap::new(),
@@ -1223,7 +1226,7 @@ impl TuiApp {
         }
     }
 
-    fn is_change(command: &RuntimeCommand) -> bool {
+    pub(crate) fn is_change(command: &RuntimeCommand) -> bool {
         matches!(
             command,
             RuntimeCommand::SaveSettings { .. }
@@ -1243,8 +1246,30 @@ impl TuiApp {
                 }
             } else {
                 self.saving = Self::is_change(&command);
+                self.inflight = Self::action_of(&command);
                 self.commands.push(command);
             }
+        }
+    }
+
+    fn action_of(command: &RuntimeCommand) -> Option<SettingsAction> {
+        match command {
+            RuntimeCommand::SaveSettings { scope, .. } => Some(SettingsAction::Save(*scope)),
+            RuntimeCommand::RevokeGrant { scope, .. } => Some(SettingsAction::RevokeGrant(*scope)),
+            RuntimeCommand::SetMode { scope, .. } => Some(SettingsAction::SetMode(*scope)),
+            RuntimeCommand::ApproveProject { .. } => Some(SettingsAction::ApproveProject),
+            _ => None,
+        }
+    }
+
+    /// A configuration change could not be handed to the runtime: no result will ever come, so
+    /// release the latch, abandon the rest of the chain and let the dialog show the failure
+    /// with the user's edits intact.
+    pub fn change_not_delivered(&mut self) {
+        if self.saving
+            && let Some(action) = self.inflight
+        {
+            self.settings_result(action, Err(SettingsError::NotDelivered));
         }
     }
 
@@ -1274,6 +1299,9 @@ impl TuiApp {
             let mut waiting = false;
             while let Some(next) = self.chain.pop_front() {
                 let change = Self::is_change(&next);
+                if change {
+                    self.inflight = Self::action_of(&next);
+                }
                 self.commands.push(Self::with_generation(next, generation));
                 if change {
                     waiting = true;
@@ -1287,6 +1315,7 @@ impl TuiApp {
             self.chain.clear();
         }
         self.saving = false;
+        self.inflight = None;
         match self.modals.last_mut() {
             Some(Modal::Mcp(d)) => d.result(action, outcome),
             Some(Modal::Settings(d)) => d.result(action, outcome),

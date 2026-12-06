@@ -77,10 +77,10 @@ async fn global_save_reports_its_scope_and_the_effective_model_matches() {
     let (action, outcome) = save(&mut h, Scope::Global, provider_patch(), 0).await;
     assert_eq!(
         (action, outcome),
-        (SettingsAction::Save(Scope::Global), Ok(0))
+        (SettingsAction::Save(Scope::Global), Ok(1))
     );
-    let (_, outcome) = save(&mut h, Scope::Global, choose("m2"), 0).await;
-    assert_eq!(outcome, Ok(0));
+    let (_, outcome) = save(&mut h, Scope::Global, choose("m2"), 1).await;
+    assert_eq!(outcome, Ok(2));
     let snapshot = h.handle.settings().await.unwrap();
     assert_eq!(
         snapshot.settings.selected_model,
@@ -104,7 +104,7 @@ async fn a_failed_save_reports_the_reason_and_changes_nothing() {
     let (_, outcome) = save(&mut h, Scope::Global, choose("m2"), 9).await;
     assert_eq!(outcome, Err(SettingsError::Conflict));
     std::fs::write(h.paths.global.join("config.toml"), "# edited elsewhere\n").unwrap();
-    let (_, outcome) = save(&mut h, Scope::Global, choose("m2"), 0).await;
+    let (_, outcome) = save(&mut h, Scope::Global, choose("m2"), 1).await;
     assert_eq!(outcome, Err(SettingsError::Conflict));
     assert_eq!(
         std::fs::read_to_string(h.paths.global.join("config.toml")).unwrap(),
@@ -150,7 +150,7 @@ async fn project_saves_need_trust_and_apply_only_after_a_separate_approval() {
     let mut h = Harness::start(setup(&service));
     let _ = save(&mut h, Scope::Global, provider_patch(), 0).await;
     // Untrusted project: refused, never silently trusted.
-    let (action, outcome) = save(&mut h, Scope::Project, choose("m2"), 0).await;
+    let (action, outcome) = save(&mut h, Scope::Project, choose("m2"), 1).await;
     assert_eq!(
         (action, outcome),
         (
@@ -163,10 +163,10 @@ async fn project_saves_need_trust_and_apply_only_after_a_separate_approval() {
     h.send(RuntimeCommand::ApproveProject { digest }).await;
     assert_eq!(
         result(&mut h).await,
-        (SettingsAction::ApproveProject, Ok(0))
+        (SettingsAction::ApproveProject, Ok(2))
     );
-    let (_, outcome) = save(&mut h, Scope::Project, choose("m2"), 0).await;
-    assert_eq!(outcome, Ok(0));
+    let (_, outcome) = save(&mut h, Scope::Project, choose("m2"), 2).await;
+    assert_eq!(outcome, Ok(3));
     // The save suspended trust: the new value is previewed, not applied.
     let snapshot = h.handle.settings().await.unwrap();
     assert!(!snapshot.project_trusted);
@@ -185,7 +185,7 @@ async fn project_saves_need_trust_and_apply_only_after_a_separate_approval() {
         digest: snapshot.project_digest,
     })
     .await;
-    assert_eq!(result(&mut h).await.1, Ok(0));
+    assert_eq!(result(&mut h).await.1, Ok(4));
     let snapshot = h.handle.settings().await.unwrap();
     assert_eq!(
         snapshot.settings.selected_model,
@@ -199,16 +199,16 @@ async fn configuration_waits_for_no_turn_and_is_refused_during_one() {
     let service = FakeService::scripted([Step::partial_then_hang("working")]);
     let mut h = Harness::start(setup(&service));
     let _ = save(&mut h, Scope::Global, provider_patch(), 0).await;
-    let _ = save(&mut h, Scope::Global, choose("m1"), 0).await;
+    let _ = save(&mut h, Scope::Global, choose("m1"), 1).await;
     h.submit("go").await;
     h.until(|e| matches!(e, RuntimeEvent::TextDelta { .. }))
         .await;
-    let (_, outcome) = save(&mut h, Scope::Global, choose("m2"), 0).await;
+    let (_, outcome) = save(&mut h, Scope::Global, choose("m2"), 2).await;
     assert_eq!(outcome, Err(SettingsError::Busy));
     h.send(RuntimeCommand::SetMode {
         mode: ApprovalMode::Auto,
         scope: Scope::Global,
-        expected_generation: 0,
+        expected_generation: 2,
     })
     .await;
     assert_eq!(
@@ -221,8 +221,8 @@ async fn configuration_waits_for_no_turn_and_is_refused_during_one() {
     h.send(RuntimeCommand::Cancel).await;
     h.until(|e| matches!(e, RuntimeEvent::TurnFinished { .. }))
         .await;
-    let (_, outcome) = save(&mut h, Scope::Global, choose("m2"), 0).await;
-    assert_eq!(outcome, Ok(0), "accepted once the turn has ended");
+    let (_, outcome) = save(&mut h, Scope::Global, choose("m2"), 2).await;
+    assert_eq!(outcome, Ok(3), "accepted once the turn has ended");
 }
 
 #[tokio::test]
@@ -256,26 +256,27 @@ async fn revoking_a_grant_removes_exactly_that_grant() {
         0,
     )
     .await;
-    assert_eq!(outcome, Ok(0));
-    let revoke = |target| RuntimeCommand::RevokeGrant {
+    assert_eq!(outcome, Ok(1));
+    let revoke = |target, expected_generation| RuntimeCommand::RevokeGrant {
         target,
         scope: Scope::Global,
-        expected_generation: 0,
+        expected_generation,
     };
-    h.send(revoke(RevokeTarget::Grant(revoked.clone()))).await;
+    h.send(revoke(RevokeTarget::Grant(revoked.clone()), 1))
+        .await;
     assert_eq!(
         result(&mut h).await,
-        (SettingsAction::RevokeGrant(Scope::Global), Ok(0))
+        (SettingsAction::RevokeGrant(Scope::Global), Ok(2))
     );
     let permissions = h.handle.settings().await.unwrap().settings.permissions;
     assert_eq!(permissions.grants, vec![keep]);
     assert!(permissions.dangerous, "other entries are untouched");
     // Revoking it again finds nothing.
-    h.send(revoke(RevokeTarget::Grant(revoked))).await;
+    h.send(revoke(RevokeTarget::Grant(revoked), 2)).await;
     assert_eq!(result(&mut h).await.1, Err(SettingsError::NotFound));
     // The dangerous flag has its own target, and the reload announces the new mode.
-    h.send(revoke(RevokeTarget::Dangerous)).await;
-    assert_eq!(result(&mut h).await.1, Ok(0));
+    h.send(revoke(RevokeTarget::Dangerous, 2)).await;
+    assert_eq!(result(&mut h).await.1, Ok(3));
     assert!(
         !h.handle
             .settings()
@@ -304,7 +305,7 @@ async fn set_mode_persists_and_an_environment_override_wins() {
         expected_generation: 0,
     })
     .await;
-    assert_eq!(result(&mut h).await.1, Ok(0));
+    assert_eq!(result(&mut h).await.1, Ok(1));
     let snapshot = h.handle.settings().await.unwrap();
     assert_eq!(snapshot.settings.approval_mode, ApprovalMode::Auto);
     assert_eq!(snapshot.origins.approval_mode, Origin::Global);
@@ -319,7 +320,7 @@ async fn set_mode_persists_and_an_environment_override_wins() {
         expected_generation: 0,
     })
     .await;
-    assert_eq!(result(&mut h).await.1, Ok(0));
+    assert_eq!(result(&mut h).await.1, Ok(1));
     let snapshot = h.handle.settings().await.unwrap();
     assert_eq!(snapshot.settings.approval_mode, ApprovalMode::Ask);
     assert_eq!(
@@ -341,7 +342,7 @@ async fn deleting_a_server_rewrites_mcp_json_and_drops_it() {
     let mut patch = SettingsPatch::default();
     patch.removed_servers.insert(ServerId("gone".into()));
     let (_, outcome) = save(&mut h, Scope::Global, patch, 0).await;
-    assert_eq!(outcome, Ok(0));
+    assert_eq!(outcome, Ok(1));
     let servers: Vec<_> = h
         .handle
         .settings()
@@ -394,4 +395,30 @@ async fn refresh_models_reports_each_provider_on_its_own() {
     assert_eq!(seen[1].provider.0, "down");
     assert!(seen[1].entries.is_empty());
     assert_eq!(seen[1].status, InventoryStatus::RequestFailed);
+}
+
+#[tokio::test]
+async fn a_command_prepared_before_a_save_is_stale_after_it() {
+    let service = FakeService::scripted([]);
+    let mut h = Harness::start(setup(&service));
+    // Two commands prepared against the same generation: the first wins.
+    let (_, first) = save(&mut h, Scope::Global, provider_patch(), 0).await;
+    assert_eq!(first, Ok(1));
+    let (_, second) = save(&mut h, Scope::Global, choose("m2"), 0).await;
+    assert_eq!(
+        second,
+        Err(SettingsError::Conflict),
+        "the generation never resets"
+    );
+    // A plain reload also moves the generation on.
+    h.send(RuntimeCommand::ReloadConfig).await;
+    let event = h
+        .until(|e| matches!(e, RuntimeEvent::ConfigReloaded { .. }))
+        .await;
+    assert!(matches!(
+        event,
+        RuntimeEvent::ConfigReloaded { generation: 2 }
+    ));
+    let (_, outcome) = save(&mut h, Scope::Global, choose("m2"), 1).await;
+    assert_eq!(outcome, Err(SettingsError::Conflict));
 }

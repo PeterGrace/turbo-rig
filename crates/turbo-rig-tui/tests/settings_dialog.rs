@@ -297,3 +297,29 @@ fn the_editor_is_closed_for_a_running_turn_result_and_ignores_input_when_hidden(
     let s = screen(&mut app, 120, 30);
     assert!(s.contains("Not saved:") && s.contains("local/beta_"), "{s}");
 }
+
+#[test]
+fn an_undelivered_change_releases_the_dialog_and_drops_the_chain() {
+    let mut app = TuiApp::new(snapshot_with(CONFIG, &[]));
+    open(&mut app);
+    // Edit the prompt and the model: a two-step save (settings, then the prompt).
+    set(&mut app, "local/beta");
+    app.handle(key(KeyCode::Tab));
+    app.handle(key(KeyCode::Tab));
+    type_str(&mut app, "Be strict.");
+    let first = app.handle(key(KeyCode::Enter));
+    assert_eq!(first.len(), 1, "the second step waits: {first:?}");
+    // The command never reached the runtime.
+    app.change_not_delivered();
+    let shown = screen(&mut app, 120, 30);
+    assert!(shown.contains("Not saved:"), "{shown}");
+    assert!(shown.contains("could not be sent"), "{shown}");
+    assert!(shown.contains("Be strict."), "edits are kept: {shown}");
+    assert!(
+        app.take_commands().is_empty(),
+        "the second step was abandoned"
+    );
+    // Retrying is possible.
+    let retry = app.handle(ctrl('s'));
+    assert_eq!(retry.len(), 1, "{retry:?}");
+}

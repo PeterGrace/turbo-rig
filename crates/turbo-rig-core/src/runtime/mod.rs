@@ -1233,7 +1233,10 @@ impl Actor {
 
     /// Load settings from disk and bind a fresh gate to them. Failure keeps the current gate.
     fn fresh_host(&self) -> Result<(ConfigSnapshot, Host, Arc<dyn ModelSource>), AppError> {
-        let snapshot = ConfigLoader::load(&self.config.paths, &self.config.env, &self.config.cli)?;
+        let mut snapshot =
+            ConfigLoader::load(&self.config.paths, &self.config.env, &self.config.cli)?;
+        // The loader starts at 0; a reload must never reuse a generation a stale command holds.
+        snapshot.generation = self.config.snapshot.generation.saturating_add(1);
         let (host, source) = build_host(
             &self.config,
             &snapshot,

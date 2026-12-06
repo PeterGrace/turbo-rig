@@ -349,3 +349,37 @@ fn an_authentication_failure_after_sign_in_is_shown_as_needing_sign_in() {
         vec![RuntimeCommand::BeginSignIn(sid("docs"))]
     );
 }
+
+#[test]
+fn an_untouched_edit_preserves_stdio_arguments_exactly() {
+    let files = r#"{"mcpServers":{"spaced":{"transport":"stdio","command":"mcp-files","args":["--root","/tmp/my project",""],"enabled":true}}}"#;
+    let mut app = TuiApp::new(snapshot_full(CONFIG, &[("mcp.json", files)], &[]));
+    open(&mut app);
+    app.handle(ch('e'));
+    // Nothing is edited: whitespace-bearing and empty arguments come back unchanged.
+    let cmds = app.handle(key(KeyCode::Enter));
+    let (_, patch, _) = patch_of(&cmds);
+    match patch.servers.get(&sid("spaced")) {
+        Some(McpServer::Stdio { args, .. }) => assert_eq!(
+            args,
+            &vec![
+                "--root".to_string(),
+                "/tmp/my project".to_string(),
+                String::new()
+            ]
+        ),
+        other => panic!("{other:?}"),
+    }
+    app.update(RuntimeEvent::SettingsResult {
+        action: SettingsAction::Save(Scope::Global),
+        outcome: Ok(1),
+    })
+    .unwrap();
+    // A list that is not valid JSON strings is refused and nothing is sent.
+    app.handle(ch('e'));
+    app.handle(key(KeyCode::Tab));
+    app.handle(ctrl('u'));
+    type_str(&mut app, "--root /tmp/x");
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(screen(&mut app, 120, 30).contains("JSON list of strings"));
+}

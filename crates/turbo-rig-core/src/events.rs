@@ -47,6 +47,9 @@ pub enum SettingsError {
     NotApplied,
     /// The operation failed without changing anything.
     Failed,
+    /// The command never reached the runtime (full queue or stopped runtime); nothing was
+    /// written. Raised by the frontend, never by the runtime.
+    NotDelivered,
 }
 impl SettingsError {
     /// A short sentence safe to show.
@@ -67,6 +70,9 @@ impl SettingsError {
                 "Saved, but the new settings could not be applied. Use Project > Reload settings."
             }
             Self::Failed => "The change failed; nothing was saved.",
+            Self::NotDelivered => {
+                "The change could not be sent to the runtime; nothing was saved. Try again."
+            }
         }
     }
 }

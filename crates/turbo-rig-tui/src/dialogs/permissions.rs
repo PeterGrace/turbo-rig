@@ -133,13 +133,12 @@ impl PermissionsDialog {
             }
             KeyCode::Char('l') => return self.leave_dangerous(env),
             KeyCode::Char('a') => {
-                if env.snapshot.unapplied_project.is_some() {
+                // A project with no files yet is untrusted too: approving it (an empty
+                // preview) is the only way to make a first project save.
+                if !env.snapshot.project_trusted {
                     self.mode = Mode::ConfirmApprove;
                 } else {
-                    self.status = Some((
-                        "No project settings are waiting for approval.".into(),
-                        false,
-                    ));
+                    self.status = Some(("This project is already approved.".into(), false));
                 }
             }
             _ => {}
@@ -365,6 +364,17 @@ impl PermissionsDialog {
             }
             rows.push(DRow::plain(
                 "  Press a to approve exactly this content.",
+                LineKind::Dim,
+            ));
+        }
+        if !env.snapshot.project_trusted && env.snapshot.unapplied_project.is_none() {
+            rows.push(DRow::plain(String::new(), LineKind::Normal));
+            rows.push(DRow::plain(
+                "PROJECT NOT APPROVED (it has no settings files yet)",
+                LineKind::Heading,
+            ));
+            rows.push(DRow::plain(
+                "  Saving to Project needs approval first. Press a to approve the project as it is now.",
                 LineKind::Dim,
             ));
         }

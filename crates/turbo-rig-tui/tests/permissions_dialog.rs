@@ -236,11 +236,29 @@ fn project_trust_is_previewed_and_approved_only_on_confirmation() {
 }
 
 #[test]
-fn approve_with_nothing_waiting_is_a_message_not_a_command() {
-    let mut app = with_grants();
-    open(&mut app);
-    assert!(app.handle(ch('a')).is_empty());
-    assert!(screen(&mut app, 120, 30).contains("No project settings are waiting"));
+fn a_fresh_project_with_no_files_can_still_be_approved_for_its_first_save() {
+    let snapshot = snapshot_with(CONFIG, &[]);
+    assert!(
+        !snapshot.project_trusted && snapshot.unapplied_project.is_none(),
+        "fixture: untrusted project with no files"
+    );
+    let digest = snapshot.project_digest.clone();
+    let mut app = TuiApp::new(snapshot);
+    let s = open(&mut app);
+    assert!(s.contains("PROJECT NOT APPROVED"), "{s}");
+    // Still a separate, confirmed action: declining sends nothing.
+    app.handle(ch('a'));
+    assert!(screen(&mut app, 120, 30).contains("Approve the project settings"));
+    assert!(app.handle(ch('n')).is_empty());
+    app.handle(ch('a'));
+    assert_eq!(
+        app.handle(ch('y')),
+        vec![RuntimeCommand::ApproveProject { digest }]
+    );
+    // Nothing claims success until the runtime answers.
+    assert!(!screen(&mut app, 120, 30).contains("approved and applied"));
+    result(&mut app, SettingsAction::ApproveProject, Ok(1));
+    assert!(screen(&mut app, 120, 30).contains("approved and applied"));
 }
 
 #[test]
