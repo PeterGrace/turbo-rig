@@ -78,7 +78,7 @@ impl FakeServer {
                             "application/json"
                         };
                         let message = format!(
-                            "HTTP/1.1 {status} fixture\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 {status} fixture\r\nContent-Type: {content_type}\r\nrequest-id: fixture-secret\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
                         let _ = stream.write_all(message.as_bytes());

@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::ConfigSnapshot;
 use crate::{AppError, AppFuture, ModelSelection, ProviderName};
-use transport::{CompletionTransport, ListingTransport};
+use transport::{CompletionFormat, CompletionTransport, ListingTransport};
 
 const MAX_PROVIDERS: usize = 64;
 const MAX_MODELS: usize = 4096;
@@ -358,9 +358,18 @@ impl ProviderRegistry {
         {
             return Err(AppError::ProviderUnavailable);
         }
+        let format = if instance.native_ollama {
+            CompletionFormat::Ollama
+        } else {
+            match instance.id.format() {
+                Some(Format::Anthropic) => CompletionFormat::Anthropic,
+                Some(Format::Gemini) => CompletionFormat::Gemini,
+                _ => CompletionFormat::OpenAi,
+            }
+        };
         let http = DynHttpClient::new(CompletionTransport {
             client: self.transport.clone(),
-            secret: instance.secret.clone(),
+            format,
         });
         let facts = Catalog::builtin().facts(instance.id, &selection.model);
         if instance.native_ollama {

@@ -3,9 +3,11 @@ use std::future::Future;
 use futures::StreamExt;
 use rig_core::http_client::{
     self, Bytes, HttpClientExt, LazyBody, MultipartForm, Request, Response, StreamingResponse,
+    framing::{NdjsonFramer, SseEvent, SseFramer},
 };
 
 const MAX_LISTING_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STREAM_FRAME: usize = 2 * 1024 * 1024;
 
 /// Bounds listing replies and checks continuation information Rig otherwise drops.
 #[derive(Clone)]
@@ -73,25 +75,6 @@ fn invalid(message: &'static str) -> http_client::Error {
     http_client::Error::permanent(std::io::Error::other(message))
 }
 
-fn is_error_envelope(value: &serde_json::Value) -> bool {
-    value.get("error").is_some_and(|error| !error.is_null())
-        || value
-            .get("type")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|kind| kind == "error" || kind == "response.failed")
-        || value
-            .get("response")
-            .and_then(|response| response.get("error"))
-            .is_some_and(|error| !error.is_null())
-}
-
-/// Strip response diagnostics before Rig can expose them as completion errors.
-#[derive(Clone)]
-pub(super) struct CompletionTransport {
-    pub client: rig_reqwest::ReqwestClient,
-    pub secret: Option<rig_core::wire::Secret>,
-}
-
 #[derive(Debug)]
 struct InvalidContinuation;
 
@@ -107,6 +90,21 @@ pub(super) fn is_invalid_continuation(error: &http_client::Error) -> bool {
     matches!(error, http_client::Error::Permanent(source) if source.is::<InvalidContinuation>())
 }
 
+/// Strip provider diagnostics before Rig can log or return their contents.
+#[derive(Clone)]
+pub(super) struct CompletionTransport {
+    pub client: rig_reqwest::ReqwestClient,
+    pub format: CompletionFormat,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CompletionFormat {
+    OpenAi,
+    Anthropic,
+    Gemini,
+    Ollama,
+}
+
 fn sanitize(error: http_client::Error) -> http_client::Error {
     if let Some(status) = error.non_success_status() {
         http_client::Error::non_success_with_details(status, Default::default(), String::new())
@@ -115,29 +113,102 @@ fn sanitize(error: http_client::Error) -> http_client::Error {
     }
 }
 
+fn is_error(format: CompletionFormat, data: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) else {
+        return false;
+    };
+    let error = value.get("error");
+    let kind = value.get("type").and_then(serde_json::Value::as_str);
+    match format {
+        CompletionFormat::OpenAi => {
+            let populated = error.is_some_and(|value| {
+                value.is_object() || value.as_str().is_some_and(|s| !s.is_empty())
+            });
+            let choices = value
+                .get("choices")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|v| !v.is_empty());
+            (populated && !choices) || matches!(kind, Some("error" | "response.failed"))
+        }
+        CompletionFormat::Anthropic => kind == Some("error"),
+        CompletionFormat::Gemini => {
+            error.is_some_and(|value| !value.is_null())
+                || value
+                    .pointer("/promptFeedback/blockReason")
+                    .is_some_and(|reason| match reason {
+                        serde_json::Value::String(reason) => !matches!(
+                            reason.as_str(),
+                            "BLOCK_REASON_UNSPECIFIED" | "BLOCKED_REASON_UNSPECIFIED"
+                        ),
+                        serde_json::Value::Number(_) => true,
+                        _ => false,
+                    })
+        }
+        CompletionFormat::Ollama => error.is_some_and(|value| !value.is_null()),
+    }
+}
+
+fn sse_bytes(event: &SseEvent) -> Bytes {
+    let mut output = String::new();
+    if event.event != "message" {
+        output.push_str("event: ");
+        output.push_str(&event.event);
+        output.push('\n');
+    }
+    for line in event.data.split('\n') {
+        output.push_str("data: ");
+        output.push_str(line);
+        output.push('\n');
+    }
+    output.push('\n');
+    Bytes::from(output)
+}
+
 impl HttpClientExt for CompletionTransport {
     fn send(
         &self,
         req: Request<Bytes>,
     ) -> impl Future<Output = http_client::Result<Response<LazyBody>>> + Send + 'static {
         let sent = self.client.send(req);
-        let secret = self.secret.clone();
+        let format = self.format;
         async move {
             let response = sent.await.map_err(sanitize)?;
-            let (parts, body) = response.into_parts();
+            let (mut parts, body) = response.into_parts();
+            let streaming_body = parts
+                .headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| {
+                    value
+                        .split(';')
+                        .next()
+                        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+                });
+            parts.headers.clear();
+            if streaming_body {
+                parts.headers.insert(
+                    "content-type",
+                    "text/event-stream"
+                        .parse()
+                        .map_err(|_| invalid("invalid content type"))?,
+                );
+            }
             let body: LazyBody = Box::pin(async move {
                 let bytes = body.await.map_err(sanitize)?;
-                if secret.as_ref().is_some_and(|secret| {
-                    bytes
-                        .windows(secret.expose().len())
-                        .any(|window| window == secret.expose().as_bytes())
-                }) {
-                    return Err(invalid("provider response contained credential"));
-                }
-                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
-                    && is_error_envelope(&value)
-                {
+                if is_error(format, &bytes) {
                     return Err(invalid("provider returned an error"));
+                }
+                if streaming_body {
+                    let mut framer = SseFramer::with_limit(MAX_STREAM_FRAME);
+                    let mut sanitized = Vec::new();
+                    for event in framer.push(&bytes) {
+                        let event = event.map_err(|_| invalid("provider frame exceeds limit"))?;
+                        if is_error(format, event.data.as_bytes()) {
+                            return Err(invalid("provider returned an error"));
+                        }
+                        sanitized.extend_from_slice(&sse_bytes(&event));
+                    }
+                    return Ok(Bytes::from(sanitized));
                 }
                 Ok(bytes)
             });
@@ -155,34 +226,54 @@ impl HttpClientExt for CompletionTransport {
 
     async fn send_streaming(&self, req: Request<Bytes>) -> http_client::Result<StreamingResponse> {
         let response = self.client.send_streaming(req).await.map_err(sanitize)?;
-        let (parts, stream) = response.into_parts();
-        let secret = self.secret.clone();
-        let stream: http_client::BoxedStream = Box::pin(async_stream::try_stream! {
-            let mut stream = stream;
-            let mut pending = Vec::new();
-            let mut failed = false;
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(sanitize)?;
-                pending.extend_from_slice(&chunk);
-                if let Some(secret) = &secret {
-                    let needle = secret.expose().as_bytes();
-                    if pending.windows(needle.len()).any(|window| window == needle) {
-                        failed = true;
-                        break;
+        let (mut parts, mut stream) = response.into_parts();
+        let content_type = parts.headers.get("content-type").cloned();
+        parts.headers.clear();
+        if let Some(value) = content_type.and_then(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|text| {
+                    text.split(';').next().map(str::trim).filter(|mime| {
+                        matches!(
+                            *mime,
+                            "text/event-stream" | "application/x-ndjson" | "application/json"
+                        )
+                    })
+                })
+                .and_then(|mime| mime.parse().ok())
+        }) {
+            parts.headers.insert("content-type", value);
+        }
+        let format = self.format;
+        let boxed: http_client::BoxedStream = match format {
+            CompletionFormat::Ollama => Box::pin(async_stream::try_stream! {
+                let mut framer = NdjsonFramer::with_limit(MAX_STREAM_FRAME);
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(sanitize)?;
+                    for frame in framer.push(&chunk) {
+                        let frame = frame.map_err(|_| invalid("provider frame exceeds limit"))?;
+                        if is_error(format, &frame) { Err(invalid("provider returned an error"))?; }
+                        let mut frame = frame; frame.push(b'\n'); yield Bytes::from(frame);
                     }
-                    let emit = pending.len().saturating_sub(needle.len().saturating_sub(1));
-                    if emit > 0 {
-                        yield Bytes::from(pending.drain(..emit).collect::<Vec<_>>());
-                    }
-                } else {
-                    yield Bytes::from(std::mem::take(&mut pending));
                 }
-            }
-            if failed {
-                Err(invalid("provider response contained credential"))?;
-            }
-            if !pending.is_empty() { yield Bytes::from(pending); }
-        });
-        Ok(Response::from_parts(parts, stream))
+                if let Some(frame) = framer.finish() {
+                    if is_error(format, &frame) { Err(invalid("provider returned an error"))?; }
+                    yield Bytes::from(frame);
+                }
+            }),
+            _ => Box::pin(async_stream::try_stream! {
+                let mut framer = SseFramer::with_limit(MAX_STREAM_FRAME);
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(sanitize)?;
+                    for event in framer.push(&chunk) {
+                        let event = event.map_err(|_| invalid("provider frame exceeds limit"))?;
+                        if is_error(format, event.data.as_bytes()) { Err(invalid("provider returned an error"))?; }
+                        yield sse_bytes(&event);
+                    }
+                }
+            }),
+        };
+        Ok(Response::from_parts(parts, boxed))
     }
 }

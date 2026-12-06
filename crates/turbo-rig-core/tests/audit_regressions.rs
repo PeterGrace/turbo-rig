@@ -190,6 +190,84 @@ async fn successful_http_error_envelope_does_not_expose_response_secret() {
 }
 
 #[tokio::test]
+async fn successful_response_with_short_key_and_optional_error_is_preserved() {
+    let server = support::FakeServer::new(|_| {
+        (200, r#"{"id":"chat-1","object":"chat.completion","created":1,"model":"fixture","choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"stop"}],"error":"","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#.into())
+    });
+    let mut config = support::snapshot();
+    let name = ProviderName("z".into());
+    config
+        .settings
+        .providers
+        .insert(name.clone(), configured("llamacpp", &server.url(), true));
+    let registry =
+        ProviderRegistry::from_config_with_credentials(&config, |_| Some("a".into())).unwrap();
+    registry
+        .model(&ModelSelection {
+            provider: name,
+            model: "fixture".into(),
+        })
+        .unwrap()
+        .call("hello")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn escaped_stream_error_and_secret_response_header_are_redacted() {
+    let server = support::FakeServer::new(|_| {
+        (
+            200,
+            r#"data: {"error":{"message":"\u0066ixture-secret"}}
+
+"#
+            .into(),
+        )
+    });
+    let mut config = support::snapshot();
+    let name = ProviderName("local".into());
+    config
+        .settings
+        .providers
+        .insert(name.clone(), configured("llamacpp", &server.url(), true));
+    let registry =
+        ProviderRegistry::from_config_with_credentials(&config, |_| Some("fixture-secret".into()))
+            .unwrap();
+    let model = registry
+        .model(&ModelSelection {
+            provider: name,
+            model: "fixture".into(),
+        })
+        .unwrap();
+    let error = model.stream("hello").unwrap().finish().await.unwrap_err();
+    assert!(!format!("{error}").contains("fixture-secret"));
+    assert!(!format!("{error:?}").contains("fixture-secret"));
+    assert!(server.wait_for_requests(1)[0].starts_with("POST /chat/completions "));
+}
+
+#[tokio::test]
+async fn streaming_success_with_short_key_and_matching_output_is_preserved() {
+    let server = support::FakeServer::new(|_| {
+        (200, "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"a\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into())
+    });
+    let mut config = support::snapshot();
+    let name = ProviderName("z".into());
+    config
+        .settings
+        .providers
+        .insert(name.clone(), configured("llamacpp", &server.url(), true));
+    let registry =
+        ProviderRegistry::from_config_with_credentials(&config, |_| Some("a".into())).unwrap();
+    let model = registry
+        .model(&ModelSelection {
+            provider: name,
+            model: "fixture".into(),
+        })
+        .unwrap();
+    model.stream("hello").unwrap().finish().await.unwrap();
+}
+
+#[tokio::test]
 async fn streaming_error_envelope_does_not_expose_credential() {
     let server = support::FakeServer::new(|_| {
         (200, "data: {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"fixture-secret\"}}\n\n".into())

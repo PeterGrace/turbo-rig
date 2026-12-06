@@ -57,7 +57,10 @@ A successful refresh is `Live`. On a later failure its last successful entries
 remain `Cached`, with the failure status and original refresh timestamp. A
 backend without discovery returns `Manual` entries and an explicit unsupported
 status; missing credentials and 401/403 are failures, not manual fallback.
-Responses and provider errors are not copied into inventory diagnostics.
+Responses and provider errors are not copied into inventory diagnostics. Completion
+error bodies and response headers are discarded; recognized in-band errors are
+blocked before Rig can log their contents. Streaming completion frames are
+bounded to 2 MiB, and provider request IDs are not retained.
 
 Known non-completion types from listings or exact Rig catalog matches are filtered;
 other model types remain unknown. A single-page listing is not an allowlist:
