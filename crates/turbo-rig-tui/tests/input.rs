@@ -383,6 +383,8 @@ fn model_menu_scrolls_so_the_selection_is_always_drawn() {
     app.handle(key(KeyCode::F(2)));
     let s = screen(&mut app, 60, 20);
     assert!(s.contains("local/m00"), "{s}");
+    // Hidden entries below are marked; none above yet.
+    assert!(s.contains('\u{25BC}') && !s.contains('\u{25B2}'), "{s}");
     for i in 1..30 {
         app.handle(key(KeyCode::Down));
         let s = screen(&mut app, 60, 20);
@@ -407,6 +409,7 @@ fn model_menu_scrolls_so_the_selection_is_always_drawn() {
     app.handle(key(KeyCode::Up));
     let s = screen(&mut app, 60, 20);
     assert!(s.contains("local/m29"), "{s}");
+    assert!(s.contains('\u{25B2}') && !s.contains('\u{25BC}'), "{s}");
     let (x, y) = find(&s, "local/m20").unwrap();
     assert_eq!(
         app.handle(click(x + 1, y)),
