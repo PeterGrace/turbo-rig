@@ -1,0 +1,151 @@
+# Release evidence
+
+What was run for the first-release acceptance task (issue 16), what it showed, and what was **not**
+run. Numbers come from the logs of the runs named here; nothing is inferred from a narrower or
+older run.
+
+## Verdict
+
+- All default (offline) checks passed on the measured head.
+- **No live compatibility was verified.** No hosted model provider, no hosted MCP service
+  (including Telekin), no operating-system credential store and no real browser sign-in was
+  exercised. Every provider, MCP and OAuth service in the tests is a fake on loopback; credentials
+  use an in-memory store. This document and the README therefore make **no compatibility claim**
+  with any real service. The first release must not be called complete until those user-assisted
+  checks are run and recorded separately.
+- Two product bugs were found by the new suites and fixed (below). Eight follow-up issues remain
+  open and are listed honestly at the end.
+
+## Measured head and commands
+
+Measured head: `590e7489ab5f0453b5e7d56e73d885e738e61f6d` (branch `feat-issue-16-release-acceptance`,
+based on the first-release milestone branch at `b9381b2`). The commit that adds this file changes
+documentation only; the full gate was run again on it and its result is in the pull request.
+
+Command, run from the worktree on 2026-12-06 with the project's gate runner (exclusive gate lock,
+`--locked --jobs 4`):
+
+```sh
+tools/agentic/gate.sh gate     # just gate = fmt, lint, test, doc, deny, build-release
+```
+
+| Step (`just` recipe) | Command it runs | Result |
+| --- | --- | --- |
+| fmt | `cargo fmt --all -- --check` | pass |
+| lint | `cargo clippy --locked --workspace --all-targets --jobs 4 -- -D warnings` | pass, no warnings |
+| test | `cargo test --locked --workspace --all-targets --jobs 4` and `cargo test --locked --workspace --doc --jobs 4` | pass |
+| doc | `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --jobs 4` | pass |
+| deny | `cargo deny --locked check` | `advisories ok, bans ok, licenses ok, sources ok` (17 duplicate-crate warnings) |
+| build-release | `cargo build --locked --workspace --release --jobs 4` | pass |
+
+Test counts (from the gate log): 70 test binaries and doc-test runs, **557 passed, 0 failed, 0
+ignored**: 542 in a narrow run on the unchanged base plus the 15 this task added (table below). Wall time for the whole gate: 152 s on a warm build
+cache (about 33 s of test execution; the rest is compilation, rustdoc, deny and the release build).
+The checks above ran once on this head with no retries, no failures and no flaky test.
+
+| New test file | Tests | Time |
+| --- | --- | --- |
+| `crates/turbo-rig/tests/end_to_end.rs` | 1 | 2.6 s |
+| `crates/turbo-rig/tests/pty_recovery.rs` | 9 | 1.7 s |
+| `crates/turbo-rig-tui/tests/complete_workflows.rs` | 3 | 0.02 s |
+| `crates/turbo-rig-tui/tests/runner.rs` | 9 (1 new) | 0.02 s |
+| `crates/turbo-rig-core/tests/approval_boundaries.rs` | 4 (1 new) | under 0.01 s |
+
+The known flaky shell tests (issue 31) both passed in the gate run; they were not retried.
+
+## Skipped: live checks
+
+Not run, because they need real external services, secrets or a person at a browser, and the task
+forbids them without explicit approval:
+
+- Telekin (or any hosted MCP service) OAuth sign-in and tool use.
+- Any hosted model provider (a request with a real key), and live model-list pagination.
+- The operating-system credential store (Secret Service, Keychain, Credential Manager).
+- A real terminal emulator beyond a pseudo-terminal, and any non-Linux platform.
+
+## How the new suites run the real system
+
+- **End to end** (`crates/turbo-rig/tests/end_to_end.rs`,
+  `complete_coding_mcp_oauth_resume_workflow`): the shipped runtime, approval gate, guarded tools,
+  session store, OAuth service and interface loop, on a `TestBackend`, wired as `main` wires them.
+  The model is reached through the real `ollama/native` provider against a fake HTTP daemon; MCP is
+  an OAuth-protected Streamable HTTP fixture with a fake issuer. All input is keystrokes. It
+  asserts the fixture's bytes and the command's exit status, which model received which request,
+  MCP call counts, the number of OAuth code exchanges, and process liveness, not screenshots alone:
+  `fixture_test_exit_code == 0`, `mcp_calls_while_denied == 0`, `callback_exchange_count == 1`,
+  `replayed_interrupted_writes == 0`, `owned_processes_after_shutdown == 0`.
+- **PTY** (`crates/turbo-rig/tests/pty_recovery.rs`): the real binary on a pseudo-terminal, every
+  wait bounded to 20 s, child standard error kept off the terminal, the terminal answering the
+  cursor-position query.
+- **Workflows** (`crates/turbo-rig-tui/tests/complete_workflows.rs`): whole keyboard sequences
+  against rendered buffers.
+
+### Faults and how they were injected
+
+| Plan item | How it is covered |
+| --- | --- |
+| Resize | PTY: window resize, then a redraw is required |
+| Paste and control sanitization | PTY: a bracketed paste with a bell and a colour escape reaches the model without them; workflow test: pasted and streamed control characters |
+| Restoration after failed init | PTY: an invalid configuration exits non-zero without ever entering the alternate screen. A failure inside terminal entry itself cannot be forced in the real binary; it is covered by `terminal_lifecycle.rs` with a fake driver |
+| Restoration after model error, command timeout, cancel, normal exit | PTY: each ends with the alternate screen, mouse and paste modes left, cursor shown and the line discipline cooked |
+| Full event queue | Not injectable in the binary. `turbo-rig-tui/tests/runner.rs` (`keeps_draining_events_and_cancel_stays_urgent_while_the_ordered_lane_is_stalled`) overflows a two-slot queue with 2000 events |
+| Disk-full save | Not injectable in the binary. The core session fault hook covers a failing save (`session_store.rs`, `session_resume.rs`); the PTY test uses a state path that cannot be written and checks the work continues. It is not literally a full disk |
+| Closed terminal | PTY: the pty is closed while a command runs; the process exits and the command's background child is gone (this found a bug, below) |
+| Disconnect after a remote write | PTY: hang-up after an MCP write is accepted by the server; resume then makes no model call and no second write |
+| Bounded shutdown, no owned processes | PTY (quit and hang-up while a command runs) and end-to-end |
+| Resume or reconnect never repeats uncertain work | End-to-end (a cancelled in-flight write is `Uncertain`; resume leaves the server's write count unchanged and the next model request carries the warning) and PTY |
+
+## Product bugs found and fixed
+
+1. **Stale Permissions snapshot.** After an always-allow decision, the runtime saved the grant but
+   the interface kept the old settings, so the Permissions dialog listed no grants and refused every
+   mode change or revocation as "settings changed on disk". Red: the end-to-end run failed at the
+   switch to Auto with that message; the new runner test failed without the fix, and the broker
+   accessor test cannot compile without it. Fix: the interface loop refreshes settings when the
+   runtime announces the mode (which follows every persistent decision), and
+   `RuntimeHandle::settings` returns the gate's snapshot when it is ahead of the last reload.
+   Green: all of those pass.
+2. **No runtime shutdown on a closed terminal.** SIGHUP killed the process with no cleanup, so a
+   running command's background children survived. Red: `a_closed_terminal_ends_the_process_and_its_owned_children`
+   failed ("process ... is still running"). Fix: the executable shuts the runtime down on SIGHUP and
+   SIGTERM while the interface still drains events. Green: that test passes.
+
+Observed and **not** changed: a shell call without a `timeout_ms` reaches the same deadline as the
+outer `shell_seconds` limit and is reported as an uncertain cancelled outcome rather than
+`timed_out`; cleanup still runs. Setting `timeout_ms` below the limit gives `timed_out`.
+
+## The nine acceptance items
+
+Evidence for items 1 to 9 other than the new suites is the earlier tasks' own tests, run again in
+the gate above (all passing); this task did not re-audit them line by line.
+
+| # | Acceptance item | Where it is shown |
+| --- | --- | --- |
+| 1 | Configured launch streams a response; read, edit and test a fixture repository through the guarded executor with real diff and output | New end-to-end test (read, failing test, edit, passing test, byte comparison); `coding_turn.rs`, `guarded_executor.rs`, `files.rs`, `shell.rs` (PRs 23, 26) |
+| 2 | Precedence, origin, trust, invalidation, scope writes, config errors; projects cannot self-authorize | `configuration.rs`, `project_trust.rs`, `settings_save.rs`, `config_commands.rs` (PRs 19, 36); end-to-end project trust step |
+| 3 | Provider listings paginated and cancellable, failures isolated, unsupported discovery explicit, selection reaches the chosen provider | `model_discovery.rs`, `provider_registry.rs`, `stream_transport.rs` (PR 24); end-to-end picker and routing assertions. Native Anthropic and Gemini streaming fixtures are an open follow-up (25) |
+| 4 | stdio and HTTP MCP fixtures, paginated tools, approvals, change and loss, cleanup without replaying writes | `mcp_stdio.rs`, `mcp_http.rs`, `mcp_lifecycle.rs`, `mcp_runtime.rs` (PR 29); end-to-end and PTY. A test of the disconnect floor on reload paths is open (32) |
+| 5 | OAuth: pasted URL, mismatches, replay, expiry, denial, refresh rotation, secret-safe | `oauth_callback.rs`, `oauth_refresh.rs`, `oauth_runtime.rs`, `credential_store.rs` (PR 34); end-to-end sign-in with exactly one code exchange. **The Telekin smoke test was not run** |
+| 6 | Approval matrix, exact-call binding, revocation, dangerous confirmation and banner, precedence | `approval_matrix.rs`, `approval_races.rs`, `approval_boundaries.rs`, `tool_gate_contract.rs` (PRs 21, 36); end-to-end grants, dangerous mode and revocation |
+| 7 | Auto allow, ask, deny, malformed, timeout, oversized, adversarial; no recursion or credential exposure | `auto_approval.rs` (PR 33); end-to-end Auto run with allow, deny and ask |
+| 8 | Terminal buffers and input: menus, dialogs, scrollback, narrow layouts, Unicode, paste, resize, sanitization, cancellation, restoration | `turbo-rig-tui/tests/*` (PRs 30, 36), `terminal_lifecycle.rs`; new PTY and workflow tests |
+| 9 | Resume restores context, never executes, rejects unsupported or corrupt versions; cancel, timeout and error assert real outcomes | `session_store.rs`, `session_resume.rs`, `runtime_cancel.rs` (PR 35); end-to-end resume and PTY resume |
+
+## Pull requests
+
+Merged into the milestone branch: 17 (workspace), 19 (settings and trust), 21 (guarded approval),
+23 (coding tools), 24 (providers), 26 (coding loop), 29 (MCP), 30 (terminal shell), 33 (Auto),
+34 (OAuth), 35 (sessions), 36 (management dialogs). This task is the pull request for issue 16.
+
+## Open follow-ups
+
+- 18: give watchdog test fixtures test-owned lifetimes (tooling).
+- 20: count substantive review rounds, not empty review events (tooling).
+- 22: force receiver closure during final approval persistence validation (test gap).
+- 25: native Anthropic and Gemini streaming and in-band error fixtures (test gap).
+- 27: the broker's mode announcement can fail a reload or new session under event backpressure.
+  The fix for the stale Permissions snapshot relies on that same announcement, so the interface can
+  still show stale settings if it is dropped; a manual reload recovers.
+- 28: test the runtime outbox error cap and queue-dropped merging (test gap).
+- 31: flaky shell cleanup tests (not seen in this run).
+- 32: test the MCP disconnect floor on reload and auto-connect paths (test gap).
