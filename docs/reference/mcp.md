@@ -14,7 +14,17 @@
 | `auth` | `none` (default); `bearer` (token from the environment variable named by `credential`); `oauth` (HTTP only). |
 | `enabled` | A disabled server is `Disabled` and refuses `connect`. |
 
-`oauth` is a seam for the sign-in flow. Without a token from the manager's `CredentialSource` the server is `AuthenticationRequired`, which is a state to act on, not a failure to retry. `EnvCredentials` is the default source.
+`oauth` signs in through `auth::OAuthService` (see [how to sign in](../how-to/mcp-oauth.md)). Without a stored sign-in the server is `AuthenticationRequired`, which is a state to act on, not a failure to retry. `EnvCredentials` is the default source for `bearer`. OAuth servers also accept `client_id`, `redirect_uri` (default `http://127.0.0.1:47683/callback`) and `scopes`; these and the URL are part of the credential binding and the grant fingerprint.
+
+## OAuth
+
+- Discovery uses the SDK's address-filtering client (no redirects, no private or link-local issuers). The issuer must be discovered (not guessed), have an issuer identifier, use HTTPS (loopback HTTP only for a loopback server) and advertise PKCE `S256`.
+- `OAuthService::begin` returns `PendingSignIn { id, authorization_url: SensitiveUrl, expires_at, redirect_origin_summary }`; `complete(flow, SensitiveUrl)` validates the pasted redirect (exact scheme, host, port and path; `state`; at most one each of `code`, `state`, `iss`, `error`, `error_description`, `error_uri`; no fragment or userinfo) and then exchanges the code once. The pasted URL is never fetched. A completed, denied, expired or replayed flow cannot be used again; a rejected paste leaves it open for up to five tries.
+- `SensitiveUrl` has redacted `Debug` and `Display` and no serde. Errors are `OAuthError { kind, fixed message }` and never echo a URL, code or server text. The consent URL and results travel on the auth-only channel (`RuntimeHandle::take_auth_events`, `AuthEvent`), not in `RuntimeEvent`, history or logs.
+- Credentials are stored per binding (server, resource URL, client, redirect, scopes) in the OS keyring through `CredentialVault`. If the store fails or times out the vault keeps them in memory (`StoreMode::SessionOnly`, shown once); there is no file backend. Keyring access runs on blocking threads under a deadline.
+- Each request takes the current access token (`AccessTokens`), so a refresh needs no reconnect. A stale token is refreshed under an in-process mutex and then a bounded cross-process `flock` (file named by a hash of the binding): the latest stored value is reread under the lock, so a second process uses the first one's rotated tokens instead of refreshing again. A 401 refreshes once and retries that request once; a refresh token the issuer rejects removes the credentials and the server asks for sign-in again.
+
+Runtime commands: `BeginSignIn`, `CompleteSignIn`, `CancelSignIn` and `SignOut` (disconnect, then clear credentials); they run in the server's lane, ordered with connect and disconnect.
 
 ## Status
 

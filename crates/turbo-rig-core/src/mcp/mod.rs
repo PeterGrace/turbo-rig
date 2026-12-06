@@ -5,15 +5,18 @@
 //! that talks to the server is owned by that registration, so there is no second execution
 //! path. Everything a status or event carries is a fixed, safe string.
 
+mod bearer;
 mod config;
 mod manager;
 mod names;
 mod results;
 mod transport;
 
+pub(crate) use config::{AuthMode, Endpoint, OAuthSettings, ServerSpec};
 pub use manager::{McpManager, ServerEntry};
 pub use names::{MAX_MODEL_NAME, model_name, parse_model_name};
 
+use futures::future::BoxFuture;
 use secrecy::SecretString;
 
 use crate::{ServerId, approval::ToolIdentity};
@@ -120,9 +123,29 @@ pub struct GuardedToolRegistration {
     pub identity: ToolIdentity,
 }
 
+/// Access tokens for one OAuth binding, refreshed on demand. Implemented by the OAuth service;
+/// every call may read the credential store or contact the issuer.
+pub trait AccessTokens: Send + Sync + 'static {
+    /// The current access token, refreshed when it is near expiry. `None` means the user has
+    /// to sign in; an error means the refresh could not be done now.
+    fn access_token(&self) -> BoxFuture<'_, Result<Option<SecretString>, McpError>>;
+    /// A replacement for `rejected`, which the server just refused: a newer stored token, or
+    /// a refreshed one. `None` when signing in again is the only way forward.
+    fn refresh_rejected<'a>(
+        &'a self,
+        rejected: &'a SecretString,
+    ) -> BoxFuture<'a, Result<Option<SecretString>, McpError>>;
+}
+
 /// Supplies credentials for a server. The default reads the environment variable the
-/// entry names; OAuth replaces this seam with an authorized token source.
+/// entry names; OAuth servers take refreshed tokens from [`CredentialSource::oauth`].
 pub trait CredentialSource: Send + Sync + 'static {
+    /// OAuth access tokens for `server`, or `None` when no sign-in is configured for it.
+    /// Servers with `auth: "oauth"` stay [`McpState::AuthenticationRequired`] without one.
+    fn oauth(&self, _server: &ServerId) -> Option<std::sync::Arc<dyn AccessTokens>> {
+        None
+    }
+
     /// The bearer token for `server`, or `None` when it is not available. `reference` is
     /// the configured environment-variable name, never a secret.
     fn bearer(&self, server: &ServerId, reference: Option<&str>) -> Option<SecretString>;

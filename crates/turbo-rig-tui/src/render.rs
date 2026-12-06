@@ -642,6 +642,10 @@ impl TuiApp {
             }
             return;
         }
+        if let Some(Modal::OAuth(dialog)) = self.modals.last() {
+            crate::dialogs::oauth::render(frame, theme, &mut self.hits, dialog);
+            return;
+        }
         match self.modals.last() {
             Some(Modal::Help) => {
                 let screen = frame.area();

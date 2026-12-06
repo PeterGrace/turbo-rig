@@ -193,6 +193,8 @@ pub struct Setup {
     pub probe: Option<BackpressureProbe>,
     /// Contents of the global `mcp.json`, if any.
     pub mcp: Option<String>,
+    /// OAuth sign-in service for MCP servers, if the test uses one.
+    pub oauth: Option<turbo_rig_core::auth::OAuthService>,
 }
 
 impl Setup {
@@ -211,6 +213,7 @@ impl Setup {
             files: vec![("target.txt", "broken\n")],
             probe: None,
             mcp: None,
+            oauth: None,
         }
     }
 }
@@ -266,6 +269,7 @@ impl Harness {
             RuntimeOptions {
                 approval_deadline: Duration::from_secs(30),
                 on_backpressure: setup.probe,
+                oauth: setup.oauth,
                 ..RuntimeOptions::default()
             },
         )

@@ -2,6 +2,10 @@
 
 `turbo-rig` (the binary) enters the alternate screen, builds a `TuiApp` from the effective settings and runs `turbo_rig_tui::run_loop` against the runtime. Starting without a terminal on stdin and stdout fails with a clear message and no network access.
 
+## Sign-in dialog
+
+Opened by an auth-only event (`TuiApp::auth_event`, fed from `RuntimeHandle::take_auth_events`), it shows the consent address and takes the pasted redirect URL into its own hidden buffer (never the prompt editor, so it cannot reach prompt history): Enter submits as `CompleteSignIn` and clears the buffer, Ctrl-U clears, Esc cancels (`CancelSignIn`). A rejected paste shows the fixed reason and accepts a new one. See [how to sign in](../how-to/mcp-oauth.md).
+
 ## Structure
 
 | Piece | Where |
@@ -33,7 +37,7 @@ At least 100 columns: conversation (3/5) and inspector (2/5) side by side. Narro
 | Tab, Shift+Tab | Move focus |
 | PageUp/PageDown, wheel | Scroll the focused pane |
 
-Menus: Project (Reload settings), Session (New session, Cancel turn, Exit), Model (configured models), Help (Keys). MCP and Settings are disabled entries that say they are not available yet; only actions with working commands are bound.
+Menus: Project (Reload settings), Session (New session, Cancel turn, Exit), Model (configured models), Help (Keys). MCP lists, for each server configured for OAuth, `Sign in: <server>` when no credentials are stored (or the stored ones were rejected) and `Sign out: <server>` when they are, from configuration and stored state rather than failures seen this run (otherwise a disabled "No server needs sign-in"); Settings is a disabled entry that says it is not available yet; only actions with working commands are bound.
 
 ## Approval dialog
 

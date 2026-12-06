@@ -32,6 +32,22 @@ pub enum RuntimeCommand {
     DisconnectMcp(ServerId),
     /// Disconnect every MCP server and reconnect the enabled ones at the next turn boundary.
     ReloadMcp,
+    /// Start an OAuth sign-in for a server; the consent URL arrives on the auth-only channel.
+    BeginSignIn(ServerId),
+    /// Finish a sign-in with the pasted redirect URL. The URL is redacted in `Debug` and never
+    /// enters an event, the history or a log.
+    CompleteSignIn {
+        /// Server being signed in.
+        server: ServerId,
+        /// Sign-in named by the begin result.
+        flow: crate::FlowId,
+        /// The pasted redirect URL.
+        callback: crate::auth::SensitiveUrl,
+    },
+    /// Drop a pending sign-in (the user closed the dialog).
+    CancelSignIn(crate::FlowId),
+    /// Disconnect a server and clear its stored credentials.
+    SignOut(ServerId),
     /// Stop the runtime.
     Shutdown,
 }

@@ -304,6 +304,7 @@ pub struct Rig {
     pub executor: GuardedExecutor,
     pub manager: McpManager,
     pub events: mpsc::Receiver<RuntimeEvent>,
+    pub snapshot: ConfigSnapshot,
 }
 
 impl Rig {
@@ -383,6 +384,7 @@ impl Rig {
             executor,
             manager,
             events,
+            snapshot,
         }
     }
 

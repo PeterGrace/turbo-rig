@@ -1,7 +1,10 @@
 //! Frontend state: focus, modal stack, hit map, scrolling, prompt buffer, and the rendered
 //! view of runtime events. It performs no I/O; every user action becomes a [`RuntimeCommand`].
 
-use std::{collections::VecDeque, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::PathBuf,
+};
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -9,14 +12,19 @@ use crossterm::event::{
 use ratatui::layout::{Position, Rect};
 use ratatui_turbovision::{HitMap, Theme};
 use turbo_rig_core::{
-    AppError, CallId, ModelSelection, RuntimeCommand, RuntimeEvent, ToolStatus, TurnId,
+    AppError, CallId, ModelSelection, RuntimeCommand, RuntimeEvent, ServerId, ToolStatus, TurnId,
     TurnOutcome,
     approval::{ApprovalAction, ApprovalMode, Decision, ToolProposal},
+    auth::AuthEvent,
     config::ConfigSnapshot,
+    mcp::McpState,
 };
 
 use crate::{
-    dialogs::approval::{Confirm, ConfirmOutcome, Outcome, Pending, ProposalView},
+    dialogs::{
+        approval::{Confirm, ConfirmOutcome, Outcome, Pending, ProposalView},
+        oauth::{self, OAuthDialog},
+    },
     input::Editor,
     layout::{self, Layout},
     render::LineKind,
@@ -116,6 +124,7 @@ pub(crate) enum Modal {
     Help,
     Menu(MenuState),
     Confirm(Confirm),
+    OAuth(OAuthDialog),
 }
 
 #[derive(Clone, Copy)]
@@ -134,6 +143,8 @@ pub(crate) enum MenuAction {
     Exit,
     Model(ModelSelection),
     Help,
+    SignIn(ServerId),
+    SignOut(ServerId),
 }
 
 pub(crate) struct MenuEntry {
@@ -156,6 +167,7 @@ const MENU_KEYS: [char; 6] = ['p', 's', 'm', 'c', 't', 'h'];
 const MODEL_MENU: usize = 2;
 
 enum Top {
+    OAuth,
     Confirm,
     Approval,
     Help,
@@ -183,6 +195,11 @@ pub struct TuiApp {
     pub(crate) tools: Vec<ToolEntry>,
     pub(crate) approvals: VecDeque<Pending>,
     pub(crate) modals: Vec<Modal>,
+    /// Last known state of each MCP server, from runtime events.
+    mcp_states: BTreeMap<ServerId, McpState>,
+    /// Servers that asked for sign-in or were signed in: they offer sign-out.
+    /// Servers configured for OAuth, and whether credentials are stored for each.
+    oauth_servers: BTreeMap<ServerId, bool>,
     pub(crate) focus: Focus,
     pub(crate) tab: Tab,
     pub(crate) inspector_tab: Tab,
@@ -241,6 +258,8 @@ impl TuiApp {
             tools: Vec::new(),
             approvals: VecDeque::new(),
             modals: Vec::new(),
+            mcp_states: BTreeMap::new(),
+            oauth_servers: BTreeMap::new(),
             focus: Focus::Prompt,
             tab: Tab::Conversation,
             inspector_tab: Tab::Tools,
@@ -496,6 +515,14 @@ impl TuiApp {
                 self.needs_new_session = true;
                 self.note("This conversation cannot continue; choose Session > New session.");
             }
+            RuntimeEvent::McpStatus { server, status } => {
+                if status.state == McpState::AuthenticationRequired {
+                    self.set_oauth(&server, false);
+                }
+                if self.mcp_states.len() < MAX_MODELS || self.mcp_states.contains_key(&server) {
+                    self.mcp_states.insert(server, status.state);
+                }
+            }
             RuntimeEvent::SessionReset => {
                 self.entries.clear();
                 self.entry_bytes = 0;
@@ -529,7 +556,8 @@ impl TuiApp {
             return;
         }
         // A menu or help window must not sit under (or be mistaken for) the dialog.
-        self.modals.retain(|m| matches!(m, Modal::Confirm(_)));
+        self.modals
+            .retain(|m| matches!(m, Modal::Confirm(_) | Modal::OAuth(_)));
         self.approvals.push_back(Pending::new(call));
     }
 
@@ -609,7 +637,9 @@ impl TuiApp {
     }
 
     fn top(&self) -> Top {
-        if matches!(self.modals.last(), Some(Modal::Confirm(_))) {
+        if matches!(self.modals.last(), Some(Modal::OAuth(_))) {
+            Top::OAuth
+        } else if matches!(self.modals.last(), Some(Modal::Confirm(_))) {
             Top::Confirm
         } else if !self.approvals.is_empty() {
             Top::Approval
@@ -649,6 +679,7 @@ impl TuiApp {
             return;
         }
         match self.top() {
+            Top::OAuth => self.oauth_key(key),
             Top::Confirm => self.confirm_key(key),
             Top::Approval => self.approval_key(key),
             Top::Help => {
@@ -663,6 +694,77 @@ impl TuiApp {
             }
             Top::Menu => self.menu_key(key),
             Top::None => self.main_key(key),
+        }
+    }
+
+    fn oauth_key(&mut self, key: KeyEvent) {
+        let Some(Modal::OAuth(dialog)) = self.modals.last_mut() else {
+            return;
+        };
+        let (server, flow) = (dialog.server.clone(), dialog.flow.clone());
+        match dialog.key(key) {
+            oauth::Outcome::None => {}
+            oauth::Outcome::Submit(callback) => {
+                self.commands.push(RuntimeCommand::CompleteSignIn {
+                    server,
+                    flow,
+                    callback,
+                });
+            }
+            oauth::Outcome::Cancel => {
+                self.modals.pop();
+                self.commands.push(RuntimeCommand::CancelSignIn(flow));
+            }
+        }
+    }
+
+    fn set_oauth(&mut self, server: &ServerId, signed_in: bool) {
+        if self.oauth_servers.len() < MAX_MODELS || self.oauth_servers.contains_key(server) {
+            self.oauth_servers.insert(server.clone(), signed_in);
+        }
+    }
+
+    /// Apply an auth-only event. These never pass through [`TuiApp::update`] or the entries.
+    pub fn auth_event(&mut self, event: AuthEvent) {
+        match event {
+            AuthEvent::SignInReady { server, pending } => {
+                self.set_oauth(&server, false);
+                self.modals.retain(|m| !matches!(m, Modal::OAuth(_)));
+                self.modals
+                    .push(Modal::OAuth(OAuthDialog::new(server, pending)));
+            }
+            AuthEvent::SignedIn(server) => {
+                self.modals.retain(|m| !matches!(m, Modal::OAuth(d) if d.server == server));
+                self.set_oauth(&server, true);
+                self.note(&format!("Signed in to {}.", sanitize(&server.0)));
+            }
+            AuthEvent::SignedOut(server) => {
+                self.set_oauth(&server, false);
+                self.note(&format!("Signed out of {}.", sanitize(&server.0)));
+            }
+            AuthEvent::Failed { server, error } => {
+                let message = error.message();
+                let mut shown = false;
+                for modal in &mut self.modals {
+                    if let Modal::OAuth(d) = modal
+                        && d.server == server
+                    {
+                        d.failed(message);
+                        shown = true;
+                    }
+                }
+                if !shown {
+                    self.push(
+                        EntryKind::Error,
+                        &format!("Sign-in for {}: {message}", sanitize(&server.0)),
+                    );
+                }
+            }
+            AuthEvent::Capability { server, signed_in } => self.set_oauth(&server, signed_in),
+            AuthEvent::SessionOnly => self.note(
+                "The OS credential store is unavailable: sign-ins are kept in memory only and are lost when turbo-rig exits.",
+            ),
+            _ => {}
         }
     }
 
@@ -779,7 +881,42 @@ impl TuiApp {
                         .collect()
                 }
             }
-            3 => vec![disabled("MCP servers: not available yet")],
+            3 => {
+                let mut items = Vec::new();
+                let servers: BTreeSet<&ServerId> = self
+                    .mcp_states
+                    .keys()
+                    .chain(self.oauth_servers.keys())
+                    .collect();
+                for server in servers {
+                    let Some(&signed_in) = self.oauth_servers.get(server) else {
+                        continue;
+                    };
+                    let name = sanitize(&server.0).replace('~', "\u{223C}");
+                    let rejected =
+                        self.mcp_states.get(server) == Some(&McpState::AuthenticationRequired);
+                    if !signed_in || rejected {
+                        items.push(entry(
+                            &format!("Sign ~in: {name}"),
+                            "",
+                            true,
+                            MenuAction::SignIn(server.clone()),
+                        ));
+                    }
+                    if signed_in {
+                        items.push(entry(
+                            &format!("Sign ~out: {name}"),
+                            "",
+                            true,
+                            MenuAction::SignOut(server.clone()),
+                        ));
+                    }
+                }
+                if items.is_empty() {
+                    items.push(disabled("No server needs sign-in"));
+                }
+                items
+            }
             4 => vec![disabled("Settings editor: not available yet")],
             _ => vec![entry("~Keys", "F1", true, MenuAction::Help)],
         }
@@ -876,6 +1013,12 @@ impl TuiApp {
                 self.commands.push(RuntimeCommand::SelectModel(selection));
             }
             Some(MenuAction::Help) => self.modals.push(Modal::Help),
+            Some(MenuAction::SignIn(server)) => {
+                self.commands.push(RuntimeCommand::BeginSignIn(server));
+            }
+            Some(MenuAction::SignOut(server)) => {
+                self.commands.push(RuntimeCommand::SignOut(server));
+            }
             None => {}
         }
     }
@@ -1091,9 +1234,21 @@ impl TuiApp {
     fn paste(&mut self, text: &str) {
         // Modals own the keyboard; a paste must never type into the hidden prompt or act as a
         // confirmation.
-        if !self.hidden() && matches!(self.top(), Top::None) {
-            self.focus = Focus::Prompt;
-            self.editor.insert_str(text);
+        if self.hidden() {
+            return;
+        }
+        match self.top() {
+            Top::None => {
+                self.focus = Focus::Prompt;
+                self.editor.insert_str(text);
+            }
+            // The sign-in dialog has its own hidden buffer; the prompt never sees the paste.
+            Top::OAuth => {
+                if let Some(Modal::OAuth(dialog)) = self.modals.last_mut() {
+                    dialog.paste(text);
+                }
+            }
+            _ => {}
         }
     }
 

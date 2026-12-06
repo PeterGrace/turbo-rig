@@ -41,6 +41,12 @@ globset = "0.4"
 ignore = "0.4"
 regex = "1"
 url = "2"
+keyring = { version = "3", default-features = false }
+async-trait = "0.1"
+http = "1"
+reqwest = { version = "0.13", default-features = false }
+oauth2 = { version = "5", default-features = false }
+sse-stream = "0.2"
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
 
 # T01 pins the later runtime and UI dependencies before their implementation.

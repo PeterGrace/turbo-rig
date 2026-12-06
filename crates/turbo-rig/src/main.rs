@@ -4,8 +4,9 @@ use clap::Parser;
 use turbo_rig::{cli::Cli, logging, terminal};
 use turbo_rig_core::{
     AppError,
+    auth::OAuthService,
     config::{CliOverrides, ConfigLoader, ConfigPaths, EnvOverrides},
-    runtime::{Runtime, RuntimeConfig},
+    runtime::{Runtime, RuntimeConfig, RuntimeOptions},
 };
 
 fn main() -> std::process::ExitCode {
@@ -60,7 +61,13 @@ fn run(cli: &Cli) -> Result<(), AppError> {
     runtime.block_on(async {
         let (events, receiver) =
             tokio::sync::mpsc::channel(snapshot.settings.limits.control_events);
-        let handle = Runtime::start(
+        // Credentials go to the OS store; if it is unavailable they stay in memory for this
+        // process only, and the interface says so. Never to a file.
+        let options = RuntimeOptions {
+            oauth: Some(OAuthService::with_os_store(&paths.global)),
+            ..RuntimeOptions::default()
+        };
+        let handle = Runtime::start_with_options(
             RuntimeConfig {
                 paths,
                 env,
@@ -68,6 +75,7 @@ fn run(cli: &Cli) -> Result<(), AppError> {
                 snapshot: snapshot.clone(),
             },
             events,
+            options,
         )?;
         let result = terminal::run_tui(snapshot, handle.clone(), receiver).await;
         let _ = handle.shutdown().await;

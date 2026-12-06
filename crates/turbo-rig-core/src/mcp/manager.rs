@@ -470,9 +470,9 @@ async fn establish(
     attempt: &CancellationToken,
 ) -> Result<usize, McpError> {
     let deadline = inner.limits.mcp_request;
-    let token = match spec.auth {
-        AuthMode::None => None,
-        AuthMode::Bearer | AuthMode::OAuth => {
+    let (token, oauth) = match spec.auth {
+        AuthMode::None => (None, None),
+        AuthMode::Bearer => {
             let token = inner
                 .credentials
                 .bearer(&spec.id, spec.credential.as_deref());
@@ -482,7 +482,30 @@ async fn establish(
                     "credentials are not available",
                 ));
             }
-            token
+            (token, None)
+        }
+        AuthMode::OAuth => {
+            let signed_out = || McpError::new(McpErrorKind::Authentication, "sign-in is required");
+            let tokens = inner.credentials.oauth(&spec.id).ok_or_else(signed_out)?;
+            // Refreshing may reach the issuer, so it is bounded and cancellable like a connect.
+            let current = tokio::select! { biased;
+                () = attempt.cancelled() => {
+                    return Err(McpError::new(McpErrorKind::Cancelled, "connection was cancelled"));
+                }
+                r = tokio::time::timeout(deadline, tokens.access_token()) => r,
+            };
+            match current {
+                Err(_) => {
+                    return Err(McpError::new(
+                        McpErrorKind::Timeout,
+                        "the saved sign-in could not be checked in time",
+                    ));
+                }
+                Ok(Err(error)) => return Err(error),
+                Ok(Ok(None)) => return Err(signed_out()),
+                Ok(Ok(Some(_))) => {}
+            }
+            (None, Some(tokens))
         }
     };
     // Installed before launching so a failed start still shows what the child said.
@@ -491,6 +514,7 @@ async fn establish(
     let mut launched = transport::launch(
         spec,
         token,
+        oauth,
         deadline,
         attempt,
         diagnostics,

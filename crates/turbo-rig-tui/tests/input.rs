@@ -135,11 +135,11 @@ fn menu_actions_that_exist_are_bound_and_placeholders_are_disabled() {
         app.handle(key(KeyCode::Enter)),
         vec![RuntimeCommand::Cancel]
     );
-    // MCP and Settings are not implemented: their entries are shown but do nothing.
-    for m in ['c', 't'] {
+    // Settings is not implemented, and no MCP server needs sign-in: shown, but they do nothing.
+    for (m, text) in [('c', "No server needs sign-in"), ('t', "not available yet")] {
         app.handle(alt(m));
         let s = screen(&mut app, 120, 30);
-        assert!(s.contains("not available yet"), "{s}");
+        assert!(s.contains(text), "{s}");
         assert!(app.handle(key(KeyCode::Enter)).is_empty());
         app.handle(key(KeyCode::Esc));
     }
