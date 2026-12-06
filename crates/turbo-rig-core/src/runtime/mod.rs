@@ -70,16 +70,29 @@ pub struct RuntimeConfig {
     pub snapshot: ConfigSnapshot,
 }
 
+/// Observer called when a lossless event had to wait for queue space. A test seam: it
+/// lets tests act at the exact moment of backpressure instead of sleeping.
+#[derive(Clone)]
+pub struct BackpressureProbe(pub Arc<dyn Fn(&RuntimeEvent) + Send + Sync>);
+impl std::fmt::Debug for BackpressureProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BackpressureProbe")
+    }
+}
+
 /// Tunables that are not user settings.
 #[derive(Clone, Debug)]
 pub struct RuntimeOptions {
     /// Bounds a human approval wait and approval event backpressure.
     pub approval_deadline: Duration,
+    /// Optional backpressure observer (tests).
+    pub on_backpressure: Option<BackpressureProbe>,
 }
 impl Default for RuntimeOptions {
     fn default() -> Self {
         Self {
             approval_deadline: Duration::from_secs(600),
+            on_backpressure: None,
         }
     }
 }
@@ -89,10 +102,18 @@ impl Default for RuntimeOptions {
 pub(crate) struct Hub {
     tx: mpsc::Sender<RuntimeEvent>,
     stop: CancellationToken,
+    probe: Option<BackpressureProbe>,
 }
 impl Hub {
     /// Lossless within a running runtime; abandoned only when the runtime is shut down.
     pub(crate) async fn control(&self, event: RuntimeEvent) {
+        let event = match self.tx.try_send(event) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => return,
+            Err(mpsc::error::TrySendError::Full(event)) => event,
+        };
+        if let Some(probe) = &self.probe {
+            (probe.0)(&event);
+        }
         tokio::select! { biased;
             () = self.stop.cancelled() => {}
             _ = self.tx.send(event) => {}
@@ -151,6 +172,7 @@ impl Runtime {
         let hub = Hub {
             tx: itx,
             stop: stop.clone(),
+            probe: options.on_backpressure.clone(),
         };
         let forwarder = tokio::spawn(forward(irx, events));
         let (host, source) = match build_host(&config, &config.snapshot, &hub, &models, &options) {
@@ -175,6 +197,7 @@ impl Runtime {
             pending_selection: None,
             reload_pending: false,
             queue: VecDeque::new(),
+            outbox: VecDeque::new(),
             active: None,
             needs_new_session: false,
             next_turn: 1,
@@ -328,6 +351,9 @@ struct Actor {
     pending_selection: Option<ModelSelection>,
     reload_pending: bool,
     queue: VecDeque<String>,
+    /// Actor-originated events not yet accepted by the pipeline. The actor never awaits a
+    /// full queue, so commands and cancellation stay live behind a stalled consumer.
+    outbox: VecDeque<RuntimeEvent>,
     active: Option<ActiveTurn>,
     needs_new_session: bool,
     next_turn: u64,
@@ -336,8 +362,17 @@ struct Actor {
 }
 
 impl Actor {
-    async fn error(&self, text: &str) {
-        self.hub.control(RuntimeEvent::Error(text.into())).await;
+    /// Queue an event for ordered delivery. Diagnostics beyond a small backlog are dropped;
+    /// state events are bounded by the command queue that causes them.
+    fn emit(&mut self, event: RuntimeEvent) {
+        if matches!(event, RuntimeEvent::Error(_)) && self.outbox.len() >= 64 {
+            return;
+        }
+        self.outbox.push_back(event);
+    }
+
+    async fn error(&mut self, text: &str) {
+        self.emit(RuntimeEvent::Error(text.into()));
     }
 
     async fn run(mut self, mut rx: mpsc::Receiver<Message>, forwarder: JoinHandle<()>) {
@@ -348,7 +383,16 @@ impl Actor {
                     None => std::future::pending().await,
                 }
             };
+            let tx = self.hub.tx.clone();
+            let pending_out = !self.outbox.is_empty();
             tokio::select! {
+                permit = tx.reserve(), if pending_out => {
+                    let event = self.outbox.pop_front();
+                    if let (Ok(permit), Some(event)) = (permit, event) {
+                        permit.send(event);
+                    }
+                }
+                () = self.stop.cancelled(), if pending_out => self.outbox.clear(),
                 message = rx.recv() => match message {
                     None | Some(Message::Command(RuntimeCommand::Shutdown)) => break,
                     Some(Message::Command(command)) => self.command(command).await,
@@ -375,6 +419,18 @@ impl Actor {
             }
         }
         self.host.builtin.drain(self.grace).await;
+        // Queued actor events get one grace to reach a consumer that is still reading.
+        let hub = self.hub.clone();
+        let mut outbox = std::mem::take(&mut self.outbox);
+        let _ = tokio::time::timeout(self.grace, async {
+            while let Some(event) = outbox.pop_front() {
+                if hub.tx.send(event).await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        drop(hub);
         let (grace, stop) = (self.grace, self.stop.clone());
         // Dropping the actor drops every event sender, which lets the forwarder finish
         // once the consumer has taken queued events; a stalled consumer is abandoned.
@@ -392,11 +448,7 @@ impl Actor {
                 if let Some(active) = &self.active {
                     active.cancel.cancel();
                 }
-                if !self.queue.is_empty() {
-                    let dropped = self.queue.len();
-                    self.queue.clear();
-                    self.hub.control(RuntimeEvent::QueueDropped(dropped)).await;
-                }
+                self.drop_queue();
             }
             RuntimeCommand::SelectModel(selection) => {
                 if self.source.model(&selection).is_err() {
@@ -444,16 +496,14 @@ impl Actor {
 
     async fn apply_selection(&mut self, selection: ModelSelection) {
         self.selected = Some(selection.clone());
-        self.hub
-            .control(RuntimeEvent::ModelSelected(selection))
-            .await;
+        self.emit(RuntimeEvent::ModelSelected(selection));
     }
 
     async fn submit(&mut self, text: String) {
         if text.trim().is_empty() || text.len() > self.host.limits.session_window_bytes {
             self.error("submission is empty or too large").await;
         } else if self.needs_new_session {
-            self.hub.control(RuntimeEvent::NewSessionRequired).await;
+            self.emit(RuntimeEvent::NewSessionRequired);
         } else if self.active.is_some() {
             if self.queue.len() >= self.host.limits.control_events {
                 self.error("too many queued submissions").await;
@@ -465,28 +515,30 @@ impl Actor {
         }
     }
 
-    async fn start_turn(&mut self, text: String) {
+    /// Start a turn. Returns false when nothing was started (no model, or the prompt
+    /// cannot fit the window), so the caller can move on to the next queued submission.
+    async fn start_turn(&mut self, text: String) -> bool {
         let Some(selection) = self.selected.clone() else {
             self.error("no model selected").await;
-            return;
+            self.drop_queue();
+            return false;
         };
         let Ok(model) = self.source.model(&selection) else {
             self.error("selected model is unavailable; inspect provider status")
                 .await;
-            return;
+            self.drop_queue();
+            return false;
         };
         let id = TurnId(self.next_turn);
         self.next_turn += 1;
-        self.hub.control(RuntimeEvent::TurnStarted(id)).await;
+        self.emit(RuntimeEvent::TurnStarted(id));
         if self.history.bytes() + text.len() > self.host.limits.session_window_bytes {
             // Recoverable: history is untouched; start a new session or raise the window.
-            self.hub
-                .control(RuntimeEvent::TurnFinished {
-                    turn: id,
-                    outcome: TurnOutcome::ContextExhausted,
-                })
-                .await;
-            return;
+            self.emit(RuntimeEvent::TurnFinished {
+                turn: id,
+                outcome: TurnOutcome::ContextExhausted,
+            });
+            return false;
         }
         let cancel = self.stop.child_token();
         let ctx = ToolCtx {
@@ -511,6 +563,16 @@ impl Actor {
             cancel,
             join,
         });
+        true
+    }
+
+    /// Discard queued submissions that can no longer run, and say so.
+    fn drop_queue(&mut self) {
+        if !self.queue.is_empty() {
+            let dropped = self.queue.len();
+            self.queue.clear();
+            self.emit(RuntimeEvent::QueueDropped(dropped));
+        }
     }
 
     async fn finish_turn(&mut self, result: Result<TurnReport, tokio::task::JoinError>) {
@@ -526,15 +588,13 @@ impl Actor {
             }
         };
         self.history.extend(records);
-        self.hub
-            .control(RuntimeEvent::TurnFinished {
-                turn: active.id,
-                outcome,
-            })
-            .await;
+        self.emit(RuntimeEvent::TurnFinished {
+            turn: active.id,
+            outcome,
+        });
         if outcome == TurnOutcome::UnsupportedContent {
             self.needs_new_session = true;
-            self.hub.control(RuntimeEvent::NewSessionRequired).await;
+            self.emit(RuntimeEvent::NewSessionRequired);
         }
         if let Some(selection) = self.pending_selection.take() {
             self.apply_selection(selection).await;
@@ -543,13 +603,14 @@ impl Actor {
             self.reload().await;
         }
         if self.needs_new_session {
-            if !self.queue.is_empty() {
-                let dropped = self.queue.len();
-                self.queue.clear();
-                self.hub.control(RuntimeEvent::QueueDropped(dropped)).await;
+            self.drop_queue();
+        } else {
+            // A submission that cannot start (it no longer fits) must not strand the rest.
+            while let Some(next) = self.queue.pop_front() {
+                if self.start_turn(next).await {
+                    break;
+                }
             }
-        } else if let Some(next) = self.queue.pop_front() {
-            self.start_turn(next).await;
         }
     }
 
@@ -591,9 +652,7 @@ impl Actor {
             Ok((snapshot, host, source)) => {
                 let generation = snapshot.generation;
                 self.install(snapshot, host, source).await;
-                self.hub
-                    .control(RuntimeEvent::ConfigReloaded { generation })
-                    .await;
+                self.emit(RuntimeEvent::ConfigReloaded { generation });
             }
             Err(_) => {
                 self.error("configuration could not be reloaded; keeping current settings")
@@ -610,7 +669,7 @@ impl Actor {
                 self.history.clear();
                 self.queue.clear();
                 self.needs_new_session = false;
-                self.hub.control(RuntimeEvent::SessionReset).await;
+                self.emit(RuntimeEvent::SessionReset);
             }
             Err(_) => {
                 self.error("new session could not be started; keeping current session")

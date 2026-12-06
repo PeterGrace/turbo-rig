@@ -190,7 +190,13 @@ struct Pending {
     name: String,
     started: bool,
     answered: bool,
+    /// Bytes held back so this call can always be answered inside the window.
+    reserve: usize,
 }
+
+/// Smallest result body a call must be able to retain; covers every runtime-written answer.
+const MIN_RESULT_ROOM: usize = 256;
+const TRUNCATED: &str = "[truncated: session window]";
 
 /// What the driver must act on after one Rig stream item.
 pub(super) enum Observed {
@@ -202,7 +208,11 @@ pub(super) enum Observed {
         status: ToolStatus,
         content: String,
         executed: bool,
+        /// The retained copy was cut to fit the session window.
+        truncated: bool,
     },
+    /// A tool request that cannot be retained with room for its answer; it was not recorded.
+    WindowFull,
     /// The stream named a call the recorder never saw committed.
     Unmatched,
     /// Content that normalized history cannot represent.
@@ -218,6 +228,10 @@ pub(super) struct TurnRecorder<'a> {
     turn: u64,
     max_argument_bytes: usize,
     bytes: usize,
+    /// Retained-byte budget for this turn's records (session window minus prior history).
+    limit: usize,
+    /// Sum of `reserve` over unanswered calls.
+    reserved: usize,
 }
 
 impl<'a> TurnRecorder<'a> {
@@ -226,6 +240,7 @@ impl<'a> TurnRecorder<'a> {
         turn: u64,
         next_call: &'a AtomicU64,
         max_argument_bytes: usize,
+        limit: usize,
     ) -> Self {
         let user = Record::User(prompt);
         Self {
@@ -236,12 +251,19 @@ impl<'a> TurnRecorder<'a> {
             next_call,
             turn,
             max_argument_bytes,
+            limit,
+            reserved: 0,
         }
     }
 
     /// Retained bytes, including assistant text not yet flushed to a record.
     pub(super) fn bytes(&self) -> usize {
         self.bytes + self.text.len()
+    }
+
+    /// Bytes this turn would retain once every open call is answered, plus unflushed text.
+    pub(super) fn projected(&self) -> usize {
+        self.bytes + self.text.len() + self.reserved
     }
 
     /// Drop buffered assistant text (it crossed the session window and is not retained).
@@ -287,9 +309,25 @@ impl<'a> TurnRecorder<'a> {
         }
     }
 
-    fn answer(&mut self, index: usize, status: ToolStatus, content: String) {
-        self.pending[index].answered = true;
-        let p = &self.pending[index];
+    /// Record the answer, cut to the room the window leaves. Returns whether it was cut.
+    fn answer(&mut self, index: usize, status: ToolStatus, mut content: String) -> bool {
+        let p = &mut self.pending[index];
+        p.answered = true;
+        self.reserved -= p.reserve;
+        let fixed = p.model_id.len() + p.name.len();
+        let room = self
+            .limit
+            .saturating_sub(self.bytes + self.reserved + fixed);
+        let truncated = content.len() > room;
+        if truncated {
+            let keep = room.saturating_sub(TRUNCATED.len());
+            let mut end = keep.min(content.len());
+            while !content.is_char_boundary(end) {
+                end -= 1;
+            }
+            content.truncate(end);
+            content.push_str(TRUNCATED);
+        }
         let record = Record::ToolResult {
             call: p.call.clone(),
             model_id: p.model_id.clone(),
@@ -298,6 +336,7 @@ impl<'a> TurnRecorder<'a> {
             content,
         };
         self.push(record);
+        truncated
     }
 
     pub(super) fn into_records(mut self) -> (Vec<Record>, Option<String>) {
@@ -337,18 +376,27 @@ impl<'a> TurnRecorder<'a> {
                     // Oversized arguments cannot pass the gate; keep a bounded marker.
                     arguments = Value::Object(serde_json::Map::new());
                 }
-                self.push(Record::ToolCall {
+                let record = Record::ToolCall {
                     call: call.clone(),
                     model_id: model_id.clone(),
                     name: name.clone(),
                     arguments,
-                });
+                };
+                // The call, the room for its answer, and every earlier open call must fit.
+                let reserve = model_id.len() + name.len() + MIN_RESULT_ROOM;
+                if self.projected() + record.size() + reserve > self.limit {
+                    out.push(Observed::WindowFull);
+                    return out;
+                }
+                self.push(record);
+                self.reserved += reserve;
                 self.pending.push(Pending {
                     call,
                     model_id,
                     name,
                     started: false,
                     answered: false,
+                    reserve,
                 });
                 out
             }
@@ -389,12 +437,13 @@ impl<'a> TurnRecorder<'a> {
                             .join("\n"),
                     ),
                 };
-                self.answer(index, status, content.clone());
+                let truncated = self.answer(index, status, content.clone());
                 vec![Observed::ToolAnswered {
                     call,
                     status,
                     content,
                     executed,
+                    truncated,
                 }]
             }
             MultiTurnStreamItem::FinalResponse(_) => self

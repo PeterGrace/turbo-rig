@@ -117,7 +117,6 @@ async fn stalled_event_consumer_does_not_block_cancel_or_shutdown() {
     let h = Harness::start(setup);
     // Nobody reads events.
     h.submit("flood").await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     h.send(RuntimeCommand::Cancel).await;
     tokio::time::timeout(support::WAIT, h.handle.shutdown())
         .await
@@ -130,19 +129,20 @@ async fn cancel_with_blocked_terminal_send_still_delivers_one_tool_finished() {
     use turbo_rig_core::{CallId, approval::ApprovalMode};
     let service =
         FakeService::scripted([Step::tool("c1", "read_file", json!({"path":"target.txt"}))]);
+    let mut blocked = support::blocked_on(|e| matches!(e, RuntimeEvent::ToolFinished { .. }));
     let mut setup = Setup::new(&service);
     setup.mode = ApprovalMode::Dangerous;
-    // Tuned so executor events fit and the terminal `ToolFinished` send blocks (3 is the smallest passing size; 2 blocks the executor itself).
+    // Smallest queues in which the executor's own events fit and the terminal send waits.
     setup.events = 3;
     setup.limits.control_events = Some(1);
+    setup.probe = Some(blocked.probe.clone());
     let mut h = Harness::start(setup);
-    // Nobody reads events yet, so the queues fill and the terminal send blocks.
+    // Nobody reads events: the terminal send waits for space.
     h.submit("run").await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    blocked.next().await;
     h.send(RuntimeCommand::Cancel).await;
-    // The actor handles messages in order: once history answers, the cancel was applied.
-    h.handle.history().await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // Settlement must re-emit the result the interrupted send never delivered; it waits too.
+    blocked.next().await;
     h.until(is_finished).await;
     let call = CallId("t1-c1".into());
     let finished: Vec<_> = h
@@ -160,6 +160,104 @@ async fn cancel_with_blocked_terminal_send_still_delivers_one_tool_finished() {
     assert!(history.records().iter().any(|r| matches!(r,
         turbo_rig_core::runtime::Record::ToolResult { call: c, .. } if *c == call)));
     h.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn blocked_assistant_message_does_not_keep_a_cancelled_turn_running() {
+    use turbo_rig_core::approval::ApprovalMode;
+    let service = FakeService::scripted([
+        Step::tool("c1", "read_file", json!({"path":"target.txt"})),
+        Step::text_then_tool("thinking", "c2", "read_file", json!({"path":"target.txt"})),
+    ]);
+    let mut blocked = support::blocked_on(|e| matches!(e, RuntimeEvent::AssistantMessage { .. }));
+    let mut setup = Setup::new(&service);
+    setup.mode = ApprovalMode::Dangerous;
+    // Everything of the first tool exchange fits; the assistant message is the first to wait.
+    setup.events = 5;
+    setup.limits.control_events = Some(1);
+    setup.probe = Some(blocked.probe.clone());
+    let mut h = Harness::start(setup);
+    h.submit("go").await;
+    blocked.next().await;
+    h.send(RuntimeCommand::Cancel).await;
+    // Only reachable once the turn left its blocked send: the message is re-sent afterwards.
+    blocked.next().await;
+    h.until(is_finished).await;
+    h.drain();
+    assert_eq!(
+        h.proposed(),
+        vec!["read_file"],
+        "the second call was never proposed"
+    );
+    let messages = h
+        .trace
+        .iter()
+        .filter(|e| matches!(e, RuntimeEvent::AssistantMessage { .. }))
+        .count();
+    assert_eq!(messages, 1);
+    assert!(h.trace.iter().any(|e| matches!(
+        e,
+        RuntimeEvent::TurnFinished {
+            outcome: TurnOutcome::Cancelled,
+            ..
+        }
+    )));
+    h.handle.shutdown().await.unwrap();
+}
+
+/// Poll a process-existence condition with a deadline (an external fact, not a timing guess).
+async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + support::WAIT;
+    while !cond() {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn cancel_stops_a_running_command_even_when_actor_events_cannot_be_delivered() {
+    use turbo_rig_core::approval::ApprovalMode;
+    let service = FakeService::scripted([Step::tool(
+        "c1",
+        "shell",
+        json!({"command":"echo $$ > pid; exec sleep 60","cwd":"."}),
+    )]);
+    let mut setup = Setup::new(&service);
+    setup.mode = ApprovalMode::Dangerous;
+    setup.events = 3;
+    setup.limits.control_events = Some(1);
+    let h = Harness::start(setup);
+    h.submit("run").await;
+    let pid_file = h.project.join("pid");
+    wait_until("command started", || {
+        std::fs::read_to_string(&pid_file).is_ok_and(|s| s.trim().parse::<u32>().is_ok())
+    })
+    .await;
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // The pipeline is full and nobody reads. These commands make the actor emit events;
+    // none of that may delay the cancel that follows.
+    for _ in 0..4 {
+        h.send(RuntimeCommand::SelectModel(support::selection(
+            "fake", "nope",
+        )))
+        .await;
+    }
+    h.send(RuntimeCommand::Cancel).await;
+    let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+    wait_until("owned command stopped before any event was read", || {
+        std::fs::read_to_string(proc.join("stat"))
+            .map(|s| s.rsplit(") ").next().is_some_and(|t| t.starts_with('Z')))
+            .unwrap_or(true)
+    })
+    .await;
+    tokio::time::timeout(support::WAIT, h.handle.shutdown())
+        .await
+        .expect("shutdown must be bounded")
+        .unwrap();
 }
 
 #[tokio::test]

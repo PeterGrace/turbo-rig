@@ -52,4 +52,16 @@ Set `TURBO_RIG_TRACE_OUT=<file>` when running that test to capture the full trac
 
 ## Session window during a turn
 
-Buffered assistant text counts against the session window as it streams. Crossing the window ends the turn as `ContextExhausted`, discards the unretained partial text, and keeps already accepted history.
+Retained history never exceeds the session window; nothing is discarded after the fact. While a turn runs:
+
+- Buffered assistant text counts as it streams. Crossing the window ends the turn as `ContextExhausted`, drops the unretained partial text, and keeps accepted history.
+- A tool request is recorded and dispatched only if the call, the room for its answer (at least 256 bytes) and the room reserved for earlier open calls all fit. Otherwise the request is not recorded or run and the turn ends `ContextExhausted`.
+- A tool result is cut to the remaining room, ending in `[truncated: session window]`, and the turn then ends `ContextExhausted`. Call and result stay paired. The `ToolFinished` event still carries the tool's own (separately bounded) output.
+
+## Backpressure
+
+The command actor never waits for event queue space: its own events go through an outbox flushed from its main loop, so `Cancel`, approvals and shutdown stay responsive behind a stalled consumer (diagnostics beyond 64 queued are dropped). Turn tasks may wait for space, but cancellation interrupts the wait and the interrupted lossless event is re-sent after settlement. `RuntimeOptions::on_backpressure` is a test seam called when a lossless send has to wait.
+
+## Queued submissions
+
+When the running turn ends, queued submissions are tried in order until one starts; a submission that no longer fits ends `ContextExhausted` and the next is tried. If no model is available the rest are dropped with `QueueDropped`.

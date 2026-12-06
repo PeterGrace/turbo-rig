@@ -431,3 +431,136 @@ async fn partial_stream_crossing_the_window_stops_the_turn_midway() {
     assert!(h.handle.history().await.unwrap().bytes() <= 4096);
     h.handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn unstartable_queued_submission_does_not_strand_later_ones() {
+    let service = FakeService::scripted([
+        Step::tool("c1", "read_file", json!({"path":"target.txt"})),
+        Step::text(&"a".repeat(2000)),
+        Step::text("small reply"),
+    ]);
+    let mut setup = Setup::new(&service);
+    setup.limits.session_window_bytes = Some(4096);
+    let mut h = Harness::start(setup);
+    h.submit("go").await;
+    // The pending approval keeps the first turn active while both submissions queue.
+    let call = h.approval_request().await;
+    h.submit(&"b".repeat(3000)).await;
+    h.submit("small").await;
+    h.resolve(&call, turbo_rig_core::approval::ApprovalAction::AllowOnce)
+        .await;
+    let mut outcomes = Vec::new();
+    while outcomes.len() < 3 {
+        if let RuntimeEvent::TurnFinished { outcome, .. } = h
+            .until(|e| matches!(e, RuntimeEvent::TurnFinished { .. }))
+            .await
+        {
+            outcomes.push(outcome);
+        }
+    }
+    assert_eq!(
+        outcomes,
+        [
+            TurnOutcome::Completed,
+            TurnOutcome::ContextExhausted,
+            TurnOutcome::Completed
+        ]
+    );
+    assert_eq!(service.request_count(), 3, "the small submission ran");
+    h.handle.shutdown().await.unwrap();
+}
+
+fn assert_paired_and_bounded(history: &turbo_rig_core::runtime::History, window: usize) {
+    assert!(history.bytes() <= window, "{} > {window}", history.bytes());
+    let calls = history
+        .records()
+        .iter()
+        .filter(|r| matches!(r, Record::ToolCall { .. }))
+        .count();
+    let results = history
+        .records()
+        .iter()
+        .filter(|r| matches!(r, Record::ToolResult { .. }))
+        .count();
+    assert_eq!(calls, results, "every retained call has its answer");
+}
+
+#[tokio::test]
+async fn oversized_tool_result_is_cut_to_the_window_and_ends_the_turn() {
+    let service = FakeService::scripted([
+        Step::tool("c1", "read_file", json!({"path":"big.txt"})),
+        Step::text("never"),
+    ]);
+    let mut setup = Setup::new(&service);
+    setup.limits.session_window_bytes = Some(4096);
+    let mut h = Harness::start(setup);
+    std::fs::write(h.project.join("big.txt"), "z".repeat(6000)).unwrap();
+    h.submit("read").await;
+    assert_eq!(
+        h.auto_approve_until_finished().await,
+        TurnOutcome::ContextExhausted
+    );
+    let history = h.handle.history().await.unwrap();
+    assert_paired_and_bounded(&history, 4096);
+    let Some(Record::ToolResult { content, .. }) = history.records().last() else {
+        panic!("{:?}", history.records());
+    };
+    assert!(content.ends_with("[truncated: session window]"));
+    assert_eq!(
+        service.request_count(),
+        1,
+        "no continuation after exhaustion"
+    );
+    h.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn oversized_tool_arguments_are_rejected_before_dispatch() {
+    let service = FakeService::scripted([Step::tool(
+        "c1",
+        "write_file",
+        json!({"path":"out.txt","content":"q".repeat(5000),"overwrite":false}),
+    )]);
+    let mut setup = Setup::new(&service);
+    setup.limits.session_window_bytes = Some(4096);
+    let mut h = Harness::start(setup);
+    h.submit("write").await;
+    assert_eq!(
+        h.auto_approve_until_finished().await,
+        TurnOutcome::ContextExhausted
+    );
+    h.drain();
+    assert!(h.proposed().is_empty(), "nothing reached the gate");
+    assert!(!h.project.join("out.txt").exists());
+    let history = h.handle.history().await.unwrap();
+    assert_paired_and_bounded(&history, 4096);
+    assert_eq!(history.records().len(), 1, "only the user record");
+    h.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn multi_call_batch_is_admitted_only_while_every_answer_still_fits() {
+    let path = "p".repeat(1500);
+    let service = FakeService::scripted([Step::tools(&[
+        ("a", "read_file", json!({"path":path})),
+        ("b", "read_file", json!({"path":path})),
+        ("c", "read_file", json!({"path":path})),
+    ])]);
+    let mut setup = Setup::new(&service);
+    setup.limits.session_window_bytes = Some(4096);
+    let mut h = Harness::start(setup);
+    h.submit("batch").await;
+    assert_eq!(
+        h.auto_approve_until_finished().await,
+        TurnOutcome::ContextExhausted
+    );
+    let history = h.handle.history().await.unwrap();
+    assert_paired_and_bounded(&history, 4096);
+    let calls = history
+        .records()
+        .iter()
+        .filter(|r| matches!(r, Record::ToolCall { .. }))
+        .count();
+    assert_eq!(calls, 2, "the third call did not fit and was not recorded");
+    h.handle.shutdown().await.unwrap();
+}

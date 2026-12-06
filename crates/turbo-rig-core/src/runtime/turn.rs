@@ -112,6 +112,23 @@ impl Coalescer {
     }
 }
 
+/// Send a lossless event unless cancellation interrupts the wait; then keep it, in order,
+/// for emission after settlement. Returns true when cancellation won.
+async fn send_or_defer(
+    ctx: &ToolCtx,
+    deferred: &mut Vec<RuntimeEvent>,
+    event: RuntimeEvent,
+) -> bool {
+    if !deferred.is_empty() {
+        deferred.push(event);
+        return true;
+    }
+    tokio::select! { biased;
+        () = ctx.cancel.cancelled() => { deferred.push(event); true }
+        () = ctx.hub.control(event.clone()) => false,
+    }
+}
+
 pub(super) async fn run_turn(
     ctx: ToolCtx,
     model: DynModel<Completion>,
@@ -126,6 +143,7 @@ pub(super) async fn run_turn(
         ctx.turn.0,
         &next_call,
         limits.evaluator_input_bytes,
+        limits.session_window_bytes.saturating_sub(history_bytes),
     );
     let agent = build_agent(model, &ctx);
     let mut stream = agent
@@ -138,6 +156,8 @@ pub(super) async fn run_turn(
         pending: String::new(),
         cap: limits.tool_output_bytes,
     };
+    // Lossless events whose send was interrupted by cancellation, emitted after settlement.
+    let mut deferred: Vec<RuntimeEvent> = Vec::new();
     let (mut outcome, mut finished_seen, mut started) = (TurnOutcome::Completed, false, 0usize);
     'turn: loop {
         let item = tokio::select! { biased;
@@ -164,7 +184,7 @@ pub(super) async fn run_turn(
         for event in observed {
             match event {
                 Observed::Text(delta) => {
-                    if history_bytes + rec.bytes() > limits.session_window_bytes {
+                    if history_bytes + rec.projected() > limits.session_window_bytes {
                         // Stop before the oversized reply is retained; accepted history stays.
                         rec.discard_text();
                         coalescer.pending.clear();
@@ -175,12 +195,14 @@ pub(super) async fn run_turn(
                 }
                 Observed::AssistantText(text) => {
                     coalescer.pending.clear();
-                    ctx.hub
-                        .control(RuntimeEvent::AssistantMessage {
-                            turn: ctx.turn,
-                            text,
-                        })
-                        .await;
+                    let event = RuntimeEvent::AssistantMessage {
+                        turn: ctx.turn,
+                        text,
+                    };
+                    if send_or_defer(&ctx, &mut deferred, event).await {
+                        outcome = TurnOutcome::Cancelled;
+                        break 'turn;
+                    }
                 }
                 Observed::ToolStarting(call) => {
                     started += 1;
@@ -197,21 +219,29 @@ pub(super) async fn run_turn(
                     status,
                     content,
                     executed,
+                    truncated,
                 } => {
                     if !executed {
-                        ctx.hub
-                            .control(RuntimeEvent::ToolFinished {
-                                turn: ctx.turn,
-                                call,
-                                status,
-                                content,
-                            })
-                            .await;
+                        let event = RuntimeEvent::ToolFinished {
+                            turn: ctx.turn,
+                            call,
+                            status,
+                            content,
+                        };
+                        if send_or_defer(&ctx, &mut deferred, event).await {
+                            outcome = TurnOutcome::Cancelled;
+                            break 'turn;
+                        }
                     }
-                    if history_bytes + rec.bytes() > limits.session_window_bytes {
+                    if truncated || history_bytes + rec.bytes() > limits.session_window_bytes {
                         outcome = TurnOutcome::ContextExhausted;
                         break 'turn;
                     }
+                }
+                Observed::WindowFull => {
+                    // Nothing was recorded or dispatched for this request.
+                    outcome = TurnOutcome::ContextExhausted;
+                    break 'turn;
                 }
                 Observed::Unmatched => {
                     outcome = TurnOutcome::Failed;
@@ -229,6 +259,9 @@ pub(super) async fn run_turn(
     drop(agent);
     if settled.iter().any(|s| s.cleanup) {
         ctx.host.builtin.drain(limits.shutdown_grace).await;
+    }
+    for event in deferred {
+        ctx.hub.control(event).await;
     }
     let mut answers: BTreeMap<CallId, Finished> = BTreeMap::new();
     for s in settled {

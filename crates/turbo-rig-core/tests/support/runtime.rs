@@ -21,7 +21,10 @@ use turbo_rig_core::{
     AppError, CallId, ModelSelection, ProviderName, RuntimeCommand, RuntimeEvent,
     approval::{ApprovalAction, ApprovalMode},
     config::{CliOverrides, ConfigLoader, ConfigPaths, EnvOverrides, LimitsPatch, SettingsPatch},
-    runtime::{ModelFactory, ModelSource, Runtime, RuntimeConfig, RuntimeHandle, RuntimeOptions},
+    runtime::{
+        BackpressureProbe, ModelFactory, ModelSource, Runtime, RuntimeConfig, RuntimeHandle,
+        RuntimeOptions,
+    },
 };
 
 /// One scripted reply: its frames, and whether the stream then stays open forever.
@@ -74,6 +77,13 @@ impl Step {
             frames,
             hold: false,
         }
+    }
+    /// Streamed text followed by a tool request in the same reply.
+    pub fn text_then_tool(text: &str, id: &str, name: &str, arguments: serde_json::Value) -> Self {
+        let mut step = Self::tool(id, name, arguments);
+        step.frames
+            .insert(0, event(MockStreamEvent::Text(text.into())));
+        step
     }
     /// An assistant image block, which normalized history cannot represent.
     pub fn image() -> Self {
@@ -179,6 +189,7 @@ pub struct Setup {
     pub mode: ApprovalMode,
     pub events: usize,
     pub files: Vec<(&'static str, &'static str)>,
+    pub probe: Option<BackpressureProbe>,
 }
 
 impl Setup {
@@ -194,6 +205,7 @@ impl Setup {
             mode: ApprovalMode::Ask,
             events: 256,
             files: vec![("target.txt", "broken\n")],
+            probe: None,
         }
     }
 }
@@ -244,6 +256,7 @@ impl Harness {
             factory,
             RuntimeOptions {
                 approval_deadline: Duration::from_secs(30),
+                on_backpressure: setup.probe,
             },
         )
         .unwrap();
@@ -353,5 +366,31 @@ impl Harness {
                 _ => None,
             })
             .collect()
+    }
+}
+
+/// Counts lossless sends that had to wait, per matching event kind.
+pub struct Blocked {
+    pub rx: mpsc::UnboundedReceiver<()>,
+    pub probe: BackpressureProbe,
+}
+
+pub fn blocked_on(kind: fn(&RuntimeEvent) -> bool) -> Blocked {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let probe = BackpressureProbe(Arc::new(move |e: &RuntimeEvent| {
+        if kind(e) {
+            let _ = tx.send(());
+        }
+    }));
+    Blocked { rx, probe }
+}
+
+impl Blocked {
+    /// Wait (bounded) until one more matching send has had to wait for queue space.
+    pub async fn next(&mut self) {
+        tokio::time::timeout(WAIT, self.rx.recv())
+            .await
+            .expect("expected a backpressured send")
+            .expect("probe closed");
     }
 }
