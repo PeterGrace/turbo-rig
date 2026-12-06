@@ -72,6 +72,8 @@ struct Inner {
     specs: BTreeMap<ServerId, Result<ServerSpec, McpError>>,
     /// Serializes connect/disconnect of one server.
     locks: BTreeMap<ServerId, Arc<tokio::sync::Mutex<()>>>,
+    /// Serializes status announcements of one server, so each reads the state it sends.
+    announcers: BTreeMap<ServerId, Arc<tokio::sync::Mutex<()>>>,
     executor: Mutex<Option<GuardedExecutor>>,
     live: Mutex<BTreeMap<ServerId, Live>>,
     shutdown: CancellationToken,
@@ -126,6 +128,7 @@ impl McpManager {
         let mut specs = BTreeMap::new();
         let mut live = BTreeMap::new();
         let mut locks = BTreeMap::new();
+        let mut announcers = BTreeMap::new();
         for (id, server) in &config.settings.servers {
             let spec = ServerSpec::parse(id, server);
             let mut state = status(McpState::Disconnected, 0);
@@ -148,6 +151,7 @@ impl McpManager {
                 },
             );
             locks.insert(id.clone(), Arc::new(tokio::sync::Mutex::new(())));
+            announcers.insert(id.clone(), Arc::new(tokio::sync::Mutex::new(())));
             specs.insert(id.clone(), spec);
         }
         let manager = Self {
@@ -157,6 +161,7 @@ impl McpManager {
                 credentials,
                 specs,
                 locks,
+                announcers,
                 executor: Mutex::new(None),
                 live: Mutex::new(live),
                 shutdown: CancellationToken::new(),
@@ -307,7 +312,25 @@ impl Inner {
     }
 
     async fn publish(&self, server: &ServerId, f: impl FnOnce(&mut Live)) {
-        if let Some(status) = self.update(server, f) {
+        if self.update(server, f).is_some() {
+            self.announce(server).await;
+        }
+    }
+
+    /// Send the server's current status. One announcer at a time per server, reading the
+    /// state only once it may send, so a status event never follows a newer one: the last
+    /// delivered event matches `status()` unless delivery was abandoned.
+    async fn announce(&self, server: &ServerId) {
+        let Some(lock) = self.announcers.get(server).cloned() else {
+            return;
+        };
+        let _turn = lock.lock().await;
+        let current = self
+            .live
+            .lock()
+            .ok()
+            .and_then(|live| Some(live.get(server)?.status));
+        if let Some(status) = current {
             self.emit(RuntimeEvent::McpStatus {
                 server: server.clone(),
                 status,
@@ -392,26 +415,20 @@ async fn connect(
         r = establish(inner, &spec, &executor, generation, &attempt) => r,
     };
     match result {
-        Ok(published) => {
+        Ok(rejected) => {
             // Establishment finished without an await after publication, so the connection
             // is owned and running; the caller's token no longer applies. Only the
-            // announcements wait for queue space, and abandoning them loses nothing.
-            if published.rejected > 0 {
+            // announcements wait for queue space, and abandoning them loses nothing. The
+            // connection may already have ended, so the status sent is read when sent.
+            if rejected > 0 {
                 inner
                     .emit(RuntimeEvent::Error(format!(
                         "mcp {}: {} tool(s) refused (unsupported, oversized or colliding name or schema)",
-                        spec.id.0, published.rejected
+                        spec.id.0, rejected
                     )))
                     .await;
             }
-            if let Some(status) = published.status {
-                inner
-                    .emit(RuntimeEvent::McpStatus {
-                        server: server.clone(),
-                        status,
-                    })
-                    .await;
-            }
+            inner.announce(server).await;
             Ok(())
         }
         Err(error) => {
@@ -434,21 +451,16 @@ async fn connect(
     }
 }
 
-/// What `establish` left for the caller to announce.
-struct Published {
-    status: Option<ServerStatus>,
-    rejected: usize,
-}
-
 /// Handshake, list, register and start the connection task. Every await is before the
-/// connection is published; publication and release of the task are synchronous.
+/// connection is published; publication and release of the task are synchronous. Returns
+/// how many tools were refused.
 async fn establish(
     inner: &Arc<Inner>,
     spec: &ServerSpec,
     executor: &GuardedExecutor,
     generation: u64,
     attempt: &CancellationToken,
-) -> Result<Published, McpError> {
+) -> Result<usize, McpError> {
     let deadline = inner.limits.mcp_request;
     let token = match spec.auth {
         AuthMode::None => None,
@@ -523,7 +535,7 @@ async fn establish(
         started,
     ));
     let count = registered.len();
-    let published = inner.update(&spec.id, |l| {
+    inner.update(&spec.id, |l| {
         l.connecting = None;
         l.tools = registered;
         l.connection = Some(Connection {
@@ -539,10 +551,7 @@ async fn establish(
     });
     // Released with no await since the ownership was recorded.
     let _ = go.send(());
-    Ok(Published {
-        status: published,
-        rejected,
-    })
+    Ok(rejected)
 }
 
 async fn disconnect(inner: &Arc<Inner>, server: &ServerId) -> Result<(), AppError> {
