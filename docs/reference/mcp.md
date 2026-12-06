@@ -18,7 +18,7 @@
 
 ## Status
 
-`ServerStatus { state, generation, error, tools, rejected_tools }`. States: `Disabled`, `Disconnected`, `Connecting`, `AuthenticationRequired`, `Connected`, `Failed`. `generation` increases with every connect attempt, so a stale status can be told apart. `McpStatus` events of one server are sent one at a time, each carrying the state read when it is sent, so they arrive in order and the last one delivered matches `McpManager::status` (which stays authoritative when a full queue made delivery give up). `error` carries a kind and a fixed message only; remote text, endpoints and tokens are never included. `Failed` kinds: `InvalidConfig`, `Launch`, `Transport`, `Handshake`, `Timeout`, `Cancelled`, `Listing`, `ConnectionLost`, `Authentication`.
+`ServerStatus { state, generation, error, tools, rejected_tools }`. States: `Disabled`, `Disconnected`, `Connecting`, `AuthenticationRequired`, `Connected`, `Failed`. `generation` increases with every connect attempt, so a stale status can be told apart. After construction (which reports invalid entries once, best effort), `McpStatus` events of one server are sent one at a time, each carrying the state read when it is sent, so they arrive in order and the last one delivered matches `McpManager::status` (which stays authoritative when a full queue made delivery give up). `error` carries a kind and a fixed message only; remote text, endpoints and tokens are never included. `Failed` kinds: `InvalidConfig`, `Launch`, `Transport`, `Handshake`, `Timeout`, `Cancelled`, `Listing`, `ConnectionLost`, `Authentication`.
 
 There are no automatic retries: connect and listing are bounded by `mcp_request_seconds`, and a retry is an explicit `Connect`.
 
