@@ -40,7 +40,7 @@ pub const MAX_PREVIEW_BYTES: usize = 32 * 1024;
 pub type Detail = (String, LineKind);
 
 /// What the human is shown about one call; every string is already made safe to draw, with
-/// hidden and reordering characters shown as escapes ([`reveal`]).
+/// hidden and reordering characters shown as escapes (`text::reveal`).
 #[derive(Clone, Debug)]
 pub struct ProposalView {
     /// `kind/source-id`.
