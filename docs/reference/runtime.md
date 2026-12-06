@@ -18,8 +18,8 @@
 | `ResolveApproval` | Resolves a pending approval through the broker. |
 | `ReloadConfig` | Reloads settings and rebuilds the gate at a turn boundary (`ModelsChanged`, then `ConfigReloaded`). |
 | `NewSession` | Clears history and rebuilds the gate (`ModelsChanged`, then `SessionReset`); refused while a turn runs. |
-| `ConnectMcp(server)` | Connects one enabled MCP server in the background (`McpStatus` events). Ordered lane. |
-| `DisconnectMcp(server)` | Disconnects one server and unregisters its tools. Urgent lane. |
+| `ConnectMcp(server)` | Connects one enabled MCP server in the background (`McpStatus` events). Ordered lane; dropped with an `Error` when a later `DisconnectMcp` for the server overtook it. |
+| `DisconnectMcp(server)` | Disconnects one server and unregisters its tools, after the server's earlier lifecycle work, whose pending connects it cancels. Urgent lane. |
 | `ReloadMcp` | Disconnects every server and reconnects the enabled ones, at a turn boundary. Ordered lane. |
 | `Shutdown` | Stops the runtime, including every MCP connection and child process. |
 

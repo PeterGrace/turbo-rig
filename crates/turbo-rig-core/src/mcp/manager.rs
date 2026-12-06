@@ -264,14 +264,22 @@ impl McpManager {
         Box::pin(async move { disconnect(&self.inner, &server).await })
     }
 
-    /// Connect every enabled server concurrently; returns how many failed.
-    pub async fn connect_enabled(&self, cancel: &CancellationToken) -> usize {
-        let futures = self
-            .inner
+    /// Configured servers that are valid and enabled.
+    pub fn enabled(&self) -> Vec<ServerId> {
+        self.inner
             .specs
             .iter()
             .filter(|(_, spec)| spec.as_ref().is_ok_and(|s| s.enabled))
-            .map(|(id, _)| self.connect(id, cancel.child_token()));
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Connect every enabled server concurrently; returns how many failed.
+    pub async fn connect_enabled(&self, cancel: &CancellationToken) -> usize {
+        let enabled = self.enabled();
+        let futures = enabled
+            .iter()
+            .map(|id| self.connect(id, cancel.child_token()));
         futures::future::join_all(futures)
             .await
             .into_iter()

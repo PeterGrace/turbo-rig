@@ -18,7 +18,7 @@
 
 ## Status
 
-`ServerStatus { state, generation, error, tools, rejected_tools }`. States: `Disabled`, `Disconnected`, `Connecting`, `AuthenticationRequired`, `Connected`, `Failed`. `generation` increases with every connect attempt, so a stale status can be told apart. `error` carries a kind and a fixed message only; remote text, endpoints and tokens are never included. `Failed` kinds: `InvalidConfig`, `Launch`, `Transport`, `Handshake`, `Timeout`, `Cancelled`, `Listing`, `ConnectionLost`, `Authentication`.
+`ServerStatus { state, generation, error, tools, rejected_tools }`. States: `Disabled`, `Disconnected`, `Connecting`, `AuthenticationRequired`, `Connected`, `Failed`. `generation` increases with every connect attempt, so a stale status can be told apart. `McpStatus` events of one server are sent one at a time, each carrying the state read when it is sent, so they arrive in order and the last one delivered matches `McpManager::status` (which stays authoritative when a full queue made delivery give up). `error` carries a kind and a fixed message only; remote text, endpoints and tokens are never included. `Failed` kinds: `InvalidConfig`, `Launch`, `Transport`, `Handshake`, `Timeout`, `Cancelled`, `Listing`, `ConnectionLost`, `Authentication`.
 
 There are no automatic retries: connect and listing are bounded by `mcp_request_seconds`, and a retry is an explicit `Connect`.
 
@@ -40,4 +40,4 @@ A stdio child starts with a cleared environment (only `PATH`, `HOME`, `LANG`, `T
 
 ## Runtime commands
 
-`ConnectMcp`, `DisconnectMcp` and `ReloadMcp`; see [runtime](runtime.md). Disconnect unregisters tools first, so pending calls wake before the transport closes.
+`ConnectMcp`, `DisconnectMcp` and `ReloadMcp`; see [runtime](runtime.md). The runtime runs lifecycle work per server in command order: an operation starts only after that server's earlier ones ended, a `DisconnectMcp` cancels every connect queued before it, and a connect (including a reload's or an auto-connect's) sent before a `DisconnectMcp` that overtook it on the urgent lane never runs, so the user's later disconnect wins. Disconnect unregisters tools first, so pending calls wake before the transport closes.

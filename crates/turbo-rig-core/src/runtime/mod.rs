@@ -6,6 +6,7 @@
 
 mod agent;
 mod history;
+mod mcp_lanes;
 mod turn;
 
 use std::{
@@ -29,6 +30,7 @@ pub use history::{History, Record};
 use self::{
     agent::{Host, ToolCtx},
     history::FinishedMap,
+    mcp_lanes::McpLanes,
     turn::TurnReport,
 };
 use crate::{
@@ -217,7 +219,7 @@ impl Runtime {
             history: History::default(),
             selected,
             pending_selection: None,
-            reload_pending: false,
+            reload_pending: None,
             queue: VecDeque::new(),
             outbox: VecDeque::new(),
             probed: false,
@@ -229,11 +231,11 @@ impl Runtime {
             next_turn: 1,
             next_call: Arc::new(AtomicU64::new(1)),
             grace: limits.shutdown_grace,
-            mcp_reload_pending: false,
-            mcp_tasks: Vec::new(),
+            mcp_reload_pending: None,
+            mcp: McpLanes::new(stop.clone()),
         };
         let mut actor = actor;
-        actor.auto_connect();
+        actor.auto_connect(0);
         let task = tokio::spawn(actor.run(urgent_rx, ordered_rx, forwarder));
         Ok(RuntimeHandle {
             urgent,
@@ -406,7 +408,8 @@ struct Actor {
     history: History,
     selected: Option<ModelSelection>,
     pending_selection: Option<ModelSelection>,
-    reload_pending: bool,
+    /// Sequence number of a `ReloadConfig` deferred to the turn boundary.
+    reload_pending: Option<u64>,
     queue: VecDeque<String>,
     /// Actor events not yet accepted by the pipeline. The actor never awaits a full queue,
     /// so cancellation stays live behind a stalled consumer. Bounded: ordered commands and
@@ -428,10 +431,11 @@ struct Actor {
     next_turn: u64,
     next_call: Arc<AtomicU64>,
     grace: Duration,
-    /// ReloadMcp waits for a turn boundary.
-    mcp_reload_pending: bool,
-    /// Connect/disconnect work running beside the actor, aborted at shutdown.
-    mcp_tasks: Vec<JoinHandle<()>>,
+    /// Sequence number of a `ReloadMcp` waiting for a turn boundary.
+    mcp_reload_pending: Option<u64>,
+    /// MCP lifecycle work running beside the actor in per-server command order; aborted
+    /// at shutdown.
+    mcp: McpLanes,
 }
 
 /// Diagnostics (`Error`) are dropped once this many actor events await delivery.
@@ -547,9 +551,7 @@ impl Actor {
             }
         }
         self.host.builtin.drain(self.grace).await;
-        for task in self.mcp_tasks.drain(..) {
-            task.abort();
-        }
+        self.mcp.abort_all();
         self.host.mcp.shutdown().await;
         // Queued actor events get one grace to reach a consumer that is still reading.
         let hub = self.hub.clone();
@@ -612,65 +614,92 @@ impl Actor {
             }
             RuntimeCommand::ReloadConfig => {
                 if self.active.is_some() {
-                    self.reload_pending = true;
+                    self.reload_pending = Some(seq);
                 } else {
-                    self.reload().await;
+                    self.reload(seq).await;
                 }
             }
             RuntimeCommand::NewSession => {
                 if self.active.is_some() {
                     self.error("a turn is running; cancel it before starting a new session");
                 } else {
-                    self.new_session().await;
+                    self.new_session(seq).await;
                 }
             }
             RuntimeCommand::ConnectMcp(server) => {
-                let mcp = self.host.mcp.clone();
-                let cancel = self.stop.child_token();
-                self.spawn_mcp(async move {
-                    let _ = mcp.connect(&server, cancel).await;
-                });
+                if self.host.mcp.status(&server).is_none() {
+                    self.error("unknown mcp server");
+                } else if let Some(cancel) = self.mcp.connect_token(&server, seq) {
+                    let mcp = self.host.mcp.clone();
+                    let id = server.clone();
+                    self.mcp.enqueue(&server, async move {
+                        let _ = mcp.connect(&id, cancel).await;
+                    });
+                } else {
+                    // Sent before a disconnect that overtook it on the urgent lane.
+                    self.error("mcp connect superseded by a later disconnect");
+                }
             }
             RuntimeCommand::DisconnectMcp(server) => {
-                let mcp = self.host.mcp.clone();
-                self.spawn_mcp(async move {
-                    let _ = mcp.disconnect(&server).await;
-                });
+                if self.host.mcp.status(&server).is_none() {
+                    self.error("unknown mcp server");
+                } else {
+                    self.mcp.disconnect(&server, seq);
+                    let mcp = self.host.mcp.clone();
+                    let id = server.clone();
+                    self.mcp.enqueue(&server, async move {
+                        let _ = mcp.disconnect(&id).await;
+                    });
+                }
             }
             RuntimeCommand::ReloadMcp => {
                 if self.active.is_some() {
-                    self.mcp_reload_pending = true;
+                    self.mcp_reload_pending = Some(seq);
                 } else {
-                    self.reload_mcp();
+                    self.reload_mcp(seq);
                 }
             }
             RuntimeCommand::Shutdown => {}
         }
     }
 
-    /// Run MCP lifecycle work beside the actor so commands stay responsive.
-    fn spawn_mcp(&mut self, work: impl std::future::Future<Output = ()> + Send + 'static) {
-        self.mcp_tasks.retain(|task| !task.is_finished());
-        self.mcp_tasks.push(tokio::spawn(work));
+    /// Disconnect every server, then reconnect the enabled ones a disconnect sent after
+    /// `seq` has not overtaken; each server's part runs in its lane.
+    fn reload_mcp(&mut self, seq: u64) {
+        let enabled = self.host.mcp.enabled();
+        for entry in self.host.mcp.servers() {
+            let server = entry.id;
+            let cancel = if enabled.contains(&server) {
+                self.mcp.connect_token(&server, seq)
+            } else {
+                None
+            };
+            let mcp = self.host.mcp.clone();
+            let id = server.clone();
+            self.mcp.enqueue(&server, async move {
+                let _ = mcp.disconnect(&id).await;
+                if let Some(cancel) = cancel {
+                    let _ = mcp.connect(&id, cancel).await;
+                }
+            });
+        }
     }
 
-    fn reload_mcp(&mut self) {
-        let mcp = self.host.mcp.clone();
-        let cancel = self.stop.child_token();
-        self.spawn_mcp(async move {
-            mcp.reload(&cancel).await;
-        });
-    }
-
-    fn auto_connect(&mut self) {
+    /// Connect the enabled servers of the current manager, for a start or an install
+    /// caused by the command sent at `seq`.
+    fn auto_connect(&mut self, seq: u64) {
         if !self.options.auto_connect_mcp {
             return;
         }
-        let mcp = self.host.mcp.clone();
-        let cancel = self.stop.child_token();
-        self.spawn_mcp(async move {
-            mcp.connect_enabled(&cancel).await;
-        });
+        for server in self.host.mcp.enabled() {
+            if let Some(cancel) = self.mcp.connect_token(&server, seq) {
+                let mcp = self.host.mcp.clone();
+                let id = server.clone();
+                self.mcp.enqueue(&server, async move {
+                    let _ = mcp.connect(&id, cancel).await;
+                });
+            }
+        }
     }
 
     fn apply_selection(&mut self, selection: ModelSelection) {
@@ -790,10 +819,10 @@ impl Actor {
     async fn boundary_step(&mut self) {
         if let Some(selection) = self.pending_selection.take() {
             self.apply_selection(selection);
-        } else if std::mem::take(&mut self.reload_pending) {
-            self.reload().await;
-        } else if std::mem::take(&mut self.mcp_reload_pending) {
-            self.reload_mcp();
+        } else if let Some(seq) = self.reload_pending.take() {
+            self.reload(seq).await;
+        } else if let Some(seq) = self.mcp_reload_pending.take() {
+            self.reload_mcp(seq);
         } else if self.needs_new_session {
             self.drop_queue();
             self.boundary = false;
@@ -822,6 +851,7 @@ impl Actor {
 
     async fn install(
         &mut self,
+        seq: u64,
         snapshot: ConfigSnapshot,
         host: Host,
         source: Arc<dyn ModelSource>,
@@ -854,15 +884,17 @@ impl Actor {
             models,
             selected: self.selected.clone(),
         });
-        self.auto_connect();
+        let configured: Vec<_> = self.host.mcp.servers().into_iter().map(|e| e.id).collect();
+        self.mcp.retain(&configured);
+        self.auto_connect(seq);
     }
 
     /// Rebuild the gate from disk at a safe boundary.
-    async fn reload(&mut self) {
+    async fn reload(&mut self, seq: u64) {
         match self.fresh_host() {
             Ok((snapshot, host, source)) => {
                 let generation = snapshot.generation;
-                self.install(snapshot, host, source).await;
+                self.install(seq, snapshot, host, source).await;
                 self.emit(RuntimeEvent::ConfigReloaded { generation });
             }
             Err(_) => {
@@ -871,11 +903,11 @@ impl Actor {
         }
     }
 
-    async fn new_session(&mut self) {
+    async fn new_session(&mut self, seq: u64) {
         // A new broker resets call-ID replay protection; runtime call IDs stay unique anyway.
         match self.fresh_host() {
             Ok((snapshot, host, source)) => {
-                self.install(snapshot, host, source).await;
+                self.install(seq, snapshot, host, source).await;
                 self.history.clear();
                 self.queue.clear();
                 self.needs_new_session = false;
