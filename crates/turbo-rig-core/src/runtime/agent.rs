@@ -1,0 +1,298 @@
+//! Rig agent construction. Every model-visible tool is a guarded closure: it can only
+//! build an exact proposal and submit it to the single `GuardedExecutor`. Raw built-in
+//! backends stay private to `BuiltinTools`; no other dispatch path is registered.
+
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+use rig_agent::{Agent, AgentBuilder};
+use rig_core::{
+    driver::DynModel,
+    message::ToolName,
+    operation::Completion,
+    tool::{DynamicTool, ToolExecutionError, ToolOutput},
+};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    Hub,
+    history::{Finished, FinishedMap},
+};
+use crate::{
+    AppError, CallId, Limits, RuntimeEvent, ToolStatus, TurnId,
+    approval::{ApprovalBroker, GuardedExecutor, ToolOutcome},
+    config::{ConfigPaths, ConfigSnapshot, ConfigStore},
+    tools::{BuiltinTools, OutputChunk},
+};
+
+const PREAMBLE: &str = "You are a coding agent working in the user's project. Paths are \
+relative to the project root. Every tool call needs the user's approval and may be refused; \
+if a call is denied, do not retry it unless asked. If a result says the outcome is uncertain, \
+verify the state with a read-only tool before acting again; never repeat it blindly.";
+
+struct Spec {
+    name: &'static str,
+    description: &'static str,
+    schema: fn() -> Value,
+}
+
+fn object(required: &[&str], properties: Value) -> Value {
+    json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+}
+
+const SPECS: [Spec; 7] = [
+    Spec {
+        name: "list_directory",
+        description: "List the entries of a directory.",
+        schema: || object(&["path"], json!({"path":{"type":"string"}})),
+    },
+    Spec {
+        name: "glob",
+        description: "Find files by glob pattern, skipping hidden and ignored entries.",
+        schema: || object(&["pattern"], json!({"pattern":{"type":"string"}})),
+    },
+    Spec {
+        name: "search",
+        description: "Search file contents with a regular expression.",
+        schema: || object(&["pattern"], json!({"pattern":{"type":"string"}})),
+    },
+    Spec {
+        name: "read_file",
+        description: "Read a bounded UTF-8 text file.",
+        schema: || object(&["path"], json!({"path":{"type":"string"}})),
+    },
+    Spec {
+        name: "edit_file",
+        description: "Replace one exact, unique occurrence of text in a file.",
+        schema: || {
+            object(
+                &["path", "old_text", "new_text"],
+                json!({"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}}),
+            )
+        },
+    },
+    Spec {
+        name: "write_file",
+        description: "Write a text file; overwriting needs overwrite=true.",
+        schema: || {
+            object(
+                &["path", "content", "overwrite"],
+                json!({"path":{"type":"string"},"content":{"type":"string"},"overwrite":{"type":"boolean"}}),
+            )
+        },
+    },
+    Spec {
+        name: "shell",
+        description: "Run a shell command in a working directory; unrestricted host access.",
+        schema: || {
+            object(
+                &["command", "cwd"],
+                json!({"command":{"type":"string"},"cwd":{"type":"string"},"timeout_ms":{"type":"integer"}}),
+            )
+        },
+    },
+];
+
+/// Approval, executor, and built-in tools bound to one configuration generation and session.
+pub(super) struct Host {
+    pub broker: ApprovalBroker,
+    pub executor: GuardedExecutor,
+    pub builtin: BuiltinTools,
+    pub project_root: PathBuf,
+    pub limits: Limits,
+}
+
+impl Host {
+    /// Build the gate and register built-ins. Broker events and shell output flow to `hub`.
+    pub(super) fn new(
+        paths: &ConfigPaths,
+        store: ConfigStore,
+        snapshot: ConfigSnapshot,
+        hub: &Hub,
+        approval_deadline: std::time::Duration,
+    ) -> Result<Self, AppError> {
+        let broker = ApprovalBroker::new(
+            paths.clone(),
+            store,
+            snapshot.clone(),
+            hub.tx.clone(),
+            approval_deadline,
+        )?;
+        let executor = GuardedExecutor::new(broker.clone());
+        let limits = snapshot.settings.limits.clone();
+        let builtin = BuiltinTools::register(&executor, &paths.project_root, &limits)?;
+        let (tx, mut rx) = mpsc::channel::<OutputChunk>(limits.control_events);
+        builtin.set_output_channel(tx);
+        let pump = hub.clone();
+        tokio::spawn(async move {
+            while let Some(chunk) = rx.recv().await {
+                // Incremental output may be dropped; the terminal result is authoritative.
+                pump.lossy(RuntimeEvent::ToolOutput {
+                    call: chunk.id,
+                    stderr: chunk.stderr,
+                    text: chunk.text,
+                });
+            }
+        });
+        Ok(Self {
+            broker,
+            executor,
+            builtin,
+            project_root: paths.project_root.clone(),
+            limits,
+        })
+    }
+}
+
+/// Per-turn context shared by the guarded tool closures and the turn driver.
+#[derive(Clone)]
+pub(super) struct ToolCtx {
+    pub host: Arc<Host>,
+    pub hub: Hub,
+    pub turn: TurnId,
+    pub cancel: CancellationToken,
+    /// Runtime identity of the call the driver just announced; consumed by exactly one body.
+    pub slot: Arc<Mutex<Option<CallId>>>,
+    pub finished: Arc<FinishedMap>,
+}
+
+fn kind(status: ToolStatus, content: String) -> ToolExecutionError {
+    match status {
+        ToolStatus::Denied => ToolExecutionError::refused(content),
+        ToolStatus::Cancelled => ToolExecutionError::cancelled(content),
+        ToolStatus::TimedOut => ToolExecutionError::timeout(content),
+        _ => ToolExecutionError::other(content),
+    }
+}
+
+impl ToolCtx {
+    async fn finish(&self, call: &CallId, status: ToolStatus, content: String) {
+        if let Ok(mut map) = self.finished.lock() {
+            map.insert(
+                call.clone(),
+                Finished {
+                    status,
+                    content: content.clone(),
+                },
+            );
+        }
+        self.hub
+            .control(RuntimeEvent::ToolFinished {
+                turn: self.turn,
+                call: call.clone(),
+                status,
+                content,
+            })
+            .await;
+    }
+
+    fn cwd(&self, name: &str, args: &Value) -> Option<PathBuf> {
+        if name != "shell" {
+            return Some(self.host.project_root.clone());
+        }
+        let requested = PathBuf::from(args.get("cwd")?.as_str()?);
+        let path = if requested.is_absolute() {
+            requested
+        } else {
+            self.host.project_root.join(requested)
+        };
+        path.canonicalize().ok()
+    }
+
+    async fn run(&self, name: &'static str, args: Value) -> Result<ToolOutput, ToolExecutionError> {
+        let host = &self.host;
+        let Some(call) = self.slot.lock().ok().and_then(|mut s| s.take()) else {
+            // The body ran without the driver announcing a call: never reach the gate.
+            return Err(ToolExecutionError::refused(
+                "tool call was not announced by the runtime",
+            ));
+        };
+        let proposal = self.cwd(name, &args).and_then(|cwd| {
+            let generation = host.broker.generation().ok()?;
+            host.builtin
+                .proposal(name, &call.0, args, cwd, generation)
+                .ok()
+        });
+        let Some(proposal) = proposal else {
+            let content = "invalid tool arguments or proposal capacity exhausted".to_owned();
+            self.finish(&call, ToolStatus::Error, content.clone()).await;
+            return Err(ToolExecutionError::invalid_args(content));
+        };
+        self.hub
+            .control(RuntimeEvent::ToolProposed {
+                turn: self.turn,
+                call: call.clone(),
+                tool: name.into(),
+            })
+            .await;
+        let outcome = host.executor.execute(proposal, self.cancel.clone()).await;
+        host.builtin.release_proposal(&call);
+        let outcome = outcome.unwrap_or(ToolOutcome::Error);
+        let (status, content) = match outcome {
+            ToolOutcome::Success(value) => (ToolStatus::Success, value.to_string()),
+            other => {
+                // Non-success after dispatch: wait for owned cleanup, then take its detail once.
+                host.builtin.drain(host.limits.shutdown_grace).await;
+                let detail = host
+                    .builtin
+                    .take_result(&call)
+                    .map(|v| format!(" detail: {v}"))
+                    .unwrap_or_default();
+                let (status, text) = describe(&other);
+                (status, format!("{text}{detail}"))
+            }
+        };
+        self.finish(&call, status, content.clone()).await;
+        if status == ToolStatus::Success {
+            Ok(ToolOutput::text(content))
+        } else {
+            Err(kind(status, content))
+        }
+    }
+}
+
+/// Fixed model-visible wording for a non-success outcome; never backend error text.
+pub(super) fn describe(outcome: &ToolOutcome) -> (ToolStatus, &'static str) {
+    match outcome {
+        ToolOutcome::Denied => (
+            ToolStatus::Denied,
+            "denied by policy or the user; do not retry unless asked",
+        ),
+        ToolOutcome::Cancelled => (ToolStatus::Cancelled, "cancelled before it ran"),
+        ToolOutcome::TimedOut => (ToolStatus::TimedOut, "timed out; owned cleanup confirmed"),
+        ToolOutcome::Uncertain => (
+            ToolStatus::Uncertain,
+            "outcome uncertain: it may have run; verify state and do not repeat it blindly",
+        ),
+        _ => (ToolStatus::Error, "the tool failed"),
+    }
+}
+
+/// Build an agent whose only tools are the guarded closures for `ctx`.
+pub(super) fn build_agent(model: DynModel<Completion>, ctx: &ToolCtx) -> Agent {
+    let tools = SPECS
+        .iter()
+        .filter_map(|spec| {
+            let name = ToolName::new(spec.name).ok()?;
+            let ctx = ctx.clone();
+            let tool_name = spec.name;
+            Some(DynamicTool::new(
+                name,
+                spec.description,
+                (spec.schema)(),
+                move |args| {
+                    let ctx = ctx.clone();
+                    Box::pin(async move { ctx.run(tool_name, args).await })
+                },
+            ))
+        })
+        .collect();
+    AgentBuilder::new(model)
+        .preamble(PREAMBLE)
+        .dynamic_tools(tools)
+        .build()
+}

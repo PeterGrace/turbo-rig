@@ -3,6 +3,7 @@
 pub mod approval;
 pub mod config;
 pub mod providers;
+pub mod runtime;
 pub mod tools;
 
 mod error;
@@ -11,11 +12,12 @@ mod limits;
 mod types;
 
 pub use error::AppError;
-pub use events::{RuntimeCommand, RuntimeEvent};
+pub use events::{RuntimeCommand, RuntimeEvent, ToolStatus, TurnOutcome};
 pub use limits::Limits;
+pub use runtime::Events;
 pub use types::{
     CallId, Fingerprint, FlowId, ModelSelection, ProjectId, ProviderName, Scope, ServerId,
-    SessionId,
+    SessionId, TurnId,
 };
 
 /// An object-safe, sendable future returning a core result.

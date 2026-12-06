@@ -34,3 +34,8 @@ pub struct ModelSelection {
     /// Provider-specific model identifier.
     pub model: String,
 }
+
+/// Monotonic per-runtime turn identity, never reused within a runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TurnId(pub u64);

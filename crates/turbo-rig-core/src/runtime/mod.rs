@@ -1,0 +1,603 @@
+//! Headless streamed coding loop: command actor, normalized history, and cancellation.
+//!
+//! One actor task owns history, the selected model and the approval gate. A turn runs as a
+//! separate task so commands (cancel, approvals, queued submissions) are never blocked by a
+//! model stream or a running tool. All events leave through one ordered pipeline.
+
+mod agent;
+mod history;
+mod turn;
+
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex, atomic::AtomicU64},
+    time::Duration,
+};
+
+use rig_core::{driver::DynModel, operation::Completion};
+use tokio::{sync::mpsc, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
+
+pub use history::{History, Record};
+
+use self::{
+    agent::{Host, ToolCtx},
+    history::FinishedMap,
+    turn::TurnReport,
+};
+use crate::{
+    AppError, AppFuture, ModelSelection, RuntimeCommand, RuntimeEvent, TurnId, TurnOutcome,
+    approval::Decision,
+    config::{CliOverrides, ConfigLoader, ConfigPaths, ConfigSnapshot, ConfigStore, EnvOverrides},
+    providers::ProviderRegistry,
+};
+
+/// Bounded sender for runtime events. Control events are lossless; text and tool output
+/// updates are best-effort and always have an authoritative terminal event.
+pub type Events = mpsc::Sender<RuntimeEvent>;
+
+/// Resolves a model selection to a Rig completion model.
+pub trait ModelSource: Send + Sync + 'static {
+    /// Route the selection or fail without disclosing provider detail.
+    ///
+    /// # Errors
+    /// Returns an error when the provider or model is unavailable.
+    fn model(&self, selection: &ModelSelection) -> Result<DynModel<Completion>, AppError>;
+}
+impl ModelSource for ProviderRegistry {
+    fn model(&self, selection: &ModelSelection) -> Result<DynModel<Completion>, AppError> {
+        ProviderRegistry::model(self, selection)
+    }
+}
+
+/// Builds the model source for a loaded configuration (start and every reload).
+pub type ModelFactory =
+    Arc<dyn Fn(&ConfigSnapshot) -> Result<Arc<dyn ModelSource>, AppError> + Send + Sync>;
+
+/// Everything needed to (re)load settings and bind the approval gate to them.
+///
+/// The plan's `Runtime::start(config: ConfigSnapshot, ..)` could not construct an
+/// `ApprovalBroker`, which needs the original paths and overrides.
+#[derive(Clone, Debug)]
+pub struct RuntimeConfig {
+    /// Project and global settings locations.
+    pub paths: ConfigPaths,
+    /// Environment overrides used for every load.
+    pub env: EnvOverrides,
+    /// Command-line overrides used for every load.
+    pub cli: CliOverrides,
+    /// The already loaded and inspected snapshot to start from.
+    pub snapshot: ConfigSnapshot,
+}
+
+/// Tunables that are not user settings.
+#[derive(Clone, Debug)]
+pub struct RuntimeOptions {
+    /// Bounds a human approval wait and approval event backpressure.
+    pub approval_deadline: Duration,
+}
+impl Default for RuntimeOptions {
+    fn default() -> Self {
+        Self {
+            approval_deadline: Duration::from_secs(600),
+        }
+    }
+}
+
+/// Ordered event pipeline shared by the actor, turns and the approval gate.
+#[derive(Clone)]
+pub(crate) struct Hub {
+    tx: mpsc::Sender<RuntimeEvent>,
+    stop: CancellationToken,
+}
+impl Hub {
+    /// Lossless within a running runtime; abandoned only when the runtime is shut down.
+    pub(crate) async fn control(&self, event: RuntimeEvent) {
+        tokio::select! { biased;
+            () = self.stop.cancelled() => {}
+            _ = self.tx.send(event) => {}
+        }
+    }
+    /// Best-effort send; returns false when the queue is full.
+    pub(crate) fn lossy(&self, event: RuntimeEvent) -> bool {
+        self.tx.try_send(event).is_ok()
+    }
+    /// Best-effort send that returns an unsent event to the caller for coalescing.
+    pub(crate) fn try_lossy(&self, event: RuntimeEvent) -> Result<(), RuntimeEvent> {
+        self.tx.try_send(event).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(ev) | mpsc::error::TrySendError::Closed(ev) => ev,
+        })
+    }
+}
+
+enum Message {
+    Command(RuntimeCommand),
+    History(tokio::sync::oneshot::Sender<History>),
+}
+
+/// Entry point for the headless runtime.
+pub struct Runtime;
+
+impl Runtime {
+    /// Start the runtime with real providers from `config`. Call inside a Tokio runtime.
+    ///
+    /// # Errors
+    /// Returns an error when limits are invalid or the approval gate cannot be bound.
+    pub fn start(config: RuntimeConfig, events: Events) -> Result<RuntimeHandle, AppError> {
+        Self::start_with(
+            config,
+            events,
+            Arc::new(|snapshot| {
+                Ok(Arc::new(ProviderRegistry::from_config(snapshot)?) as Arc<dyn ModelSource>)
+            }),
+            RuntimeOptions::default(),
+        )
+    }
+
+    /// Start with an injected model source, used by tests with fake local providers.
+    ///
+    /// # Errors
+    /// Returns an error when limits are invalid or the approval gate cannot be bound.
+    pub fn start_with(
+        config: RuntimeConfig,
+        events: Events,
+        models: ModelFactory,
+        options: RuntimeOptions,
+    ) -> Result<RuntimeHandle, AppError> {
+        let limits = config.snapshot.settings.limits.clone().validated()?;
+        let stop = CancellationToken::new();
+        let (itx, irx) = mpsc::channel(limits.control_events);
+        let hub = Hub {
+            tx: itx,
+            stop: stop.clone(),
+        };
+        let forwarder = tokio::spawn(forward(irx, events));
+        let (host, source) = match build_host(&config, &config.snapshot, &hub, &models, &options) {
+            Ok(built) => built,
+            Err(e) => {
+                forwarder.abort();
+                return Err(e);
+            }
+        };
+        let (tx, rx) = mpsc::channel(limits.control_events);
+        let selected = config.snapshot.settings.selected_model.clone();
+        let actor = Actor {
+            config,
+            models,
+            options,
+            hub,
+            stop: stop.clone(),
+            host: Arc::new(host),
+            source,
+            history: History::default(),
+            selected,
+            pending_selection: None,
+            reload_pending: false,
+            queue: VecDeque::new(),
+            active: None,
+            needs_new_session: false,
+            next_turn: 1,
+            next_call: Arc::new(AtomicU64::new(1)),
+            grace: limits.shutdown_grace,
+        };
+        let task = tokio::spawn(actor.run(rx, forwarder));
+        Ok(RuntimeHandle {
+            tx,
+            task: Arc::new(tokio::sync::Mutex::new(Some(task))),
+            stop,
+            send_timeout: limits.shutdown_grace,
+            grace: limits.shutdown_grace,
+        })
+    }
+}
+
+fn build_host(
+    config: &RuntimeConfig,
+    snapshot: &ConfigSnapshot,
+    hub: &Hub,
+    models: &ModelFactory,
+    options: &RuntimeOptions,
+) -> Result<(Host, Arc<dyn ModelSource>), AppError> {
+    let source = models(snapshot)?;
+    let store = ConfigStore::new(
+        config.paths.clone(),
+        config.env.clone(),
+        config.cli.clone(),
+        snapshot.clone(),
+    );
+    let host = Host::new(
+        &config.paths,
+        store,
+        snapshot.clone(),
+        hub,
+        options.approval_deadline,
+    )?;
+    Ok((host, source))
+}
+
+/// Single ordered path to the consumer. Observing a final Allow decision here lets the
+/// start marker follow it in order; the consumer being gone just drains the queue.
+async fn forward(mut rx: mpsc::Receiver<RuntimeEvent>, ui: Events) {
+    while let Some(event) = rx.recv().await {
+        let started = match &event {
+            RuntimeEvent::ApprovalDecision { id, record } if record.decision == Decision::Allow => {
+                Some(id.clone())
+            }
+            _ => None,
+        };
+        if ui.send(event).await.is_err() {
+            continue;
+        }
+        if let Some(id) = started {
+            let _ = ui.send(RuntimeEvent::ToolStarted(id)).await;
+        }
+    }
+}
+
+/// Cloneable control surface for a running runtime.
+#[derive(Clone)]
+pub struct RuntimeHandle {
+    tx: mpsc::Sender<Message>,
+    task: Arc<tokio::sync::Mutex<Option<JoinHandle<()>>>>,
+    stop: CancellationToken,
+    send_timeout: Duration,
+    grace: Duration,
+}
+
+impl RuntimeHandle {
+    async fn post(&self, message: Message) -> Result<(), AppError> {
+        match tokio::time::timeout(self.send_timeout, self.tx.send(message)).await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(AppError::RuntimeUnavailable),
+        }
+    }
+
+    /// Queue a command. Bounded: a full or stopped runtime is an error, not a hang.
+    pub fn send(&self, command: RuntimeCommand) -> AppFuture<'_, ()> {
+        Box::pin(async move { self.post(Message::Command(command)).await })
+    }
+
+    /// Snapshot of normalized history, for persistence and inspection.
+    pub fn history(&self) -> AppFuture<'_, History> {
+        Box::pin(async move {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.post(Message::History(tx)).await?;
+            tokio::time::timeout(self.send_timeout, rx)
+                .await
+                .map_err(|_| AppError::RuntimeUnavailable)?
+                .map_err(|_| AppError::RuntimeUnavailable)
+        })
+    }
+
+    /// Cancel the work in flight, clean up owned processes, and stop. Idempotent.
+    pub fn shutdown(&self) -> AppFuture<'_, ()> {
+        Box::pin(async move {
+            let _ = self.post(Message::Command(RuntimeCommand::Shutdown)).await;
+            let mut slot = self.task.lock().await;
+            if let Some(mut task) = slot.take() {
+                // A consumer that stopped reading can leave the actor blocked on a lossless
+                // send; after one grace, abandon event delivery so the actor can finish.
+                if tokio::time::timeout(self.grace, &mut task).await.is_err() {
+                    self.stop.cancel();
+                    if tokio::time::timeout(self.grace.saturating_mul(3), &mut task)
+                        .await
+                        .is_err()
+                    {
+                        task.abort();
+                        return Err(AppError::RuntimeUnavailable);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+struct ActiveTurn {
+    id: TurnId,
+    text: String,
+    cancel: CancellationToken,
+    join: JoinHandle<TurnReport>,
+}
+
+struct Actor {
+    config: RuntimeConfig,
+    models: ModelFactory,
+    options: RuntimeOptions,
+    hub: Hub,
+    stop: CancellationToken,
+    host: Arc<Host>,
+    source: Arc<dyn ModelSource>,
+    history: History,
+    selected: Option<ModelSelection>,
+    pending_selection: Option<ModelSelection>,
+    reload_pending: bool,
+    queue: VecDeque<String>,
+    active: Option<ActiveTurn>,
+    needs_new_session: bool,
+    next_turn: u64,
+    next_call: Arc<AtomicU64>,
+    grace: Duration,
+}
+
+impl Actor {
+    async fn error(&self, text: &str) {
+        self.hub.control(RuntimeEvent::Error(text.into())).await;
+    }
+
+    async fn run(mut self, mut rx: mpsc::Receiver<Message>, forwarder: JoinHandle<()>) {
+        loop {
+            let turn_done = async {
+                match self.active.as_mut() {
+                    Some(active) => (&mut active.join).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                message = rx.recv() => match message {
+                    None | Some(Message::Command(RuntimeCommand::Shutdown)) => break,
+                    Some(Message::Command(command)) => self.command(command).await,
+                    Some(Message::History(reply)) => { let _ = reply.send(self.history.clone()); }
+                },
+                result = turn_done => self.finish_turn(result).await,
+            }
+        }
+        self.shutdown(forwarder).await;
+    }
+
+    async fn shutdown(mut self, mut forwarder: JoinHandle<()>) {
+        if let Some(active) = self.active.take() {
+            active.cancel.cancel();
+            let mut join = active.join;
+            if tokio::time::timeout(self.grace, &mut join).await.is_err() {
+                // An aborted turn cannot settle its calls; owned cleanup is drained below
+                // and nothing is replayed.
+                join.abort();
+                let _ = join.await;
+            }
+        }
+        self.host.builtin.drain(self.grace).await;
+        let (grace, stop) = (self.grace, self.stop.clone());
+        // Dropping the actor drops every event sender, which lets the forwarder finish
+        // once the consumer has taken queued events; a stalled consumer is abandoned.
+        drop(self);
+        if tokio::time::timeout(grace, &mut forwarder).await.is_err() {
+            stop.cancel();
+            forwarder.abort();
+        }
+    }
+
+    async fn command(&mut self, command: RuntimeCommand) {
+        match command {
+            RuntimeCommand::Submit(text) => self.submit(text).await,
+            RuntimeCommand::Cancel => {
+                if let Some(active) = &self.active {
+                    active.cancel.cancel();
+                }
+                if !self.queue.is_empty() {
+                    let dropped = self.queue.len();
+                    self.queue.clear();
+                    self.hub.control(RuntimeEvent::QueueDropped(dropped)).await;
+                }
+            }
+            RuntimeCommand::SelectModel(selection) => {
+                if self.source.model(&selection).is_err() {
+                    self.error("model selection unavailable; inspect provider status")
+                        .await;
+                } else if self.active.is_some() {
+                    self.pending_selection = Some(selection);
+                } else {
+                    self.apply_selection(selection).await;
+                }
+            }
+            RuntimeCommand::ResolveApproval {
+                call,
+                action,
+                confirmation,
+            } => {
+                if self
+                    .host
+                    .broker
+                    .resolve(&call, action, confirmation)
+                    .is_err()
+                {
+                    self.error("approval could not be applied; it may be stale or resolved")
+                        .await;
+                }
+            }
+            RuntimeCommand::ReloadConfig => {
+                if self.active.is_some() {
+                    self.reload_pending = true;
+                } else {
+                    self.reload().await;
+                }
+            }
+            RuntimeCommand::NewSession => {
+                if self.active.is_some() {
+                    self.error("a turn is running; cancel it before starting a new session")
+                        .await;
+                } else {
+                    self.new_session().await;
+                }
+            }
+            RuntimeCommand::Shutdown => {}
+        }
+    }
+
+    async fn apply_selection(&mut self, selection: ModelSelection) {
+        self.selected = Some(selection.clone());
+        self.hub
+            .control(RuntimeEvent::ModelSelected(selection))
+            .await;
+    }
+
+    async fn submit(&mut self, text: String) {
+        if text.trim().is_empty() || text.len() > self.host.limits.session_window_bytes {
+            self.error("submission is empty or too large").await;
+        } else if self.needs_new_session {
+            self.hub.control(RuntimeEvent::NewSessionRequired).await;
+        } else if self.active.is_some() {
+            if self.queue.len() >= self.host.limits.control_events {
+                self.error("too many queued submissions").await;
+            } else {
+                self.queue.push_back(text);
+            }
+        } else {
+            self.start_turn(text).await;
+        }
+    }
+
+    async fn start_turn(&mut self, text: String) {
+        let Some(selection) = self.selected.clone() else {
+            self.error("no model selected").await;
+            return;
+        };
+        let Ok(model) = self.source.model(&selection) else {
+            self.error("selected model is unavailable; inspect provider status")
+                .await;
+            return;
+        };
+        let id = TurnId(self.next_turn);
+        self.next_turn += 1;
+        self.hub.control(RuntimeEvent::TurnStarted(id)).await;
+        if self.history.bytes() + text.len() > self.host.limits.session_window_bytes {
+            // Recoverable: history is untouched; start a new session or raise the window.
+            self.hub
+                .control(RuntimeEvent::TurnFinished {
+                    turn: id,
+                    outcome: TurnOutcome::ContextExhausted,
+                })
+                .await;
+            return;
+        }
+        let cancel = self.stop.child_token();
+        let ctx = ToolCtx {
+            host: self.host.clone(),
+            hub: self.hub.clone(),
+            turn: id,
+            cancel: cancel.clone(),
+            slot: Arc::new(Mutex::new(None)),
+            finished: Arc::new(FinishedMap::default()),
+        };
+        let join = tokio::spawn(turn::run_turn(
+            ctx,
+            model,
+            self.history.to_messages(),
+            self.history.bytes(),
+            text.clone(),
+            self.next_call.clone(),
+        ));
+        self.active = Some(ActiveTurn {
+            id,
+            text,
+            cancel,
+            join,
+        });
+    }
+
+    async fn finish_turn(&mut self, result: Result<TurnReport, tokio::task::JoinError>) {
+        let Some(active) = self.active.take() else {
+            return;
+        };
+        let (records, outcome) = match result {
+            Ok(report) => (report.records, report.outcome),
+            Err(_) => {
+                // A panicked turn cannot report; any dispatched call stays unreplayed.
+                self.host.builtin.drain(self.grace).await;
+                (vec![Record::User(active.text)], TurnOutcome::Failed)
+            }
+        };
+        self.history.extend(records);
+        self.hub
+            .control(RuntimeEvent::TurnFinished {
+                turn: active.id,
+                outcome,
+            })
+            .await;
+        if outcome == TurnOutcome::UnsupportedContent {
+            self.needs_new_session = true;
+            self.hub.control(RuntimeEvent::NewSessionRequired).await;
+        }
+        if let Some(selection) = self.pending_selection.take() {
+            self.apply_selection(selection).await;
+        }
+        if std::mem::take(&mut self.reload_pending) {
+            self.reload().await;
+        }
+        if self.needs_new_session {
+            if !self.queue.is_empty() {
+                let dropped = self.queue.len();
+                self.queue.clear();
+                self.hub.control(RuntimeEvent::QueueDropped(dropped)).await;
+            }
+        } else if let Some(next) = self.queue.pop_front() {
+            self.start_turn(next).await;
+        }
+    }
+
+    /// Load settings from disk and bind a fresh gate to them. Failure keeps the current gate.
+    fn fresh_host(&self) -> Result<(ConfigSnapshot, Host, Arc<dyn ModelSource>), AppError> {
+        let snapshot = ConfigLoader::load(&self.config.paths, &self.config.env, &self.config.cli)?;
+        let (host, source) = build_host(
+            &self.config,
+            &snapshot,
+            &self.hub,
+            &self.models,
+            &self.options,
+        )?;
+        Ok((snapshot, host, source))
+    }
+
+    async fn install(
+        &mut self,
+        snapshot: ConfigSnapshot,
+        host: Host,
+        source: Arc<dyn ModelSource>,
+    ) {
+        self.host.builtin.drain(self.grace).await;
+        if self
+            .selected
+            .as_ref()
+            .is_none_or(|s| source.model(s).is_err())
+        {
+            self.selected = snapshot.settings.selected_model.clone();
+        }
+        self.config.snapshot = snapshot;
+        self.host = Arc::new(host);
+        self.source = source;
+    }
+
+    /// Rebuild the gate from disk at a safe boundary.
+    async fn reload(&mut self) {
+        match self.fresh_host() {
+            Ok((snapshot, host, source)) => {
+                let generation = snapshot.generation;
+                self.install(snapshot, host, source).await;
+                self.hub
+                    .control(RuntimeEvent::ConfigReloaded { generation })
+                    .await;
+            }
+            Err(_) => {
+                self.error("configuration could not be reloaded; keeping current settings")
+                    .await;
+            }
+        }
+    }
+
+    async fn new_session(&mut self) {
+        // A new broker resets call-ID replay protection; runtime call IDs stay unique anyway.
+        match self.fresh_host() {
+            Ok((snapshot, host, source)) => {
+                self.install(snapshot, host, source).await;
+                self.history.clear();
+                self.queue.clear();
+                self.needs_new_session = false;
+                self.hub.control(RuntimeEvent::SessionReset).await;
+            }
+            Err(_) => {
+                self.error("new session could not be started; keeping current session")
+                    .await;
+            }
+        }
+    }
+}
