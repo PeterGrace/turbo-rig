@@ -94,12 +94,16 @@ pub struct RuntimeOptions {
     pub approval_deadline: Duration,
     /// Optional backpressure observer (tests).
     pub on_backpressure: Option<BackpressureProbe>,
+    /// Connect every enabled MCP server at start and after each reload or new session.
+    /// Servers in untrusted project files are not in the effective settings, so never start.
+    pub auto_connect_mcp: bool,
 }
 impl Default for RuntimeOptions {
     fn default() -> Self {
         Self {
             approval_deadline: Duration::from_secs(600),
             on_backpressure: None,
+            auto_connect_mcp: true,
         }
     }
 }
@@ -225,7 +229,11 @@ impl Runtime {
             next_turn: 1,
             next_call: Arc::new(AtomicU64::new(1)),
             grace: limits.shutdown_grace,
+            mcp_reload_pending: false,
+            mcp_tasks: Vec::new(),
         };
+        let mut actor = actor;
+        actor.auto_connect();
         let task = tokio::spawn(actor.run(urgent_rx, ordered_rx, forwarder));
         Ok(RuntimeHandle {
             urgent,
@@ -301,6 +309,8 @@ impl RuntimeHandle {
                 RuntimeCommand::Submit(_)
                 | RuntimeCommand::SelectModel(_)
                 | RuntimeCommand::ReloadConfig
+                | RuntimeCommand::ConnectMcp(_)
+                | RuntimeCommand::ReloadMcp
                 | RuntimeCommand::NewSession,
                 _,
             ) => &self.ordered,
@@ -418,6 +428,10 @@ struct Actor {
     next_turn: u64,
     next_call: Arc<AtomicU64>,
     grace: Duration,
+    /// ReloadMcp waits for a turn boundary.
+    mcp_reload_pending: bool,
+    /// Connect/disconnect work running beside the actor, aborted at shutdown.
+    mcp_tasks: Vec<JoinHandle<()>>,
 }
 
 /// Diagnostics (`Error`) are dropped once this many actor events await delivery.
@@ -533,6 +547,10 @@ impl Actor {
             }
         }
         self.host.builtin.drain(self.grace).await;
+        for task in self.mcp_tasks.drain(..) {
+            task.abort();
+        }
+        self.host.mcp.shutdown().await;
         // Queued actor events get one grace to reach a consumer that is still reading.
         let hub = self.hub.clone();
         let mut outbox = std::mem::take(&mut self.outbox);
@@ -606,8 +624,53 @@ impl Actor {
                     self.new_session().await;
                 }
             }
+            RuntimeCommand::ConnectMcp(server) => {
+                let mcp = self.host.mcp.clone();
+                let cancel = self.stop.child_token();
+                self.spawn_mcp(async move {
+                    let _ = mcp.connect(&server, cancel).await;
+                });
+            }
+            RuntimeCommand::DisconnectMcp(server) => {
+                let mcp = self.host.mcp.clone();
+                self.spawn_mcp(async move {
+                    let _ = mcp.disconnect(&server).await;
+                });
+            }
+            RuntimeCommand::ReloadMcp => {
+                if self.active.is_some() {
+                    self.mcp_reload_pending = true;
+                } else {
+                    self.reload_mcp();
+                }
+            }
             RuntimeCommand::Shutdown => {}
         }
+    }
+
+    /// Run MCP lifecycle work beside the actor so commands stay responsive.
+    fn spawn_mcp(&mut self, work: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.mcp_tasks.retain(|task| !task.is_finished());
+        self.mcp_tasks.push(tokio::spawn(work));
+    }
+
+    fn reload_mcp(&mut self) {
+        let mcp = self.host.mcp.clone();
+        let cancel = self.stop.child_token();
+        self.spawn_mcp(async move {
+            mcp.reload(&cancel).await;
+        });
+    }
+
+    fn auto_connect(&mut self) {
+        if !self.options.auto_connect_mcp {
+            return;
+        }
+        let mcp = self.host.mcp.clone();
+        let cancel = self.stop.child_token();
+        self.spawn_mcp(async move {
+            mcp.connect_enabled(&cancel).await;
+        });
     }
 
     fn apply_selection(&mut self, selection: ModelSelection) {
@@ -729,6 +792,8 @@ impl Actor {
             self.apply_selection(selection);
         } else if std::mem::take(&mut self.reload_pending) {
             self.reload().await;
+        } else if std::mem::take(&mut self.mcp_reload_pending) {
+            self.reload_mcp();
         } else if self.needs_new_session {
             self.drop_queue();
             self.boundary = false;
@@ -762,6 +827,8 @@ impl Actor {
         source: Arc<dyn ModelSource>,
     ) {
         self.host.builtin.drain(self.grace).await;
+        // The old gate's registrations die with it; its connections must not outlive it.
+        self.host.mcp.shutdown().await;
         if self
             .selected
             .as_ref()
@@ -772,6 +839,7 @@ impl Actor {
         self.config.snapshot = snapshot;
         self.host = Arc::new(host);
         self.source = source;
+        self.auto_connect();
     }
 
     /// Rebuild the gate from disk at a safe boundary.

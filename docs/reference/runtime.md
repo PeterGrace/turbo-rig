@@ -18,7 +18,14 @@
 | `ResolveApproval` | Resolves a pending approval through the broker. |
 | `ReloadConfig` | Reloads settings and rebuilds the gate at a turn boundary (`ConfigReloaded`). |
 | `NewSession` | Clears history and rebuilds the gate (`SessionReset`); refused while a turn runs. |
-| `Shutdown` | Stops the runtime. |
+| `ConnectMcp(server)` | Connects one enabled MCP server in the background (`McpStatus` events). Ordered lane. |
+| `DisconnectMcp(server)` | Disconnects one server and unregisters its tools. Urgent lane. |
+| `ReloadMcp` | Disconnects every server and reconnects the enabled ones, at a turn boundary. Ordered lane. |
+| `Shutdown` | Stops the runtime, including every MCP connection and child process. |
+
+## MCP
+
+Enabled servers connect in the background when the runtime starts and after each `ReloadConfig` or `NewSession` (`RuntimeOptions::auto_connect_mcp`). A connected server's tools are offered to the model for the next turn under their `mcp__<server>__<tool>` names and run through the same guarded executor as the built-in tools; see [MCP](mcp.md). `McpStatus { server, status }` reports each state change (`status()` stays authoritative if the queue was full).
 
 ## Turn events
 

@@ -1,0 +1,115 @@
+//! MCP over stdio: the test binary re-executes itself as the fake server.
+
+#[path = "support/mcp.rs"]
+mod support;
+
+use serde_json::json;
+use support::*;
+use turbo_rig_core::{approval::ToolOutcome, mcp::*};
+
+const SERVER: &[&[&str]] = &[&["read"], &["structured", "pid", "image"]];
+
+/// Not a test when run normally: it is the server process when started with the marker.
+#[tokio::test]
+async fn fake_stdio_server() {
+    stdio_server_main(SERVER).await;
+}
+
+fn entry() -> serde_json::Value {
+    stdio_entry("fake_stdio_server", &[])
+}
+
+#[tokio::test]
+async fn paginated_listing_and_structured_results() {
+    let mut rig = Rig::new(json!({"local": entry()}), fast());
+    rig.connect("local").await.unwrap();
+    assert_eq!(
+        rig.names(),
+        [
+            "mcp__local__image",
+            "mcp__local__pid",
+            "mcp__local__read",
+            "mcp__local__structured"
+        ]
+    );
+    let ToolOutcome::Success(value) = rig
+        .call("c1", "mcp__local__structured", json!({"value":"y"}))
+        .await
+    else {
+        panic!("expected success")
+    };
+    assert_eq!(value["structured_content"]["echo"], "y");
+    rig.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn stderr_is_diagnostics_not_protocol_and_is_bounded() {
+    let rig = Rig::new(json!({"local": entry()}), fast());
+    rig.connect("local").await.unwrap();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let lines = loop {
+        let lines = rig.manager.diagnostics(&Rig::id("local"));
+        if !lines.is_empty() {
+            break lines;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no diagnostics");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert!(lines.iter().any(|l| l.contains("booting")), "{lines:?}");
+    assert!(
+        lines.len() <= 32
+            && lines
+                .iter()
+                .all(|l| l.len() <= 512 && !l.contains('\u{1b}'))
+    );
+    rig.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_leaves_no_child_behind() {
+    let mut rig = Rig::new(json!({"local": entry()}), fast());
+    rig.connect("local").await.unwrap();
+    let ToolOutcome::Success(value) = rig.call("c1", "mcp__local__pid", json!({})).await else {
+        panic!("expected success")
+    };
+    let pid = value["content"][0]["text"].as_str().unwrap().to_owned();
+    assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+    rig.manager.shutdown().await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "child {pid} survived shutdown"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_missing_command_is_a_visible_launch_failure() {
+    let rig = Rig::new(
+        json!({"local": {"transport":"stdio","command":"/nonexistent/example-mcp-server"}}),
+        fast(),
+    );
+    assert!(rig.connect("local").await.is_err());
+    let status = rig.manager.status(&Rig::id("local")).unwrap();
+    assert_eq!(status.state, McpState::Failed);
+    assert_eq!(status.error.unwrap().kind(), McpErrorKind::Launch);
+}
+
+#[tokio::test]
+async fn a_child_that_is_not_an_mcp_server_times_out_visibly() {
+    let limits = turbo_rig_core::config::LimitsPatch {
+        mcp_request_seconds: Some(1),
+        shutdown_grace_seconds: Some(1),
+        ..Default::default()
+    };
+    let rig = Rig::new(
+        json!({"local": {"transport":"stdio","command":"sleep","args":["30"]}}),
+        limits,
+    );
+    assert!(rig.connect("local").await.is_err());
+    let status = rig.manager.status(&Rig::id("local")).unwrap();
+    assert_eq!(status.state, McpState::Failed);
+    assert_eq!(status.error.unwrap().kind(), McpErrorKind::Timeout);
+}
