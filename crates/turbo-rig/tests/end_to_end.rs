@@ -469,7 +469,11 @@ async fn complete_coding_mcp_oauth_resume_workflow() {
         )),
         "the unrelated source was asked and denied"
     );
-    assert_eq!(ollama.chats(AUTO).len(), 6, "only the two asked calls were evaluated");
+    assert_eq!(
+        ollama.chats(AUTO).len(),
+        6,
+        "only the two asked calls were evaluated"
+    );
 
     // ---- cancel while a remote write is in flight, then a cut-off turn ----
     ollama.script(
