@@ -36,6 +36,8 @@ struct FakePort {
     /// When set, ordered sends wait for a permit; `started` counts those that began.
     gate: Option<Arc<tokio::sync::Semaphore>>,
     started: Arc<std::sync::atomic::AtomicUsize>,
+    /// How often the loop asked for the runtime's settings.
+    settings_fetches: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl FakePort {
@@ -69,6 +71,11 @@ impl RuntimePort for FakePort {
             self.sent.lock().unwrap().push(command);
             Ok(())
         })
+    }
+    fn settings(&self) -> AppFuture<'_, turbo_rig_core::config::ConfigSnapshot> {
+        self.settings_fetches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Err(AppError::RuntimeUnavailable) })
     }
     fn proposal(&self, call: &CallId) -> AppFuture<'_, Option<ToolProposal>> {
         let call = call.clone();
@@ -119,6 +126,38 @@ async fn until<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// An always-allow decision saves a permission file outside the dialogs and is announced by
+/// `ApprovalMode`; the loop must then fetch the runtime's settings so the Permissions dialog
+/// shows the new grant and the current generation instead of refusing every change as stale.
+#[tokio::test]
+async fn an_approval_mode_announcement_refreshes_the_settings_snapshot() {
+    let (app, _) = app();
+    let port = FakePort::default();
+    let (_input_tx, input_rx) = input();
+    let (events_tx, events_rx) = mpsc::channel(8);
+    let mut term = terminal();
+    let task = tokio::spawn({
+        let port = port.clone();
+        async move { run_loop(&mut term, input_rx, app, port, events_rx).await }
+    });
+    events_tx
+        .send(RuntimeEvent::ApprovalMode {
+            mode: turbo_rig_core::config::ApprovalMode::Ask,
+            dangerous: false,
+        })
+        .await
+        .unwrap();
+    until("a settings fetch", || {
+        (port
+            .settings_fetches
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0)
+        .then_some(())
+    })
+    .await;
+    task.abort();
 }
 
 #[tokio::test]
