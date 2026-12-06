@@ -18,7 +18,7 @@ older run.
 
 ## Measured head and commands
 
-Measured head: `590e7489ab5f0453b5e7d56e73d885e738e61f6d` (branch `feat-issue-16-release-acceptance`,
+Measured head: `886898cb7e47fede8e52de4af75cdd4e64b7b7c5` (branch `feat-issue-16-release-acceptance`,
 based on the first-release milestone branch at `b9381b2`). The commit that adds this file changes
 documentation only; the full gate was run again on it and its result is in the pull request.
 
@@ -41,9 +41,9 @@ tools/agentic/gate.sh gate     # just gate = fmt, lint, test, doc, deny, build-r
 Test counts (from the gate log): 70 test binaries and doc-test runs, **557 passed, 0 failed, 0
 ignored**: 542 in a narrow run on the unchanged base plus the 15 this task added (table below). Wall time for the whole gate: 152 s on a warm build
 cache (about 33 s of test execution; the rest is compilation, rustdoc, deny and the release build).
-The checks above ran once on this head with no retries, no failures and no flaky test. An earlier
+The gate was run on this head (36 s, exit 0, same counts: the review round extended one test and added none). The checks above ran with no retries, no failures and no flaky test. An earlier
 gate run on the tree before this head failed the lint step (duplicate `dead_code` allows on shared
-test-support modules); that was fixed in the measured head and was not a flake.
+test-support modules); that was fixed and was not a flake. A later `fmt` check failed once on unformatted new test code and was fixed by `cargo fmt`; also not a flake.
 
 | New test file | Tests | Time |
 | --- | --- | --- |
