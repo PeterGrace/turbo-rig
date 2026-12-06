@@ -41,6 +41,12 @@ use crate::{
 /// connection error and the user pastes the address it was sent to.
 pub const DEFAULT_REDIRECT_URI: &str = "http://127.0.0.1:47683/callback";
 
+/// A pending sign-in's server settings changed under it.
+const CONFIG_CHANGED: OAuthError = OAuthError::new(
+    K::Cancelled,
+    "the server's sign-in settings changed; start sign-in again",
+);
+
 /// Bounds and timings. Tests shorten them; the defaults suit interactive use.
 #[derive(Clone, Debug)]
 pub struct OAuthOptions {
@@ -129,6 +135,8 @@ struct OAuthServer {
 
 struct Flow {
     server: ServerId,
+    /// The credentials the session saves into, for the binding the flow began under.
+    store: Arc<BoundStore>,
     session: AuthorizationSession,
     redirect: Url,
     state: SecretString,
@@ -143,6 +151,8 @@ struct Inner {
     servers: Mutex<BTreeMap<ServerId, Arc<OAuthServer>>>,
     flows: Mutex<BTreeMap<FlowId, Flow>>,
     providers: Mutex<BTreeMap<ServerId, (String, Arc<TokenProvider>)>>,
+    /// Servers whose pending sign-in a configuration change dropped, not yet announced.
+    cancelled: Mutex<Vec<ServerId>>,
     counter: std::sync::atomic::AtomicU64,
 }
 
@@ -252,6 +262,7 @@ impl OAuthService {
                 servers: Mutex::new(BTreeMap::new()),
                 flows: Mutex::new(BTreeMap::new()),
                 providers: Mutex::new(BTreeMap::new()),
+                cancelled: Mutex::new(Vec::new()),
                 counter: std::sync::atomic::AtomicU64::new(1),
             }),
         }
@@ -270,7 +281,8 @@ impl OAuthService {
     }
 
     /// Replace the known servers from a configuration snapshot: those with `auth = "oauth"`.
-    /// Pending sign-ins for servers that changed or went away are dropped.
+    /// Pending sign-ins whose binding (resource, client, redirect, scopes) changed or whose
+    /// server went away are dropped; [`Self::take_cancelled_sign_ins`] names them.
     pub fn configure(&self, snapshot: &ConfigSnapshot) {
         let mut table = BTreeMap::new();
         for (id, entry) in &snapshot.settings.servers {
@@ -312,10 +324,38 @@ impl OAuthService {
             .iter()
             .map(|(id, s)| (id.clone(), s.binding.key()))
             .collect();
-        *lock(&self.inner.servers) = table;
+        let mut servers = lock(&self.inner.servers);
+        *servers = table;
         lock(&self.inner.providers).retain(|id, (key, _)| keys.get(id) == Some(key));
-        let servers = lock(&self.inner.servers);
-        lock(&self.inner.flows).retain(|_, flow| servers.contains_key(&flow.server));
+        let mut dropped = Vec::new();
+        lock(&self.inner.flows).retain(|_, flow| {
+            let keep = keys.get(&flow.server).map(String::as_str) == Some(flow.store.key());
+            if !keep {
+                dropped.push(flow.server.clone());
+            }
+            keep
+        });
+        drop(servers);
+        let mut cancelled = lock(&self.inner.cancelled);
+        for server in dropped {
+            if !cancelled.contains(&server) {
+                cancelled.push(server);
+            }
+        }
+    }
+
+    /// Servers whose pending sign-in a configuration change cancelled since the last call, so
+    /// the user can be told to start again.
+    #[must_use]
+    pub fn take_cancelled_sign_ins(&self) -> Vec<ServerId> {
+        std::mem::take(&mut *lock(&self.inner.cancelled))
+    }
+
+    /// Whether `store` is still the credential binding configured for `server`.
+    fn binding_current(&self, server: &ServerId, store: &BoundStore) -> bool {
+        lock(&self.inner.servers)
+            .get(server)
+            .is_some_and(|s| s.binding.key() == store.key())
     }
 
     fn server(&self, id: &ServerId) -> Result<Arc<OAuthServer>, OAuthError> {
@@ -434,7 +474,7 @@ impl OAuthService {
         let mut manager = AuthorizationManager::new(server.resource.clone())
             .await
             .map_err(|e| classify(&e))?;
-        manager.set_credential_store(SdkStore(store));
+        manager.set_credential_store(SdkStore::new(store.clone()));
         manager.set_state_store(ExpiringStateStore::new(self.inner.options.flow_ttl));
         // `set_allow_missing_issuer` stays off: a missing issuer is refused, not tolerated.
         let resolution = tokio::time::timeout(request_bound, manager.resolve_metadata())
@@ -503,6 +543,14 @@ impl OAuthService {
 
         let options = &self.inner.options;
         let flow_id = self.new_flow_id();
+        // Same order as `configure`: servers, then flows. A reload during discovery wins.
+        let servers = lock(&self.inner.servers);
+        if servers
+            .get(id)
+            .is_none_or(|s| s.binding.key() != store.key())
+        {
+            return Err(CONFIG_CHANGED);
+        }
         let mut flows = lock(&self.inner.flows);
         let now = Instant::now();
         flows.retain(|_, f| f.expires > now && &f.server != id);
@@ -514,6 +562,7 @@ impl OAuthService {
             flow_id.clone(),
             Flow {
                 server: id.clone(),
+                store,
                 session,
                 redirect: server.redirect.clone(),
                 state: SecretString::from(state),
@@ -554,6 +603,10 @@ impl OAuthService {
         if flow.expires <= Instant::now() {
             return Err(err(K::Expired, "that sign-in expired; start it again"));
         }
+        // Fail closed: never exchange for a binding that is no longer configured.
+        if !self.binding_current(&flow.server, &flow.store) {
+            return Err(CONFIG_CHANGED);
+        }
         let callback =
             match callback::validate(pasted.expose(), &flow.redirect, flow.state.expose_secret()) {
                 Ok(callback) => callback,
@@ -582,6 +635,12 @@ impl OAuthService {
             .await
             .map_err(|_| err(K::Timeout, "the token request did not finish in time"))?;
         match outcome {
+            Ok(_) if !self.binding_current(&flow.server, &flow.store) => {
+                // Reconfigured during the exchange: the tokens went to the old binding, which
+                // nothing will read; remove them rather than leave them stored.
+                let _ = flow.store.erase().await;
+                Err(CONFIG_CHANGED)
+            }
             Ok(_) => {
                 let server = flow.server.clone();
                 if let Some(provider) = self.provider(&server) {
@@ -604,26 +663,41 @@ impl OAuthService {
         }
     }
 
-    /// Sign out: clear the stored credentials and any pending sign-in. The caller disconnects
-    /// the server (the runtime does both in the server's lane).
+    /// Sign out: start a new sign-out generation for the binding, clear the stored credentials
+    /// and any pending sign-in. The caller disconnects the server (the runtime does both in the
+    /// server's lane).
+    ///
+    /// A refresh pins the generation it began under and never saves once it has moved, and a
+    /// copy saved under an older generation is never read. So no refresh that started before
+    /// the sign-out can make the credential usable again, whether or not the refresh lock was
+    /// free.
     ///
     /// # Errors
-    /// The OS credential store could not be reached, so a persistent copy may remain; the
-    /// in-memory copy is cleared regardless.
+    /// The OS credential store could not be reached, so a persistent copy may remain (the
+    /// in-memory copy is cleared regardless). Or another process held the refresh lock past
+    /// `lock_bound`: the sign-out took effect, but that refresh may still leave an unusable
+    /// copy in the store, which a second sign-out removes.
     pub fn logout(&self, server: &ServerId) -> AppFuture<'_, ()> {
         let id = server.clone();
         Box::pin(async move {
             let config = self.server(&id).map_err(AppError::OAuth)?;
             lock(&self.inner.flows).retain(|_, f| f.server != id);
             let store = self.store_for(&config);
-            // Hold the cross-process refresh lock, so a refresh already in flight (here or in
-            // another process) finishes and saves before the erase, never after it. If the lock
-            // cannot be had in time the erase still runs: sign-out must not be blockable.
-            let _lock = store.lock().await.ok();
+            // Held until the end when it can be had: no refresh is then in flight anywhere.
+            // Bounded: sign-out still runs without it, and says so.
+            let held = store.lock().await;
             if let Some(provider) = self.provider(&id) {
                 provider.forget().await;
             }
-            store.erase().await.map_err(AppError::OAuth)
+            store.sign_out().await.map_err(AppError::OAuth)?;
+            match held {
+                Ok(_guard) => Ok(()),
+                Err(error) => Err(AppError::OAuth(err(
+                    error.kind(),
+                    "signed out, but another turbo-rig process was refreshing this sign-in; \
+                     its leftover copy cannot be used: sign out again to remove it",
+                ))),
+            }
         })
     }
 

@@ -821,6 +821,27 @@ impl Actor {
         });
     }
 
+    /// Tell the sign-in dialog when a configuration change cancelled its pending sign-in.
+    fn announce_cancelled_sign_ins(&self) {
+        let Some(oauth) = self.host.oauth.clone() else {
+            return;
+        };
+        let cancelled = oauth.take_cancelled_sign_ins();
+        if cancelled.is_empty() {
+            return;
+        }
+        let auth = self.auth.clone();
+        tokio::spawn(async move {
+            for server in cancelled {
+                let error = crate::auth::OAuthError::new(
+                    crate::auth::OAuthErrorKind::Cancelled,
+                    "the server's sign-in settings changed; start sign-in again",
+                );
+                send_auth(&auth, crate::auth::AuthEvent::Failed { server, error }).await;
+            }
+        });
+    }
+
     /// Tell the auth channel which servers can sign in or out and their stored state.
     fn announce_oauth(&self) {
         let Some(oauth) = self.host.oauth.clone() else {
@@ -1082,7 +1103,9 @@ impl Actor {
 
     /// Rebuild the gate from disk at a safe boundary.
     async fn reload(&mut self, seq: u64) {
-        match self.fresh_host() {
+        let fresh = self.fresh_host();
+        self.announce_cancelled_sign_ins();
+        match fresh {
             Ok((snapshot, host, source)) => {
                 let generation = snapshot.generation;
                 self.install(seq, snapshot, host, source).await;
@@ -1096,7 +1119,9 @@ impl Actor {
 
     async fn new_session(&mut self, seq: u64) {
         // A new broker resets call-ID replay protection; runtime call IDs stay unique anyway.
-        match self.fresh_host() {
+        let fresh = self.fresh_host();
+        self.announce_cancelled_sign_ins();
+        match fresh {
             Ok((snapshot, host, source)) => {
                 self.install(seq, snapshot, host, source).await;
                 self.history.clear();

@@ -47,6 +47,8 @@ pub struct Cfg {
     pub verifiers: Vec<String>,
     pub token_resources: Vec<String>,
     pub hold_refresh: bool,
+    /// Hold each code exchange until `exchange_release` is notified.
+    pub hold_exchange: bool,
 }
 
 pub struct State_ {
@@ -61,6 +63,8 @@ pub struct State_ {
     pub authorized_mcp: AtomicUsize,
     pub rejected_mcp: AtomicUsize,
     pub refresh_release: Notify,
+    pub exchange_entered: AtomicUsize,
+    pub exchange_release: Notify,
 }
 
 pub struct FakeOAuth {
@@ -168,6 +172,13 @@ async fn token(st: &Arc<State_>, form: &HashMap<String, String>) -> Response {
     let invalid = |error: &str| json_response(StatusCode::BAD_REQUEST, &json!({"error": error}));
     match form.get("grant_type").map(String::as_str) {
         Some("authorization_code") => {
+            st.exchange_entered.fetch_add(1, Ordering::SeqCst);
+            let hold = st.cfg.lock().unwrap().hold_exchange;
+            if hold {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(10), st.exchange_release.notified())
+                        .await;
+            }
             let mut c = st.cfg.lock().unwrap();
             // The code works once; the PKCE verifier must match the consent URL's challenge.
             let code_ok = c.code.as_deref() == form.get("code").map(String::as_str);
@@ -255,6 +266,7 @@ impl FakeOAuth {
             verifiers: Vec::new(),
             token_resources: Vec::new(),
             hold_refresh: false,
+            hold_exchange: false,
         };
         tweak(&mut cfg);
         let state = Arc::new(State_ {
@@ -269,6 +281,8 @@ impl FakeOAuth {
             authorized_mcp: AtomicUsize::new(0),
             rejected_mcp: AtomicUsize::new(0),
             refresh_release: Notify::new(),
+            exchange_entered: AtomicUsize::new(0),
+            exchange_release: Notify::new(),
         });
         let stop = CancellationToken::new();
         let mcp = Fake::new(&[&["read", "write"]]);
@@ -516,4 +530,25 @@ impl SecretBackend for BrokenBackend {
     fn delete(&self, _: &str) -> Result<(), BackendUnavailable> {
         Err(BackendUnavailable)
     }
+}
+
+/// Wait, bounded, until `counter` is non-zero (a gated request has reached the fake).
+pub async fn entered(counter: &AtomicUsize, what: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while counter.load(Ordering::SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what} never started"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+/// The credential entries in `backend`, excluding sign-out generation markers.
+pub fn credential_keys(backend: &MemoryBackend) -> Vec<String> {
+    backend
+        .keys()
+        .into_iter()
+        .filter(|k| !k.ends_with("-signed-out"))
+        .collect()
 }

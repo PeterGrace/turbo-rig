@@ -458,3 +458,76 @@ async fn a_configured_https_redirect_is_accepted_and_matched_exactly() {
         .await
         .unwrap();
 }
+
+/// The same server name with one binding field changed (here, the scopes).
+fn rescoped(env: &Env) -> mcp_support::Rig {
+    mcp_support::Rig::new(
+        json!({SERVER: entry(&env.fake.mcp_url, json!({"scopes": ["write"]}))}),
+        mcp_support::fast(),
+    )
+}
+
+/// Red without binding-checked flows: a reload that changes the binding under the same name
+/// cancels the pending sign-in visibly, and its paste can no longer exchange or sign in.
+#[tokio::test]
+async fn a_settings_change_cancels_a_pending_sign_in() {
+    let env = Env::new().await;
+    let (pending, _, back) = env.begin().await;
+    let changed = rescoped(&env);
+    env.service.configure(&changed.snapshot);
+    assert_eq!(env.service.take_cancelled_sign_ins(), vec![id()]);
+    assert!(
+        env.service.take_cancelled_sign_ins().is_empty(),
+        "announced once"
+    );
+
+    let e = env
+        .service
+        .complete(&pending.id, paste(&back))
+        .await
+        .unwrap_err();
+    assert_eq!(kind_of(&e), K::UnknownFlow, "{e:?}");
+    assert_eq!(env.fake.exchanges(), 0, "the old flow must not exchange");
+    assert!(credential_keys(&env.backend).is_empty());
+    assert!(!env.service.is_signed_in(&id()).await.unwrap());
+}
+
+/// An unchanged reload keeps the pending sign-in.
+#[tokio::test]
+async fn an_unchanged_reload_keeps_a_pending_sign_in() {
+    let env = Env::new().await;
+    let (pending, _, back) = env.begin().await;
+    env.service.configure(&env.rig.snapshot);
+    assert!(env.service.take_cancelled_sign_ins().is_empty());
+    env.service
+        .complete(&pending.id, paste(&back))
+        .await
+        .unwrap();
+    assert!(env.service.is_signed_in(&id()).await.unwrap());
+}
+
+/// Red without the recheck after the exchange: the binding changes while the code exchange is
+/// held at the issuer. Completion fails closed and leaves no credential for either binding.
+#[tokio::test]
+async fn a_settings_change_during_the_exchange_fails_closed() {
+    let env = Env::new().await;
+    let (pending, _, back) = env.begin().await;
+    env.fake.cfg().hold_exchange = true;
+    let svc = env.service.clone();
+    let flow = pending.id.clone();
+    let complete = tokio::spawn(async move { svc.complete(&flow, paste(&back)).await });
+    entered(&env.fake.state.exchange_entered, "the exchange").await;
+
+    let changed = rescoped(&env);
+    env.service.configure(&changed.snapshot);
+    env.fake.state.exchange_release.notify_one();
+
+    let e = complete.await.unwrap().unwrap_err();
+    assert_eq!(kind_of(&e), K::Cancelled, "{e:?}");
+    assert_eq!(env.fake.exchanges(), 1);
+    assert!(
+        credential_keys(&env.backend).is_empty(),
+        "tokens for the old binding were left stored"
+    );
+    assert!(!env.service.is_signed_in(&id()).await.unwrap());
+}

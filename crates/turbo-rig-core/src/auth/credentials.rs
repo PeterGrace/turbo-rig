@@ -301,7 +301,12 @@ impl CredentialVault {
         }
     }
 
-    pub(crate) async fn save(&self, key: &str, value: SecretString) {
+    /// Store `value`. `Err` means only this process's session copy holds it.
+    pub(crate) async fn save(
+        &self,
+        key: &str,
+        value: SecretString,
+    ) -> Result<(), BackendUnavailable> {
         let epoch = self.bump(key);
         let (owned, stored) = (key.to_owned(), value.clone());
         match self
@@ -310,6 +315,7 @@ impl CredentialVault {
         {
             Ok(()) => {
                 self.session().remove(key);
+                Ok(())
             }
             Err(BackendUnavailable) => {
                 self.flag_fallback();
@@ -317,6 +323,7 @@ impl CredentialVault {
                 // outranks it on load, and a queued write that has not started is cancelled.
                 self.bump(key);
                 self.session().insert(key.to_owned(), value);
+                Err(BackendUnavailable)
             }
         }
     }
@@ -389,7 +396,29 @@ struct Envelope {
     version: u8,
     /// The binding key the tokens belong to; a blob found under another key is not used.
     binding: String,
+    /// The binding's sign-out generation when the tokens were saved. A blob from an earlier
+    /// generation was saved by a refresh that a sign-out overtook, and is not used.
+    #[serde(default)]
+    generation: String,
     credentials: StoredCredentials,
+}
+
+/// A fresh sign-out generation: only has to differ from every earlier one.
+fn new_generation() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let random = std::hash::RandomState::new();
+    let mut parts = [0u64; 2];
+    for (i, part) in parts.iter_mut().enumerate() {
+        let mut hasher = random.build_hasher();
+        hasher.write_u128(nanos);
+        hasher.write_u32(std::process::id());
+        hasher.write_usize(i);
+        *part = hasher.finish();
+    }
+    format!("{:016x}{:016x}", parts[0], parts[1])
 }
 
 /// The credentials of one binding, as the SDK and the token provider use them.
@@ -415,23 +444,79 @@ impl BoundStore {
         })
     }
 
-    /// The latest stored credentials. A blob that is unreadable or labelled for another binding
-    /// counts as absent.
+    /// The binding key this store reads and writes.
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn generation_key(&self) -> String {
+        format!("{}-signed-out", self.key)
+    }
+
+    /// The binding's current sign-out generation; empty when it was never signed out.
+    pub(crate) async fn generation(&self) -> String {
+        self.vault
+            .load(&self.generation_key())
+            .await
+            .map(|g| g.expose_secret().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// The latest stored credentials. A blob that is unreadable, labelled for another binding,
+    /// or saved before the latest sign-out counts as absent.
     pub(crate) async fn read(&self) -> Option<StoredCredentials> {
         let raw = self.vault.load(&self.key).await?;
         let envelope: Envelope = serde_json::from_str(raw.expose_secret()).ok()?;
-        (envelope.version == 1 && envelope.binding == self.key).then_some(envelope.credentials)
+        if envelope.version != 1 || envelope.binding != self.key {
+            return None;
+        }
+        (envelope.generation == self.generation().await).then_some(envelope.credentials)
     }
 
-    pub(crate) async fn write(&self, credentials: StoredCredentials) -> Result<(), OAuthError> {
+    /// Save `credentials` at the current generation. With `pinned` (a refresh), refuse when a
+    /// sign-out has moved the generation since the refresh began.
+    pub(crate) async fn write(
+        &self,
+        credentials: StoredCredentials,
+        pinned: Option<&str>,
+    ) -> Result<(), OAuthError> {
+        let generation = self.generation().await;
+        if pinned.is_some_and(|p| p != generation) {
+            return Err(OAuthError::new(
+                OAuthErrorKind::Store,
+                "the sign-in was removed while it was being refreshed",
+            ));
+        }
         let text = serde_json::to_string(&Envelope {
             version: 1,
             binding: self.key.clone(),
+            generation,
             credentials,
         })
         .map_err(|_| OAuthError::new(OAuthErrorKind::Store, "credentials could not be encoded"))?;
-        self.vault.save(&self.key, SecretString::from(text)).await;
+        // A failed OS write is kept in the session and announced; the save itself stands.
+        let _ = self.vault.save(&self.key, SecretString::from(text)).await;
         Ok(())
+    }
+
+    /// Sign out: start a new generation durably, so any copy a refresh saves later is never
+    /// used, then remove the credentials.
+    ///
+    /// # Errors
+    /// The OS store could not record the new generation or remove the credentials.
+    pub(crate) async fn sign_out(&self) -> Result<(), OAuthError> {
+        let recorded = self
+            .vault
+            .save(&self.generation_key(), SecretString::from(new_generation()))
+            .await;
+        let erased = self.erase().await;
+        recorded.map_err(|_| {
+            OAuthError::new(
+                OAuthErrorKind::Store,
+                "the OS credential store could not be reached; stored sign-in may remain",
+            )
+        })?;
+        erased
     }
 
     pub(crate) async fn erase(&self) -> Result<(), OAuthError> {
@@ -454,7 +539,31 @@ impl BoundStore {
 /// The SDK's own refresh guard is not used: [`super::tokens::TokenProvider`] holds the
 /// cross-process lock itself, rereads under it and only then lets the SDK refresh, so a second
 /// process finds the first one's rotated tokens instead of refreshing again.
-pub(crate) struct SdkStore(pub(crate) Arc<BoundStore>);
+///
+/// A refresh pins the sign-out generation it started under; its save is refused once a
+/// sign-out has moved it.
+pub(crate) struct SdkStore {
+    store: Arc<BoundStore>,
+    pinned: Option<String>,
+}
+
+impl SdkStore {
+    /// For a sign-in: saves at the current generation.
+    pub(crate) fn new(store: Arc<BoundStore>) -> Self {
+        Self {
+            store,
+            pinned: None,
+        }
+    }
+
+    /// For a refresh that began at `generation`.
+    pub(crate) fn pinned(store: Arc<BoundStore>, generation: String) -> Self {
+        Self {
+            store,
+            pinned: Some(generation),
+        }
+    }
+}
 
 fn store_error() -> AuthError {
     AuthError::CredentialStoreError("credential store unavailable".into())
@@ -463,12 +572,15 @@ fn store_error() -> AuthError {
 #[async_trait::async_trait]
 impl CredentialStore for SdkStore {
     async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
-        Ok(self.0.read().await)
+        Ok(self.store.read().await)
     }
     async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
-        self.0.write(credentials).await.map_err(|_| store_error())
+        self.store
+            .write(credentials, self.pinned.as_deref())
+            .await
+            .map_err(|_| store_error())
     }
     async fn clear(&self) -> Result<(), AuthError> {
-        self.0.erase().await.map_err(|_| store_error())
+        self.store.erase().await.map_err(|_| store_error())
     }
 }

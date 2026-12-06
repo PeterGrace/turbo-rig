@@ -174,11 +174,14 @@ impl TokenProvider {
         // Rebuilt from the store on every refresh, inside the cross-process lock: another process
         // may have rotated the refresh token since this one last looked.
         state.manager = None;
+        // Pinned before the stored tokens are read: a sign-out from here on moves it, and the
+        // refreshed tokens are then never saved.
+        let generation = self.store.generation().await;
         {
             let mut manager = AuthorizationManager::new(self.resource.clone())
                 .await
                 .map_err(|_| TokenFailure::Unavailable)?;
-            manager.set_credential_store(SdkStore(self.store.clone()));
+            manager.set_credential_store(SdkStore::pinned(self.store.clone(), generation.clone()));
             match manager.initialize_from_store().await {
                 Ok(true) => state.manager = Some(manager),
                 // The stored tokens were for another issuer (the SDK cleared them) or are gone.
@@ -190,6 +193,11 @@ impl TokenProvider {
             return Err(TokenFailure::Unavailable);
         };
         match manager.refresh_token().await {
+            Ok(_) if self.store.generation().await != generation => {
+                // A sign-out overtook the refresh after its save: its copy is never read.
+                state.manager = None;
+                Err(TokenFailure::SignInRequired)
+            }
             Ok(response) => {
                 let token = SecretString::from(response.access_token().secret().clone());
                 if let Some(stored) = self.store.read().await
@@ -205,6 +213,11 @@ impl TokenProvider {
             Err(AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_)) => {
                 // The refresh token is dead; keeping it would only repeat the failure.
                 let _ = self.store.erase().await;
+                state.manager = None;
+                Err(TokenFailure::SignInRequired)
+            }
+            Err(_) if self.store.generation().await != generation => {
+                // Signed out while refreshing: the new tokens were not saved and are not used.
                 state.manager = None;
                 Err(TokenFailure::SignInRequired)
             }

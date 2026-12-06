@@ -220,3 +220,70 @@ async fn startup_reports_which_servers_hold_credentials() {
         }
     ));
 }
+
+/// Red without the announcement: a reload that changes the server's binding tells the sign-in
+/// dialog its pending sign-in was cancelled, and the old paste is refused.
+#[tokio::test]
+async fn a_reload_that_changes_the_binding_cancels_the_sign_in_visibly() {
+    let fake = FakeOAuth::start_with(|c| c.expires_in = 3600).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let svc = service(
+        Arc::new(MemoryBackend::new()),
+        tmp.path().join("locks"),
+        options(),
+    );
+    let provider = FakeService::scripted([]);
+    let mut setup = Setup::new(&provider);
+    setup.mcp = Some(json!({"mcpServers": {SERVER: entry(&fake.mcp_url, json!({}))}}).to_string());
+    setup.oauth = Some(svc);
+    let mut h = Harness::start(setup);
+    let mut auth = h.handle.take_auth_events().expect("auth channel");
+    assert!(matches!(
+        next(&mut auth).await,
+        AuthEvent::Capability { .. }
+    ));
+    h.send(RuntimeCommand::BeginSignIn(id())).await;
+    let AuthEvent::SignInReady { pending, .. } = next(&mut auth).await else {
+        panic!("expected a consent URL")
+    };
+    let url = pending.authorization_url.expose().to_owned();
+    let code = fake.arm(&url);
+    let back = redirect_back(&url, &code, Some(&fake.origin));
+
+    std::fs::write(
+        h.dir.path().join("global/mcp.json"),
+        json!({"mcpServers": {SERVER: entry(&fake.mcp_url, json!({"scopes": ["write"]}))}})
+            .to_string(),
+    )
+    .unwrap();
+    h.send(RuntimeCommand::ReloadConfig).await;
+    h.until(|e| matches!(e, RuntimeEvent::ConfigReloaded { .. }))
+        .await;
+    let cancelled = loop {
+        match next(&mut auth).await {
+            AuthEvent::Failed { server, error } => break (server, error),
+            AuthEvent::Capability { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert_eq!(cancelled.0, id());
+    assert_eq!(
+        cancelled.1.kind(),
+        turbo_rig_core::auth::OAuthErrorKind::Cancelled
+    );
+
+    h.send(RuntimeCommand::CompleteSignIn {
+        server: id(),
+        flow: pending.id.clone(),
+        callback: SensitiveUrl::new(&back),
+    })
+    .await;
+    let AuthEvent::Failed { error, .. } = next(&mut auth).await else {
+        panic!("the stale paste must fail")
+    };
+    assert_eq!(
+        error.kind(),
+        turbo_rig_core::auth::OAuthErrorKind::UnknownFlow
+    );
+    assert_eq!(fake.exchanges(), 0);
+}
