@@ -6,7 +6,7 @@ Conversations are saved after each turn so a restart can resume the context. Res
 
 Files live under `$XDG_STATE_HOME/turbo-rig/` (default `~/.local/state/turbo-rig/`), in `projects/<project id>/<session>.session`, one directory per canonical project. Directories are 0700 and files 0600, owned by the current user. A file that is group or world accessible, owned by someone else, a symlink, a FIFO, or has more than one hard link is refused (`Insecure`), as is a directory with loose permissions. If the state directory, after resolving symlinks (through its longest existing ancestor), would be inside the project, persistence is switched off, and the store re-checks before every operation so a link made later is refused too (a repository must never hold conversations).
 
-A file is a one-line header (magic, schema version, project, session, payload length and SHA-256) followed by a JSON payload: normalized history (user text, assistant text, tool calls, tool results with their status), the transcript events shown to the user, the selected model, a save sequence number and per-turn markers (`Completed`, `Interrupted`). Unknown fields are rejected, so approvals, grants, tokens or any other payload cannot ride along.
+A file is a one-line header (magic, schema version, project, session, payload length and SHA-256) followed by a JSON payload: normalized history (user text, assistant text, tool calls, tool results with their status), the transcript events shown to the user, the selected model, a save sequence number and per-turn markers (`Completed`, `Interrupted`, `UnsupportedContent`). Unknown fields are rejected, so approvals, grants, tokens or any other payload cannot ride along.
 
 The digest detects damage and partial writes. It is not authentication: someone who can write the file can recompute it. What protects a resume from a hand-edited file is structural validation (every result has a call, ids match the header, sizes are bounded) and that approvals never come from a session file.
 
@@ -30,6 +30,7 @@ Resume is explicit: `turbo-rig --resume <id>` or Session > Resume in the menu. `
 - Approvals come from configuration and policy as in a fresh start; a call that was approved before is asked again.
 - If the restored history no longer fits the model window it is refused (`ExceedsWindow`), never truncated.
 - Call ids continue after the highest saved number, so a new call never reuses a saved identity.
+- A session with an `UnsupportedContent` turn (the model produced content history cannot represent) resumes still needing a new session: `NewSessionRequired` follows `SessionResumed`, and a submission gets `NewSessionRequired` again with no model call until Session > New session. A build without this marker reads such a file as `Corrupt`, so it is refused rather than made continuable.
 
 ## Retention and deletion
 

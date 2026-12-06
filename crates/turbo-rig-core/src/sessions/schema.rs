@@ -33,6 +33,9 @@ pub enum TurnState {
     Completed,
     /// The turn was cancelled, failed, ran out of room, or was cut off before it finished.
     Interrupted,
+    /// The model produced content history cannot represent. The session cannot continue;
+    /// resume restores that, so only an explicit new session takes further submissions.
+    UnsupportedContent,
 }
 
 /// One turn's marker.

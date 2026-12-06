@@ -771,3 +771,34 @@ async fn a_refused_resume_publishes_nothing_from_the_candidate_host() {
         h2.trace
     );
 }
+
+#[tokio::test]
+async fn unsupported_history_still_requires_a_new_session_after_resume() {
+    let (_state, store) = state();
+    let first = FakeService::scripted([Step::image()]);
+    let mut h1 = start(&first, &store, None);
+    let session = active(&mut h1).await;
+    h1.submit("show").await;
+    h1.until(|e| matches!(e, RuntimeEvent::NewSessionRequired))
+        .await;
+    h1.handle.shutdown().await.unwrap();
+
+    let second = FakeService::scripted([Step::text("must not run"), Step::text("fresh")]);
+    let mut h2 = start(&second, &store, Some(&h1));
+    assert!(matches!(
+        resume(&mut h2, &session).await,
+        RuntimeEvent::SessionResumed { .. }
+    ));
+    h2.until(|e| matches!(e, RuntimeEvent::NewSessionRequired))
+        .await;
+    h2.submit("again").await;
+    h2.until(|e| matches!(e, RuntimeEvent::NewSessionRequired))
+        .await;
+    assert_eq!(second.request_count(), 0, "no model call after resume");
+    // An explicit new session clears the requirement.
+    h2.send(RuntimeCommand::NewSession).await;
+    h2.until(|e| matches!(e, RuntimeEvent::SessionReset)).await;
+    h2.submit("go").await;
+    finish_turn(&mut h2).await;
+    assert_eq!(second.request_count(), 1);
+}

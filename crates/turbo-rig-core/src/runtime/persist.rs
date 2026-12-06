@@ -100,10 +100,10 @@ impl Persist {
         self.events.extend(events_from_records(records));
         self.turns.push(TurnMarker {
             turn,
-            state: if outcome == TurnOutcome::Completed {
-                TurnState::Completed
-            } else {
-                TurnState::Interrupted
+            state: match outcome {
+                TurnOutcome::Completed => TurnState::Completed,
+                TurnOutcome::UnsupportedContent => TurnState::UnsupportedContent,
+                _ => TurnState::Interrupted,
             },
         });
     }

@@ -1264,7 +1264,12 @@ impl Actor {
         }
         self.install(seq, snapshot, host, source).await;
         self.queue.clear();
-        self.needs_new_session = false;
+        // Unsupported history stays unsupported: continuing still needs a new session.
+        self.needs_new_session = loaded
+            .snapshot
+            .turns
+            .iter()
+            .any(|t| t.state == crate::sessions::TurnState::UnsupportedContent);
         let last_turn = loaded
             .snapshot
             .turns
@@ -1300,6 +1305,9 @@ impl Actor {
             uncertain_calls: repaired.uncertain,
             interrupted_turn: repaired.interrupted,
         });
+        if self.needs_new_session {
+            self.emit(RuntimeEvent::NewSessionRequired);
+        }
         self.announce_list().await;
     }
 
