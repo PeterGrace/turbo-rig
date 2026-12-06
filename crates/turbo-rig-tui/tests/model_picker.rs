@@ -213,3 +213,34 @@ fn the_picker_ignores_input_while_hidden_below_the_minimum_size() {
         "typing while hidden changed the filter:\n{s}"
     );
 }
+
+#[test]
+fn a_configured_model_the_provider_says_cannot_complete_is_not_offered() {
+    let mut app = app2();
+    open(&mut app);
+    // `beta` is configured for `local` and listed by it as unable to complete.
+    app.update(inventory(
+        "local",
+        vec![
+            entry("alpha", Capability::Supported),
+            ModelEntry {
+                id: "beta".into(),
+                completion: Capability::Unsupported,
+                tools: Capability::Supported,
+            },
+        ],
+        InventoryOrigin::Live,
+        InventoryStatus::Ready,
+    ))
+    .unwrap();
+    let s = screen(&mut app, 120, 30);
+    assert!(s.contains("alpha"), "{s}");
+    assert!(
+        !s.contains("beta"),
+        "neither listed nor re-added as manual:\n{s}"
+    );
+    // Nor can it be selected by filtering for it.
+    type_str(&mut app, "beta");
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    assert!(app.take_commands().is_empty());
+}

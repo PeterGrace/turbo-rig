@@ -88,6 +88,8 @@ impl ModelPicker {
         for (name, provider) in &env.snapshot.settings.providers {
             let inventory = env.inventories.get(name);
             let mut models: Vec<(String, String)> = Vec::new();
+            // IDs the provider says cannot complete; the manual fallback must not re-add them.
+            let mut unsupported = std::collections::BTreeSet::new();
             if let Some(inv) = inventory {
                 let tag = match inv.origin {
                     InventoryOrigin::Live => "live",
@@ -97,6 +99,7 @@ impl ModelPicker {
                 for entry in &inv.entries {
                     // A model that cannot complete is not a coding choice.
                     if entry.completion == Capability::Unsupported {
+                        unsupported.insert(entry.id.as_str());
                         continue;
                     }
                     let tools = match entry.tools {
@@ -108,7 +111,7 @@ impl ModelPicker {
                 }
             }
             for id in &provider.models {
-                if !models.iter().any(|(m, _)| m == id) {
+                if !unsupported.contains(id.as_str()) && !models.iter().any(|(m, _)| m == id) {
                     models.push((id.clone(), "[manual]".to_owned()));
                 }
             }
