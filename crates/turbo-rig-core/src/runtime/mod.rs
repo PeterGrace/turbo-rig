@@ -664,6 +664,7 @@ impl Actor {
             cancel: cancel.clone(),
             slot: Arc::new(Mutex::new(None)),
             finished: Arc::new(FinishedMap::default()),
+            dispatched: Arc::default(),
         };
         let (release, released) = oneshot::channel();
         self.release = Some(release);

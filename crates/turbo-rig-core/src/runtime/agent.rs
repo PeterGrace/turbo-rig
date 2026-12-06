@@ -196,6 +196,8 @@ pub(super) struct ToolCtx {
     /// Runtime identity of the call the driver just announced; consumed by exactly one body.
     pub slot: Arc<Mutex<Option<CallId>>>,
     pub finished: Arc<FinishedMap>,
+    /// Calls handed to the executor. A started call that never got here did not run.
+    pub dispatched: Arc<Mutex<BTreeSet<CallId>>>,
 }
 
 fn kind(status: ToolStatus, content: String) -> ToolExecutionError {
@@ -275,6 +277,9 @@ impl ToolCtx {
                 tool: name.into(),
             })
             .await;
+        if let Ok(mut dispatched) = self.dispatched.lock() {
+            dispatched.insert(call.clone());
+        }
         host.outputs.open(&call);
         let outcome = host.executor.execute(proposal, self.cancel.clone()).await;
         host.builtin.release_proposal(&call);

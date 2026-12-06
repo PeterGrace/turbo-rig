@@ -14,7 +14,7 @@
 | --- | --- |
 | `Submit(text)` | Starts a turn, or queues it behind the running one (FIFO, bounded). |
 | `Cancel` | Cancels the running turn and drops queued submissions (`QueueDropped(n)`), including a `Submit` sent earlier that backpressure still holds. |
-| `SelectModel` | Validated at once; applied at the next turn boundary (`ModelSelected`). |
+| `SelectModel` | Validated at once; applied immediately when idle, otherwise at the next turn boundary (`ModelSelected`). |
 | `ResolveApproval` | Resolves a pending approval through the broker. |
 | `ReloadConfig` | Reloads settings and rebuilds the gate at a turn boundary (`ConfigReloaded`). |
 | `NewSession` | Clears history and rebuilds the gate (`SessionReset`); refused while a turn runs. |
@@ -24,7 +24,7 @@
 
 Per turn the order is `TurnStarted(n)`, then that turn's events, then `TurnFinished(n)`, then anything of the next turn: a turn does not run until its `TurnStarted` is accepted, and its `TurnFinished` is emitted after every event it sent. No `ToolOutput` follows its call's `ToolFinished`. Actor events that are not part of a turn (`Error`, `QueueDropped`, approval mode changes) may appear between them.
 
-Per call the order is `ToolProposed`, `ApprovalRequested`, `ApprovalDecision`, `ToolStarted`, `ToolFinished`. `ToolStarted` follows a final allow decision and is never emitted for a denied or cancelled call. `TextDelta` and `ToolOutput` are best-effort and coalesced; `AssistantMessage`, `ToolFinished` and `TurnFinished` are lossless and authoritative until shutdown begins (a send cancelled by `Cancel` is re-emitted during settlement), after which undelivered events are abandoned.
+For a call that reaches the gate the order is `ToolProposed`, `ApprovalRequested`, `ApprovalDecision`, `ToolStarted`, `ToolFinished`. `ToolStarted` follows a final allow decision and is never emitted for a denied or cancelled call. A call stopped before it reached the gate (tool budget, invalid arguments, or a cancel while its proposal waited for queue space) gets only its `ToolFinished` (`NotExecuted`, `Error` or `Cancelled`). `TextDelta` and `ToolOutput` are best-effort and coalesced; `AssistantMessage`, `ToolFinished` and `TurnFinished` are lossless and authoritative until shutdown begins (a send cancelled by `Cancel` is re-emitted during settlement), after which undelivered events are abandoned.
 
 `TurnOutcome` is `Completed`, `Cancelled`, `Failed`, `ToolBudgetExceeded`, `ContextExhausted` or `UnsupportedContent`. After `UnsupportedContent` the runtime emits `NewSessionRequired` and refuses submissions until `NewSession`. `ContextExhausted` is recoverable. When the prompt itself does not fit (preflight), history is unchanged and no model call is made. When the window fills during a turn, accepted history (the user record and any answered calls) is kept and the unretained remainder is not; see Session window during a turn.
 
@@ -62,7 +62,7 @@ Retained history never exceeds the session window; records already retained are 
 
 ## Backpressure
 
-The command actor never waits for event queue space. Its own events go through a small outbox flushed from its main loop, and commands travel two lanes:
+While running, the command actor never waits for event queue space (at shutdown it gives queued events one grace). Its own events go through a small outbox flushed from its main loop, and commands travel two lanes:
 
 - `Cancel`, `ResolveApproval`, `Shutdown`, `history()` and `proposal()` use the urgent lane, which the actor always reads, so they stay responsive behind a stalled consumer.
 - `Submit`, `SelectModel`, `ReloadConfig` and `NewSession` emit lossless events and use the ordered lane, which the actor reads only when every earlier actor event was accepted by the event queue. Turn-boundary work (a deferred model selection or reload, the next queued submission) runs one step at a time under the same rule. If the consumer stops reading, these commands wait in a bounded queue and `send` then fails with `RuntimeUnavailable` after one grace; nothing already accepted is lost.

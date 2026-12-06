@@ -437,3 +437,36 @@ async fn turn_events_stay_between_their_lifecycle_markers_under_backpressure() {
         RuntimeEvent::AssistantMessage { text, .. } if text == "two")));
     h.handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn cancel_while_a_proposal_waits_for_space_settles_the_call_as_not_run() {
+    let service =
+        FakeService::scripted([Step::tool("c1", "read_file", json!({"path":"target.txt"}))]);
+    let mut blocked = support::blocked_on(|e| matches!(e, RuntimeEvent::ToolProposed { .. }));
+    let mut setup = Setup::new(&service);
+    // Gate mode, selection and turn start exactly fill the pipeline; the proposal waits.
+    setup.events = 1;
+    setup.limits.control_events = Some(1);
+    setup.probe = Some(blocked.probe.clone());
+    let mut h = Harness::start(setup);
+    h.send(RuntimeCommand::SelectModel(support::selection(
+        "fake", "m1",
+    )))
+    .await;
+    h.submit("read").await;
+    blocked.next().await;
+    h.send(RuntimeCommand::Cancel).await;
+    h.until(is_finished).await;
+    h.drain();
+    let statuses: Vec<_> = h.finished().iter().map(|f| f.1).collect();
+    assert_eq!(statuses, vec![ToolStatus::Cancelled], "{:#?}", h.trace);
+    let history = h.handle.history().await.unwrap();
+    assert!(history.records().iter().any(|r| matches!(
+        r,
+        turbo_rig_core::runtime::Record::ToolResult {
+            status: ToolStatus::Cancelled,
+            ..
+        }
+    )));
+    h.handle.shutdown().await.unwrap();
+}

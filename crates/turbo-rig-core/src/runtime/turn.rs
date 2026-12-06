@@ -47,6 +47,11 @@ fn settle(ctx: &ToolCtx, rec: &TurnRecorder<'_>, cancelled: bool) -> Vec<Settled
                 .lock()
                 .ok()
                 .is_some_and(|slot| slot.as_ref() == Some(&call));
+            // Its body stopped before the executor (e.g. waiting to announce the proposal).
+            let undispatched = ctx
+                .dispatched
+                .lock()
+                .is_ok_and(|set| !set.contains(&call));
             let not_run = |status: ToolStatus, why: &str| Settled {
                 call: call.clone(),
                 status,
@@ -62,7 +67,7 @@ fn settle(ctx: &ToolCtx, rec: &TurnRecorder<'_>, cancelled: bool) -> Vec<Settled
                     already_emitted: f.emitted,
                     cleanup: false,
                 }
-            } else if !started || announced {
+            } else if !started || announced || undispatched {
                 not_run(
                     if cancelled {
                         ToolStatus::Cancelled
