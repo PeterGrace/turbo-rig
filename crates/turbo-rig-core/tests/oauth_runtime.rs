@@ -41,7 +41,10 @@ async fn sign_in_and_out_through_commands_never_enters_the_event_stream() {
     let mut h = Harness::start(setup);
     let mut auth = h.handle.take_auth_events().expect("auth channel");
     assert!(h.handle.take_auth_events().is_none(), "taken once");
-    assert!(matches!(next(&mut auth).await, AuthEvent::Capability { .. }));
+    assert!(matches!(
+        next(&mut auth).await,
+        AuthEvent::Capability { .. }
+    ));
 
     h.send(RuntimeCommand::BeginSignIn(id())).await;
     let AuthEvent::SignInReady { pending, .. } = next(&mut auth).await else {
