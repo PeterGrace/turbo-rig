@@ -41,7 +41,7 @@ tools/agentic/gate.sh gate     # just gate = fmt, lint, test, doc, deny, build-r
 Test counts (from the gate log): 70 test binaries and doc-test runs, **559 passed, 0 failed, 0
 ignored**: 542 in a narrow run on the unchanged base plus the 17 this task added (table below). Wall time for the whole gate: 152 s on a warm build
 cache (about 33 s of test execution; the rest is compilation, rustdoc, deny and the release build).
-The gate was run on this head (about 35 s, exit 0, same counts: the review round extended one test and added none). The checks above ran with no retries, no failures and no flaky test. An earlier
+The gate was run on this head (about 35 s, exit 0, 559 passed). The checks above ran with no retries, no failures and no flaky test. An earlier
 gate run on the tree before this head failed the lint step (duplicate `dead_code` allows on shared
 test-support modules); that was fixed and was not a flake. A later `fmt` check failed once on unformatted new test code and was fixed by `cargo fmt`; also not a flake. In CI one PTY test (`a_hang_up_after_a_remote_write_never_repeats_it_on_resume`) failed three times while waiting for the MCP manager to show the server connected. The drawn screen is a stream of diffs, so the state word can arrive split by cursor moves; the text match was unreliable on a busy machine (reproduced locally with busy loops). The test now waits on the fake server's own listing count and a diff-safe tail, and passed 8 of 8 runs under that load. Once, on this head, the known flake #31 (`successful_shell_cleans_owned_descendant`) failed in the local gate; the immediate rerun of the unchanged code passed (557 passed at that time), and the occurrence was added to #31.
 
@@ -108,14 +108,14 @@ forbids them without explicit approval:
    `RuntimeHandle::settings` returns the gate's snapshot when it is ahead of the last reload.
    Green: all of those pass.
    Review round 2 found a regression in that fix: persistent approvals advanced the gate's
-   generation but  numbered the next reload from the installed snapshot, so two
-   saved grants and a reload gave generations 0, 2, 1. Red: 
-   failed with  (log , local). Fix: one source,
-    (the larger of the installed and gate generations); every producer
-   (reload, new session, resume, project approval) goes through , and a settings save
-   that advanced the gate installs exactly the gate's generation. Green: that test passes
-   (strictly increasing, then settled), plus a TUI test that a delayed older settings reply after
-   the reload is ignored.
+   generation but `Actor::host_for` numbered the next reload from the installed snapshot, so two
+   saved grants and a reload gave generations 0, 2, 1. Red:
+   `generations_stay_strictly_increasing_across_saved_grants_and_a_reload` failed with
+   `[0, 2, 1, 1]` (log `.agentic/logs/gen-red.log`, local). Fix: one source, `Actor::generation()`
+   (the larger of the installed and gate generations); every producer (reload, new session,
+   resume, project approval) goes through `host_for`, and a settings save that advanced the gate
+   installs exactly the gate's generation. Green: that test passes (strictly increasing, then
+   settled), plus a TUI test that a delayed older settings reply after the reload is ignored.
 2. **No runtime shutdown on a closed terminal.** SIGHUP killed the process with no cleanup, so a
    running command's background children survived. Red: `a_closed_terminal_ends_the_process_and_its_owned_children`
    failed ("process ... is still running"). Fix: the executable shuts the runtime down on SIGHUP and
