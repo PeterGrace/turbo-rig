@@ -208,6 +208,8 @@ fn a_link_made_after_startup_is_refused_by_the_store() {
     let project = dir.path().join("project");
     let target = project.join("private-state");
     std::fs::create_dir_all(&target).unwrap();
+    // A private target, so only the location rule can stop the write.
+    std::fs::set_permissions(&target, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     let root = dir.path().join("state");
     let store = turbo_rig::sessions::store_outside(&root, &project).expect("outside at first");
     std::os::unix::fs::symlink(&target, &root).unwrap();
