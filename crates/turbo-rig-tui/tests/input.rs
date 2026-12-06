@@ -254,3 +254,41 @@ fn runtime_events_alone_never_change_what_the_user_is_typing() {
     }
     assert_eq!(app.prompt(), "draft");
 }
+
+#[test]
+fn reload_and_new_session_refresh_the_model_choices() {
+    use turbo_rig_core::{ModelSelection, ProviderName, RuntimeEvent};
+    let (mut app, _) = app();
+    let beta = ModelSelection {
+        provider: ProviderName("local".into()),
+        model: "gamma".into(),
+    };
+    app.update(RuntimeEvent::ModelsChanged {
+        models: vec![beta.clone()],
+        selected: Some(beta),
+    })
+    .unwrap();
+    app.handle(key(KeyCode::F(2)));
+    let s = screen(&mut app, 100, 30);
+    assert!(
+        s.contains("local/gamma") && !s.contains("local/beta"),
+        "{s}"
+    );
+    assert!(
+        s.contains("local/gamma |") || s.contains("| local/gamma"),
+        "status shows the selected model:\n{s}"
+    );
+    // Removing every model leaves an honest empty menu, not stale choices.
+    app.handle(key(KeyCode::Esc));
+    app.update(RuntimeEvent::ModelsChanged {
+        models: vec![],
+        selected: None,
+    })
+    .unwrap();
+    app.handle(key(KeyCode::F(2)));
+    let s = screen(&mut app, 100, 30);
+    assert!(
+        s.contains("No models configured") && !s.contains("local/gamma"),
+        "{s}"
+    );
+}

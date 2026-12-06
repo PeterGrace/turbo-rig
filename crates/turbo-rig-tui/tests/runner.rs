@@ -29,6 +29,10 @@ struct FakePort {
     /// Ordered commands never complete, like a runtime whose ordered lane is stalled.
     stall_ordered: bool,
     fail_proposal: bool,
+    panic_proposal: bool,
+    /// When set, ordered sends wait for a permit; `started` counts those that began.
+    gate: Option<Arc<tokio::sync::Semaphore>>,
+    started: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl FakePort {
@@ -44,6 +48,13 @@ impl RuntimePort for FakePort {
                 command,
                 RuntimeCommand::Cancel | RuntimeCommand::ResolveApproval { .. }
             );
+            if ordered {
+                self.started
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(gate) = &self.gate {
+                    gate.acquire().await.unwrap().forget();
+                }
+            }
             if ordered && self.stall_ordered {
                 futures::future::pending::<()>().await;
             }
@@ -54,6 +65,7 @@ impl RuntimePort for FakePort {
     fn proposal(&self, call: &CallId) -> AppFuture<'_, Option<ToolProposal>> {
         let call = call.clone();
         Box::pin(async move {
+            assert!(!self.panic_proposal, "proposal fetch panicked");
             if self.fail_proposal {
                 return Err(AppError::RuntimeUnavailable);
             }
@@ -306,4 +318,134 @@ async fn loop_ends_when_the_runtime_stops_and_reports_terminal_errors() {
     .unwrap()
     .unwrap_err();
     assert!(matches!(error, AppError::Terminal(_)));
+}
+
+#[tokio::test]
+async fn a_cancel_drops_submissions_still_buffered_before_it() {
+    let (app, _) = app();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let port = FakePort {
+        gate: Some(gate.clone()),
+        ..Default::default()
+    };
+    let (input_tx, input_rx) = input();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let mut term = terminal();
+    let task = tokio::spawn({
+        let port = port.clone();
+        async move { run_loop(&mut term, input_rx, app, port, events_rx).await }
+    });
+    let submit = |text: &'static str| {
+        let input_tx = input_tx.clone();
+        async move {
+            for c in text.chars() {
+                input_tx.send(Ok(ch(c))).await.unwrap();
+            }
+            input_tx.send(Ok(key(KeyCode::Enter))).await.unwrap();
+        }
+    };
+    // "one" is in flight (its send is blocked); "two" and "three" wait behind it.
+    submit("one").await;
+    until("first send started", || {
+        (port.started.load(std::sync::atomic::Ordering::SeqCst) == 1).then_some(())
+    })
+    .await;
+    submit("two").await;
+    submit("three").await;
+    input_tx.send(Ok(key(KeyCode::Esc))).await.unwrap();
+    until("cancel", || {
+        port.sent().contains(&RuntimeCommand::Cancel).then_some(())
+    })
+    .await;
+    // Unblock the runtime, then send one more after the cancel as a barrier: the lane is FIFO,
+    // so everything buffered earlier has been sent or dropped by the time it arrives.
+    gate.add_permits(100);
+    submit("four").await;
+    until("barrier", || {
+        port.sent()
+            .contains(&RuntimeCommand::Submit("four".into()))
+            .then_some(())
+    })
+    .await;
+    let submitted: Vec<String> = port
+        .sent()
+        .into_iter()
+        .filter_map(|c| match c {
+            RuntimeCommand::Submit(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        submitted,
+        vec!["one", "four"],
+        "pre-cancel submissions must not start a turn"
+    );
+    input_tx.send(Ok(ctrl('q'))).await.unwrap();
+    tokio::time::timeout(WAIT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(events_tx);
+}
+
+#[tokio::test]
+async fn a_proposal_fetch_that_dies_is_reaped_and_denied_while_the_loop_runs() {
+    let (app, _) = app();
+    let port = FakePort {
+        panic_proposal: true,
+        ..Default::default()
+    };
+    let (input_tx, input_rx) = input();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let mut term = terminal();
+    let task = tokio::spawn({
+        let port = port.clone();
+        async move { run_loop(&mut term, input_rx, app, port, events_rx).await }
+    });
+    events_tx
+        .send(RuntimeEvent::ApprovalRequested(id("t1-c7")))
+        .await
+        .unwrap();
+    until("deny of the dead fetch", || {
+        port.sent()
+            .contains(&RuntimeCommand::ResolveApproval {
+                call: id("t1-c7"),
+                action: ApprovalAction::Deny,
+                confirmation: false,
+            })
+            .then_some(())
+    })
+    .await;
+    input_tx.send(Ok(ctrl('q'))).await.unwrap();
+    tokio::time::timeout(WAIT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn many_completed_proposal_fetches_do_not_stall_the_loop() {
+    let (app, _) = app();
+    let port = FakePort::default();
+    let (input_tx, input_rx) = input();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let mut term = terminal();
+    let task = tokio::spawn({
+        let port = port.clone();
+        async move { run_loop(&mut term, input_rx, app, port, events_rx).await }
+    });
+    for i in 0..500 {
+        events_tx
+            .send(RuntimeEvent::ApprovalRequested(id(&format!("t1-c{i}"))))
+            .await
+            .unwrap();
+    }
+    input_tx.send(Ok(ctrl('q'))).await.unwrap();
+    tokio::time::timeout(WAIT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

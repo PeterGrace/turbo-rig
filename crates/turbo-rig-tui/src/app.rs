@@ -28,6 +28,7 @@ const MAX_ENTRIES: usize = 2000;
 const MAX_ENTRY_BYTES: usize = 64 * 1024;
 // Leaves room for the markers appended to a cut-off or interrupted reply.
 const MAX_STREAM_BYTES: usize = MAX_ENTRY_BYTES - 64;
+const MAX_MODELS: usize = 512;
 const MAX_TOTAL_BYTES: usize = 1024 * 1024;
 const MAX_TOOLS: usize = 512;
 const MAX_TOOL_OUTPUT: usize = 64 * 1024;
@@ -480,6 +481,11 @@ impl TuiApp {
             RuntimeEvent::QueueDropped(n) => {
                 self.queued = self.queued.saturating_sub(n);
                 self.note(&format!("{n} queued message(s) dropped"));
+            }
+            RuntimeEvent::ModelsChanged { models, selected } => {
+                // Bounded: the list comes from settings files.
+                self.models = models.into_iter().take(MAX_MODELS).collect();
+                self.model = selected;
             }
             RuntimeEvent::ConfigReloaded { generation } => {
                 self.note(&format!("Settings reloaded (generation {generation})"));

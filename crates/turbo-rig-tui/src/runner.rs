@@ -5,14 +5,21 @@
 //! approval, and the loop keeps draining runtime events (the runtime refuses ordered commands
 //! once its consumer stops reading).
 
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use crossterm::event::Event;
 use futures::{Stream, StreamExt};
 use ratatui::{Terminal, backend::Backend};
 use tokio::{
     sync::mpsc,
-    task::JoinSet,
+    task::{self, JoinSet},
     time::{MissedTickBehavior, interval, sleep},
 };
 use turbo_rig_core::{
@@ -54,12 +61,25 @@ enum Internal {
     SendFailed,
 }
 
+/// A command with the cancel generation it was typed in.
+type Stamped = (u64, RuntimeCommand);
+
+/// Sends commands to the runtime in order. With `generation`, a `Submit` typed before the latest
+/// Cancel is dropped: the runtime numbers a command only when its `send` is first polled, so one
+/// still buffered here would otherwise be numbered after the Cancel and start a new turn.
 async fn pump<P: RuntimePort>(
     port: P,
-    mut commands: mpsc::Receiver<RuntimeCommand>,
+    mut commands: mpsc::Receiver<Stamped>,
     notes: mpsc::Sender<Internal>,
+    generation: Option<Arc<AtomicU64>>,
 ) {
-    while let Some(command) = commands.recv().await {
+    while let Some((stamp, command)) = commands.recv().await {
+        if let Some(generation) = &generation
+            && matches!(command, RuntimeCommand::Submit(_))
+            && stamp != generation.load(Ordering::SeqCst)
+        {
+            continue;
+        }
         if port.send(command).await.is_err() {
             let _ = notes.try_send(Internal::SendFailed);
         }
@@ -67,8 +87,40 @@ async fn pump<P: RuntimePort>(
 }
 
 struct Lanes {
-    urgent: mpsc::Sender<RuntimeCommand>,
-    ordered: mpsc::Sender<RuntimeCommand>,
+    urgent: mpsc::Sender<Stamped>,
+    ordered: mpsc::Sender<Stamped>,
+    cancels: Arc<AtomicU64>,
+}
+
+/// Outstanding proposal fetches, reaped as they finish so completed tasks never accumulate.
+#[derive(Default)]
+struct Fetches {
+    set: JoinSet<()>,
+    calls: HashMap<task::Id, CallId>,
+}
+
+impl Fetches {
+    fn spawn<P: RuntimePort>(&mut self, port: &P, notes: &mpsc::Sender<Internal>, call: CallId) {
+        let (port, notes, task_call) = (port.clone(), notes.clone(), call.clone());
+        let handle = self.set.spawn(async move {
+            let proposal = port.proposal(&task_call).await;
+            let _ = notes
+                .send(Internal::Proposal(task_call, Box::new(proposal)))
+                .await;
+        });
+        self.calls.insert(handle.id(), call);
+    }
+
+    /// The call whose fetch task died before reporting (a panic), if the join was such a failure.
+    fn reaped(&mut self, joined: Result<(task::Id, ()), task::JoinError>) -> Option<CallId> {
+        match joined {
+            Ok((id, ())) => {
+                self.calls.remove(&id);
+                None
+            }
+            Err(error) => self.calls.remove(&error.id()),
+        }
+    }
 }
 
 impl Lanes {
@@ -77,10 +129,16 @@ impl Lanes {
             let lane = match command {
                 // Exit is performed by the loop itself, through `RuntimePort::shutdown`.
                 RuntimeCommand::Shutdown => continue,
-                RuntimeCommand::Cancel | RuntimeCommand::ResolveApproval { .. } => &self.urgent,
+                RuntimeCommand::Cancel => {
+                    // Submissions still buffered before this point must not outlive it.
+                    self.cancels.fetch_add(1, Ordering::SeqCst);
+                    &self.urgent
+                }
+                RuntimeCommand::ResolveApproval { .. } => &self.urgent,
                 _ => &self.ordered,
             };
-            if lane.try_send(command).is_err() {
+            let stamp = self.cancels.load(Ordering::SeqCst);
+            if lane.try_send((stamp, command)).is_err() {
                 let _ = app.update(RuntimeEvent::Error(
                     "Command not sent: the runtime queue is full.".into(),
                 ));
@@ -109,9 +167,20 @@ where
     let (urgent, urgent_rx) = mpsc::channel(LANE);
     let (ordered, ordered_rx) = mpsc::channel(LANE);
     let (notes_tx, mut notes) = mpsc::channel::<Internal>(LANE);
-    tasks.spawn(pump(port.clone(), urgent_rx, notes_tx.clone()));
-    tasks.spawn(pump(port.clone(), ordered_rx, notes_tx.clone()));
-    let lanes = Lanes { urgent, ordered };
+    let cancels = Arc::new(AtomicU64::new(0));
+    tasks.spawn(pump(port.clone(), urgent_rx, notes_tx.clone(), None));
+    tasks.spawn(pump(
+        port.clone(),
+        ordered_rx,
+        notes_tx.clone(),
+        Some(cancels.clone()),
+    ));
+    let lanes = Lanes {
+        urgent,
+        ordered,
+        cancels,
+    };
+    let mut fetches = Fetches::default();
     let mut tick = interval(FRAME);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut dirty = true;
@@ -120,12 +189,19 @@ where
         tokio::select! {
             event = events.recv() => {
                 let Some(event) = event else { break };
-                apply_runtime(&mut app, event, &port, &notes_tx, &mut tasks);
+                apply_runtime(&mut app, event, &port, &notes_tx, &mut fetches);
                 for _ in 0..DRAIN_BATCH {
                     match events.try_recv() {
-                        Ok(event) => apply_runtime(&mut app, event, &port, &notes_tx, &mut tasks),
+                        Ok(event) => apply_runtime(&mut app, event, &port, &notes_tx, &mut fetches),
                         Err(_) => break,
                     }
+                }
+                dirty = true;
+            }
+            Some(joined) = fetches.set.join_next_with_id(), if !fetches.set.is_empty() => {
+                // A fetch that died without reporting must not leave the dialog loading forever.
+                if let Some(call) = fetches.reaped(joined) {
+                    app.proposal_unavailable(&call);
                 }
                 dirty = true;
             }
@@ -187,6 +263,7 @@ where
         () = sleep(SHUTDOWN_BOUND) => {}
     }
     tasks.abort_all();
+    fetches.set.abort_all();
     result
 }
 
@@ -195,16 +272,10 @@ fn apply_runtime<P: RuntimePort>(
     event: RuntimeEvent,
     port: &P,
     notes: &mpsc::Sender<Internal>,
-    tasks: &mut JoinSet<()>,
+    fetches: &mut Fetches,
 ) {
     if let RuntimeEvent::ApprovalRequested(call) = &event {
-        let (port, notes, call) = (port.clone(), notes.clone(), call.clone());
-        tasks.spawn(async move {
-            let proposal = port.proposal(&call).await;
-            let _ = notes
-                .send(Internal::Proposal(call, Box::new(proposal)))
-                .await;
-        });
+        fetches.spawn(port, notes, call.clone());
     }
     let _ = app.update(event);
 }
