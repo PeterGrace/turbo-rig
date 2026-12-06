@@ -270,6 +270,12 @@ fn build_host(
         hub,
         options.approval_deadline,
     )?;
+    // A missing or unusable evaluator model leaves Auto asking the human, never allowing.
+    if let Some(evaluator) =
+        crate::approval::AutoEvaluator::from_settings(&snapshot.settings, |s| source.model(s))
+    {
+        host.broker.install_evaluator(Arc::new(evaluator))?;
+    }
     Ok((host, source))
 }
 
@@ -749,6 +755,8 @@ impl Actor {
             return false;
         }
         let cancel = self.stop.child_token();
+        // Context for the Auto evaluator only; it never sees history or other turns.
+        let _ = self.host.broker.set_task(&text);
         let ctx = ToolCtx {
             host: self.host.clone(),
             hub: self.hub.clone(),

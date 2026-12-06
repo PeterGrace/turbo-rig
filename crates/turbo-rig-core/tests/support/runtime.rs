@@ -140,7 +140,7 @@ impl FakeService {
     pub fn remaining(&self) -> usize {
         self.state.lock().unwrap().steps.len()
     }
-    fn model(&self) -> DynModel<Completion> {
+    pub fn model(&self) -> DynModel<Completion> {
         Model::new(MockScript::default(), self.clone()).into()
     }
 }
@@ -187,6 +187,7 @@ pub struct Setup {
     pub selected: Option<ModelSelection>,
     pub limits: LimitsPatch,
     pub mode: ApprovalMode,
+    pub auto_model: Option<ModelSelection>,
     pub events: usize,
     pub files: Vec<(&'static str, &'static str)>,
     pub probe: Option<BackpressureProbe>,
@@ -205,6 +206,7 @@ impl Setup {
                 ..Default::default()
             },
             mode: ApprovalMode::Ask,
+            auto_model: None,
             events: 256,
             files: vec![("target.txt", "broken\n")],
             probe: None,
@@ -242,6 +244,7 @@ impl Harness {
             patch: SettingsPatch {
                 approval_mode: Some(setup.mode),
                 selected_model: setup.selected.clone(),
+                auto_model: setup.auto_model.clone(),
                 limits: Some(setup.limits.clone()),
                 ..Default::default()
             },
