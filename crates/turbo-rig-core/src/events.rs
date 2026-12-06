@@ -48,12 +48,19 @@ pub enum RuntimeCommand {
     CancelSignIn(crate::FlowId),
     /// Disconnect a server and clear its stored credentials.
     SignOut(ServerId),
+    /// Replace the current session with a saved one chosen by the user. Refused while a turn
+    /// runs. Restores conversation context only: approvals, in-flight calls and sign-ins are
+    /// never restored, and a call that had no result is recorded as uncertain, not re-run.
+    ResumeSession(crate::SessionId),
+    /// Delete a saved session other than the active one.
+    DeleteSession(crate::SessionId),
     /// Stop the runtime.
     Shutdown,
 }
 
 /// Terminal state of one tool call, without arguments or backend error text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolStatus {
     /// The tool completed.
     Success,
@@ -202,4 +209,32 @@ pub enum RuntimeEvent {
     NewSessionRequired,
     /// History and approval state were reset by `NewSession`.
     SessionReset,
+    /// The session now in use (at start, after `NewSession`). It is saved after each turn.
+    SessionActive(crate::SessionId),
+    /// Saved sessions of this project, newest first (at start and after anything changes).
+    SessionsListed(Vec<crate::sessions::SessionSummary>),
+    /// A saved session replaced the current one. Context was restored; nothing was run.
+    SessionResumed {
+        /// The resumed session.
+        session: crate::SessionId,
+        /// The model the next turn will use.
+        model: Option<ModelSelection>,
+        /// The most recent transcript items (at most 500); `total_events` counts them all.
+        events: Vec<crate::sessions::VisibleEvent>,
+        /// Transcript items the session holds.
+        total_events: usize,
+        /// Tool calls that had no recorded result and were marked uncertain.
+        uncertain_calls: usize,
+        /// The last turn was cut off before it replied.
+        interrupted_turn: bool,
+    },
+    /// A resume was refused; the current session is unchanged. `NewSession` starts fresh.
+    SessionResumeFailed {
+        /// The session asked for.
+        session: crate::SessionId,
+        /// Why.
+        reason: crate::sessions::ResumeFailure,
+    },
+    /// A saved session was deleted.
+    SessionDeleted(crate::SessionId),
 }

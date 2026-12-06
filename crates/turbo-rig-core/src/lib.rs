@@ -6,6 +6,7 @@ pub mod config;
 pub mod mcp;
 pub mod providers;
 pub mod runtime;
+pub mod sessions;
 pub mod tools;
 
 mod error;
