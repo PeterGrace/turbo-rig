@@ -123,7 +123,6 @@ sessions can contain your code and prompts; secrets are scrubbed on a best-effor
 ## When something goes wrong
 
 - Diagnostics go to a private log in the global directory, never over the screen.
-- If the terminal is left odd after a crash, run `reset`. Normal exit, cancel, errors, a closed
-  terminal and a panic all restore it.
-- Not saved? A failed session save warns once and keeps the previous copy; the conversation goes
-  on.
+- If the terminal is left odd after a crash, run `reset`. Normal exit, cancel, errors and a panic
+  restore it; a closed terminal shuts the runtime down and stops what it started.
+- Not saved? A failed session save keeps the previous copy and the conversation goes on.

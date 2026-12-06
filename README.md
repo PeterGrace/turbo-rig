@@ -63,4 +63,4 @@ uncertain and are never repeated for you.
 The repository follows the workflow in [AGENTS.md](AGENTS.md); checks run through
 `tools/agentic/gate.sh` (see [tools/agentic/README.md](tools/agentic/README.md)) and the `justfile`:
 `just fmt lint test doc deny build-release`, or `just gate` for all of them. Default tests need
-no network, secrets, terminal or keyring.
+no network, secrets or keyring (the PTY tests need a Unix pseudo-terminal and `setsid`).

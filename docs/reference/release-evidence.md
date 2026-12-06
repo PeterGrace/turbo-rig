@@ -41,7 +41,9 @@ tools/agentic/gate.sh gate     # just gate = fmt, lint, test, doc, deny, build-r
 Test counts (from the gate log): 70 test binaries and doc-test runs, **557 passed, 0 failed, 0
 ignored**: 542 in a narrow run on the unchanged base plus the 15 this task added (table below). Wall time for the whole gate: 152 s on a warm build
 cache (about 33 s of test execution; the rest is compilation, rustdoc, deny and the release build).
-The checks above ran once on this head with no retries, no failures and no flaky test.
+The checks above ran once on this head with no retries, no failures and no flaky test. An earlier
+gate run on the tree before this head failed the lint step (duplicate `dead_code` allows on shared
+test-support modules); that was fixed in the measured head and was not a flake.
 
 | New test file | Tests | Time |
 | --- | --- | --- |
@@ -71,7 +73,7 @@ forbids them without explicit approval:
   The model is reached through the real `ollama/native` provider against a fake HTTP daemon; MCP is
   an OAuth-protected Streamable HTTP fixture with a fake issuer. All input is keystrokes. It
   asserts the fixture's bytes and the command's exit status, which model received which request,
-  MCP call counts, the number of OAuth code exchanges, and process liveness, not screenshots alone:
+  MCP read and write counts, the number of OAuth code exchanges, and process liveness, not screenshots alone:
   `fixture_test_exit_code == 0`, `mcp_calls_while_denied == 0`, `callback_exchange_count == 1`,
   `replayed_interrupted_writes == 0`, `owned_processes_after_shutdown == 0`.
 - **PTY** (`crates/turbo-rig/tests/pty_recovery.rs`): the real binary on a pseudo-terminal, every
