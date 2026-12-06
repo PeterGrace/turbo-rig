@@ -171,7 +171,10 @@ impl TokenProvider {
     }
 
     async fn refresh(&self, state: &mut State) -> Result<Option<SecretString>, TokenFailure> {
-        if state.manager.is_none() {
+        // Rebuilt from the store on every refresh, inside the cross-process lock: another process
+        // may have rotated the refresh token since this one last looked.
+        state.manager = None;
+        {
             let mut manager = AuthorizationManager::new(self.resource.clone())
                 .await
                 .map_err(|_| TokenFailure::Unavailable)?;

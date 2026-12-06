@@ -191,3 +191,31 @@ async fn waiting_for_another_process_is_bounded() {
     let _ = first.await;
     let _ = K::Timeout;
 }
+
+/// Red if the SDK manager is reused across refreshes: A refreshes, B rotates, A refreshes again
+/// and must start from B's refresh token, not its own stale one.
+#[tokio::test]
+async fn alternating_processes_always_refresh_from_the_latest_token() {
+    let env = Env::with(expiring, json!({}), options()).await;
+    env.sign_in().await;
+    let other = service(Arc::new(env.backend.clone()), env.locks.clone(), options());
+    other.configure(&env.rig.snapshot);
+    let a = turbo_rig_core::mcp::CredentialSource::oauth(&env.service, &id()).unwrap();
+    let b = turbo_rig_core::mcp::CredentialSource::oauth(&other, &id()).unwrap();
+    // Every token is stale on arrival, so each call refreshes.
+    a.access_token().await.unwrap().unwrap(); // A: R0 -> R1
+    b.access_token().await.unwrap().unwrap(); // B: R1 -> R2
+    a.access_token().await.unwrap().unwrap(); // A again: must use R2
+    assert_eq!(env.fake.refreshes(), 3);
+    assert_eq!(
+        env.fake
+            .state
+            .refresh_rejections
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert!(
+        env.service.is_signed_in(&id()).await.unwrap(),
+        "credentials were erased"
+    );
+}

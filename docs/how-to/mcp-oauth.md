@@ -56,3 +56,17 @@ Credential Manager on Windows). If it is locked or missing, turbo-rig says so an
 sign-in in memory for this run only; it is lost on exit. There is never a plaintext file
 fallback. Several turbo-rig processes share one credential and refresh it one at a time under a
 lock file in `<global settings dir>/locks/` (owner-only; it holds no secrets).
+
+When a save to the OS store fails after an earlier one succeeded, the newer in-memory copy takes
+precedence over the older stored one until the store accepts a write again. A write that timed
+out is never allowed to land after a later sign-out: store writes and deletes run one at a time
+per credential, and a superseded one is skipped.
+
+### Build and runtime requirements (Linux)
+
+The Secret Service client links libdbus. The build compiles it from the vendored source (the
+`vendored` feature of the `keyring` crate), so building needs a C compiler but no `libdbus-1-dev`
+or `pkg-config` package. The release binary contains libdbus statically; at runtime it needs only
+a session D-Bus and a Secret Service provider (GNOME Keyring, KWallet or similar). Without one,
+sign-in stays session-only as described above. The pure-Rust `zbus` backend was rejected because
+its dependency tree trips `cargo deny` unmaintained-crate advisories.

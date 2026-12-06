@@ -166,3 +166,169 @@ async fn stored_blob_is_not_readable_as_plain_tokens() {
         assert!(!text.contains(&access) && !text.contains(&refresh));
     }
 }
+
+// ---- a controllable backend: forced interleavings, no sleeps ----
+
+use std::sync::{
+    Condvar, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+
+use secrecy::SecretString;
+use turbo_rig_core::auth::{BackendUnavailable, MemoryBackend, SecretBackend};
+
+/// Wraps a memory store. `set` can be held until released or made to fail; every finished
+/// mutation is reported on a channel so a test waits for it instead of sleeping.
+struct Controlled {
+    inner: MemoryBackend,
+    hold_next_set: AtomicBool,
+    fail_set: AtomicBool,
+    released: (Mutex<bool>, Condvar),
+    done: Mutex<mpsc::Sender<&'static str>>,
+}
+
+impl Controlled {
+    fn new() -> (Arc<Self>, mpsc::Receiver<&'static str>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Arc::new(Self {
+                inner: MemoryBackend::new(),
+                hold_next_set: AtomicBool::new(false),
+                fail_set: AtomicBool::new(false),
+                released: (Mutex::new(false), Condvar::new()),
+                done: Mutex::new(tx),
+            }),
+            rx,
+        )
+    }
+    fn release(&self) {
+        *self.released.0.lock().unwrap() = true;
+        self.released.1.notify_all();
+    }
+    fn note(&self, what: &'static str) {
+        let _ = self.done.lock().unwrap().send(what);
+    }
+}
+
+impl SecretBackend for Controlled {
+    fn get(&self, key: &str) -> Result<Option<SecretString>, BackendUnavailable> {
+        self.inner.get(key)
+    }
+    fn set(&self, key: &str, value: &SecretString) -> Result<(), BackendUnavailable> {
+        if self.fail_set.load(Ordering::SeqCst) {
+            return Err(BackendUnavailable);
+        }
+        if self.hold_next_set.swap(false, Ordering::SeqCst) {
+            let mut open = self.released.0.lock().unwrap();
+            while !*open {
+                open = self.released.1.wait(open).unwrap();
+            }
+        }
+        let result = self.inner.set(key, value);
+        self.note("set");
+        result
+    }
+    fn delete(&self, key: &str) -> Result<(), BackendUnavailable> {
+        let result = self.inner.delete(key);
+        self.note("delete");
+        result
+    }
+}
+
+/// Wait until every wanted event has been seen, in any order.
+fn wait_for_all(rx: &mpsc::Receiver<&'static str>, mut want: Vec<&str>) {
+    while !want.is_empty() {
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("backend event");
+        if let Some(at) = want.iter().position(|w| *w == got) {
+            want.remove(at);
+        }
+    }
+}
+
+/// Red without serialized, epoch-checked mutations: a write that outlived its deadline must
+/// not recreate the credential after logout.
+#[tokio::test]
+async fn a_timed_out_write_cannot_resurrect_a_logged_out_credential() {
+    let fake = FakeOAuth::start_with(|c| c.expires_in = 3600).await;
+    let (backend, events) = Controlled::new();
+    let mut opts = options();
+    opts.store_deadline = std::time::Duration::from_millis(150);
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(backend.clone(), dir.path().join("locks"), opts);
+    let rig = mcp_support::Rig::new(
+        json!({SERVER: entry(&fake.mcp_url, json!({}))}),
+        mcp_support::fast(),
+    );
+    svc.configure(&rig.snapshot);
+
+    backend.hold_next_set.store(true, Ordering::SeqCst);
+    let pending = svc
+        .begin(&id(), tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap();
+    let url = pending.authorization_url.expose().to_owned();
+    let code = fake.arm(&url);
+    let back = redirect_back(&url, &code, Some(&fake.origin));
+    // The save times out (the write is blocked), so credentials are session-only for now.
+    svc.complete(&pending.id, turbo_rig_core::auth::SensitiveUrl::new(&back))
+        .await
+        .unwrap();
+    assert_eq!(svc.store_mode(), StoreMode::SessionOnly);
+    assert!(svc.is_signed_in(&id()).await.unwrap());
+
+    // Logout while the old write is still blocked: its delete queues behind it.
+    let _ = svc.logout(&id()).await;
+    assert!(!svc.is_signed_in(&id()).await.unwrap());
+    backend.release();
+    wait_for_all(&events, vec!["set", "delete"]);
+    assert!(
+        backend.inner.keys().is_empty(),
+        "the late write resurrected the credential"
+    );
+}
+
+/// Red without session precedence: after a failed save, the newer session token wins over the
+/// older persistent copy, so the rotated refresh token is not lost.
+#[tokio::test]
+async fn a_failed_save_leaves_the_newer_session_copy_in_charge() {
+    let fake = FakeOAuth::start_with(|c| c.expires_in = 1).await;
+    let (backend, _events) = Controlled::new();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(backend.clone(), dir.path().join("locks"), options());
+    let rig = mcp_support::Rig::new(
+        json!({SERVER: entry(&fake.mcp_url, json!({}))}),
+        mcp_support::fast(),
+    );
+    svc.configure(&rig.snapshot);
+    let (pending, code) = {
+        let p = svc
+            .begin(&id(), tokio_util::sync::CancellationToken::new())
+            .await
+            .unwrap();
+        let code = fake.arm(p.authorization_url.expose());
+        (p, code)
+    };
+    let back = redirect_back(
+        pending.authorization_url.expose(),
+        &code,
+        Some(&fake.origin),
+    );
+    svc.complete(&pending.id, turbo_rig_core::auth::SensitiveUrl::new(&back))
+        .await
+        .unwrap();
+    assert_eq!(svc.store_mode(), StoreMode::OsStore);
+
+    // Now the store reads fine but refuses writes: the rotated token exists only in the session.
+    backend.fail_set.store(true, Ordering::SeqCst);
+    let tokens = turbo_rig_core::mcp::CredentialSource::oauth(&svc, &id()).unwrap();
+    // Each token is stale on arrival, so every call refreshes from the latest stored refresh
+    // token. The second must use the session copy (R1), not the persistent one (R0).
+    assert!(tokens.access_token().await.unwrap().is_some());
+    assert!(tokens.access_token().await.unwrap().is_some());
+    assert_eq!(fake.refreshes(), 2);
+    assert_eq!(fake.state.refresh_rejections.load(Ordering::SeqCst), 0);
+    assert_eq!(svc.store_mode(), StoreMode::SessionOnly);
+}

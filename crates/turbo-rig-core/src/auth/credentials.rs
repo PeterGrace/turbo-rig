@@ -176,6 +176,11 @@ pub struct CredentialVault {
     fell_back: AtomicBool,
     announced: AtomicBool,
     deadline: Duration,
+    /// Serializes backend mutations, so a timed-out write that is still running finishes before
+    /// a later delete runs, and a delete can never be overtaken by an earlier write.
+    ops: Arc<Mutex<()>>,
+    /// Per-key mutation epoch. A queued mutation whose epoch was superseded does nothing.
+    epochs: Arc<Mutex<BTreeMap<String, u64>>>,
 }
 
 impl CredentialVault {
@@ -188,6 +193,8 @@ impl CredentialVault {
             fell_back: AtomicBool::new(false),
             announced: AtomicBool::new(false),
             deadline,
+            ops: Arc::new(Mutex::new(())),
+            epochs: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -225,35 +232,88 @@ impl CredentialVault {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn bump(&self, key: &str) -> u64 {
+        let mut epochs = self
+            .epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let epoch = epochs.entry(key.to_owned()).or_insert(0);
+        *epoch += 1;
+        *epoch
+    }
+
+    /// Run a backend mutation for `key` at `epoch`: serialized with other mutations, and skipped
+    /// when a later mutation of the key was started meanwhile (so a late, timed-out operation
+    /// cannot commit over a newer one).
+    async fn mutate(
+        &self,
+        key: &str,
+        epoch: u64,
+        work: impl FnOnce(&dyn SecretBackend) -> Result<(), BackendUnavailable> + Send + 'static,
+    ) -> Result<(), BackendUnavailable> {
+        let (ops, epochs, owned) = (self.ops.clone(), self.epochs.clone(), key.to_owned());
+        self.run(move |b| {
+            let _turn = ops
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let current = epochs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&owned)
+                .copied();
+            if current == Some(epoch) {
+                work(b)
+            } else {
+                Ok(())
+            }
+        })
+        .await
+    }
+
     pub(crate) async fn load(&self, key: &str) -> Option<SecretString> {
+        // A session entry exists only because a newer save could not reach the OS store, so it
+        // is newer than whatever the store still holds and wins.
+        if let Some(newer) = self.session().get(key).cloned() {
+            return Some(newer);
+        }
         let owned = key.to_owned();
         match self.run(move |b| b.get(&owned)).await {
-            Ok(Some(found)) => return Some(found),
-            Ok(None) => {}
-            Err(BackendUnavailable) => self.fell_back.store(true, Ordering::SeqCst),
+            Ok(found) => found,
+            Err(BackendUnavailable) => {
+                self.fell_back.store(true, Ordering::SeqCst);
+                None
+            }
         }
-        self.session().get(key).cloned()
     }
 
     pub(crate) async fn save(&self, key: &str, value: SecretString) {
+        let epoch = self.bump(key);
         let (owned, stored) = (key.to_owned(), value.clone());
-        match self.run(move |b| b.set(&owned, &stored)).await {
+        match self
+            .mutate(key, epoch, move |b| b.set(&owned, &stored))
+            .await
+        {
             Ok(()) => {
                 self.session().remove(key);
             }
             Err(BackendUnavailable) => {
                 self.fell_back.store(true, Ordering::SeqCst);
+                // The write may still land late if it already started; the session copy
+                // outranks it on load, and a queued write that has not started is cancelled.
+                self.bump(key);
                 self.session().insert(key.to_owned(), value);
             }
         }
     }
 
-    /// Remove the credential everywhere. Fails when the OS store could not be reached, so the
-    /// caller can say the persistent copy may remain.
+    /// Remove the credential everywhere. Fails when the OS store could not be reached in time,
+    /// so the caller can say the persistent copy may remain. The delete stays queued behind any
+    /// write still in flight, and no write started later is undone by it.
     pub(crate) async fn clear(&self, key: &str) -> Result<(), BackendUnavailable> {
         self.session().remove(key);
+        let epoch = self.bump(key);
         let owned = key.to_owned();
-        let result = self.run(move |b| b.delete(&owned)).await;
+        let result = self.mutate(key, epoch, move |b| b.delete(&owned)).await;
         if result.is_err() {
             self.fell_back.store(true, Ordering::SeqCst);
         }
