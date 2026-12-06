@@ -22,7 +22,7 @@
 
 ## Turn events
 
-Per call the order is `ToolProposed`, `ApprovalRequested`, `ApprovalDecision`, `ToolStarted`, `ToolFinished`. `ToolStarted` follows a final allow decision and is never emitted for a denied or cancelled call. `TextDelta` and `ToolOutput` are best-effort and coalesced; `AssistantMessage`, `ToolFinished` and `TurnFinished` are lossless and authoritative.
+Per call the order is `ToolProposed`, `ApprovalRequested`, `ApprovalDecision`, `ToolStarted`, `ToolFinished`. `ToolStarted` follows a final allow decision and is never emitted for a denied or cancelled call. `TextDelta` and `ToolOutput` are best-effort and coalesced; `AssistantMessage`, `ToolFinished` and `TurnFinished` are lossless and authoritative until shutdown begins, after which undelivered events are abandoned.
 
 `TurnOutcome` is `Completed`, `Cancelled`, `Failed`, `ToolBudgetExceeded`, `ContextExhausted` or `UnsupportedContent`. After `UnsupportedContent` the runtime emits `NewSessionRequired` and refuses submissions until `NewSession`. `ContextExhausted` discards nothing: history is unchanged and no model call is made.
 
