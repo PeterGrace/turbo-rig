@@ -1,17 +1,22 @@
 //! One approval gate for all registered built-in and MCP tools.
 //!
 //! Registration and resolution are trusted controller APIs, never model tools.
+mod auto;
 mod broker;
 mod grants;
 mod guarded;
 mod policy;
+mod prompt;
 
 pub use crate::config::ApprovalMode;
+pub use auto::{AutoConfig, AutoEvaluator, AutoVerdict, proposal_digest};
 pub use broker::ApprovalBroker;
 pub use guarded::GuardedExecutor;
 pub use policy::{
-    ApprovalAction, Decision, DecisionRecord, SourceKind, ToolIdentity, ToolOutcome, ToolProposal,
+    ApprovalAction, AutoProvenance, Decision, DecisionRecord, SourceKind, ToolIdentity,
+    ToolOutcome, ToolProposal,
 };
+pub use prompt::{AutoPrompt, PromptSource};
 
 use crate::{
     AppError, AppFuture, CallId,
@@ -75,6 +80,9 @@ struct State {
     // Never evict IDs: exceeding the session budget fails closed rather than enabling replay.
     used: BTreeSet<CallId>,
     revision: u64,
+    evaluator: Option<Arc<AutoEvaluator>>,
+    // Latest user submission, a bounded excerpt of context for the Auto evaluator.
+    task: String,
 }
 struct Inner {
     paths: ConfigPaths,

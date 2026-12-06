@@ -1,14 +1,16 @@
 # Approval gate
 
 T03 supplies the headless manual gate, not real coding tools, Rig orchestration, MCP
-connections, a terminal dialog, or model-based Auto evaluation.
+connections, or a terminal dialog. Model-based Auto evaluation is described in
+[auto-approval.md](auto-approval.md).
 
 ## Policy and breadth
 
 Every registered tool enters the same gate, including reads. Policy checks cancellation,
 registered identity, actual arguments, canonical cwd, project identity, configuration generation,
 and disk/trust freshness before considering dangerous bypass, a matching tool/source grant,
-or Ask/Auto. Auto currently asks: no evaluator is installed.
+or Ask/Auto. In Auto mode the installed evaluator is consulted only after dangerous bypass and
+grants; without one Auto asks.
 
 A tool grant binds source kind, stable source ID, tool name, source fingerprint, and the reviewed
 schema/description fingerprint. A source grant intentionally includes future tools and changed
@@ -61,8 +63,9 @@ show actual arguments, cwd (including outside-project access), preview, source/n
 grant breadth, with display sanitization/redaction as needed. Events carry no proposal arguments,
 preview, endpoint, credential, or backend error text. `ApprovalAttemptRejected` is not a terminal
 decision for an existing call with that ID; the controller must not dismiss the original prompt
-on duplicate-attempt rejection. Decision reasons are fixed strings bounded
-to 160 characters. Proposal/outcome Debug omits sensitive content. Arbitrary user tool input
+on duplicate-attempt rejection. Decision reasons are bounded to 160 characters with control
+characters removed; they are fixed strings except an Auto verdict's reason, which is untrusted
+model text and must be displayed as data. Proposal/outcome Debug omits sensitive content. Arbitrary user tool input
 can still contain sensitive data; do not persist raw proposals or raw backend output.
 
 `resolve` binds an action to the stored proposal, not a replacement payload. A private permit

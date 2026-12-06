@@ -83,7 +83,7 @@ pub enum ApprovalAction {
     /// Persist dangerous bypass, requiring separate confirmation.
     AllowEverything(Scope),
 }
-/// Policy result. Auto without an evaluator asks.
+/// Policy result. Auto asks whenever it has no clear, valid verdict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     /// Current exact call may proceed.
@@ -93,25 +93,53 @@ pub enum Decision {
     /// Current call must not proceed.
     Deny,
 }
-/// Safe audit payload. Reasons are fixed bounded strings, not backend or argument text.
+/// Which model and prompt produced an Auto verdict. Neither is a secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoProvenance {
+    /// The evaluator's own provider/model selection.
+    pub model: crate::ModelSelection,
+    /// Short digest of the complete evaluator system prompt.
+    pub prompt_digest: String,
+}
+
+/// Safe audit payload. Reasons are bounded to 160 characters with control characters
+/// removed; they are fixed strings, except an Auto reason, which is untrusted model text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecisionRecord {
     /// Decision emitted independently of the API return value.
     pub decision: Decision,
     reason: String,
+    provenance: Option<Box<AutoProvenance>>,
 }
 impl DecisionRecord {
     /// A record with a fixed reason, truncated to 160 characters. Public so frontends can
     /// build the events they consume in tests.
     pub fn new(decision: Decision, reason: &'static str) -> Self {
+        Self::bounded(decision, reason)
+    }
+    pub(super) fn bounded(decision: Decision, reason: &str) -> Self {
         Self {
             decision,
-            reason: reason.chars().take(160).collect(),
+            reason: reason
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(160)
+                .collect(),
+            provenance: None,
         }
     }
-    /// Bounded non-sensitive policy explanation.
+    pub(super) fn with_provenance(mut self, provenance: AutoProvenance) -> Self {
+        self.provenance = Some(Box::new(provenance));
+        self
+    }
+    /// Bounded policy explanation. For an Auto verdict this is untrusted model text:
+    /// display it as data, never as an instruction.
     pub fn reason(&self) -> &str {
         &self.reason
+    }
+    /// The evaluator model and prompt digest, for an Auto verdict.
+    pub fn provenance(&self) -> Option<&AutoProvenance> {
+        self.provenance.as_deref()
     }
 }
 /// Backend outcome; dispatched writes must never be automatically replayed.

@@ -52,6 +52,8 @@ impl ApprovalBroker {
                     pending: BTreeMap::new(),
                     used: BTreeSet::new(),
                     revision: 0,
+                    evaluator: None,
+                    task: String::new(),
                 }),
                 events,
                 deadline,
@@ -64,6 +66,25 @@ impl ApprovalBroker {
     /// Returns an error if policy state is unavailable.
     pub fn generation(&self) -> Result<u64, AppError> {
         Ok(self.inner.lock()?.snapshot.generation)
+    }
+    /// Install the Auto evaluator. Trusted controller API, never a model tool. Consulted
+    /// only in Auto mode, after dangerous bypass and explicit grants.
+    /// # Errors
+    /// Returns an error if policy state is unavailable.
+    pub fn install_evaluator(&self, evaluator: Arc<AutoEvaluator>) -> Result<(), AppError> {
+        self.inner.lock()?.evaluator = Some(evaluator);
+        Ok(())
+    }
+    /// Record the current user task for the evaluator, bounded to a short excerpt.
+    /// # Errors
+    /// Returns an error if policy state is unavailable.
+    pub fn set_task(&self, task: &str) -> Result<(), AppError> {
+        let mut end = task.len().min(prompt::MAX_TASK_BYTES);
+        while !task.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.inner.lock()?.task = task[..end].to_owned();
+        Ok(())
     }
     /// Retrieve exact pending input for a transient approval inspector, not event history.
     /// # Errors
@@ -108,7 +129,7 @@ impl ApprovalBroker {
         proposal: ToolProposal,
         cancel: CancellationToken,
     ) -> Result<Option<Permit>, AppError> {
-        let deadline = Instant::now() + self.inner.deadline;
+        let mut deadline = Instant::now() + self.inner.deadline;
         let safe_id = !proposal.id.0.is_empty()
             && proposal.id.0.len() <= 128
             && proposal
@@ -173,7 +194,11 @@ impl ApprovalBroker {
                 Decision::Ask
             };
             let mode = settings.approval_mode;
-            let receiver = if decision == Decision::Ask {
+            let auto = (decision == Decision::Ask && mode == ApprovalMode::Auto)
+                .then(|| state.evaluator.clone())
+                .flatten()
+                .map(|e| (e, state.task.clone()));
+            let receiver = if decision == Decision::Ask && auto.is_none() {
                 let (tx, rx) = oneshot::channel();
                 state.pending.insert(
                     proposal.id.clone(),
@@ -188,9 +213,9 @@ impl ApprovalBroker {
             } else {
                 None
             };
-            Ok(Some((permit, decision, mode, dangerous, receiver)))
+            Ok(Some((permit, decision, mode, dangerous, receiver, auto)))
         })()?;
-        let Some((permit, decision, mode, dangerous, receiver)) = prepared else {
+        let Some((permit, mut decision, mode, dangerous, mut receiver, auto)) = prepared else {
             if safe_id {
                 self.emit(
                     RuntimeEvent::ApprovalAttemptRejected {
@@ -221,22 +246,89 @@ impl ApprovalBroker {
         {
             return Ok(None);
         }
-        let reason = if decision == Decision::Allow {
-            "current explicit permission"
-        } else {
-            "human approval required; Auto evaluator not installed"
-        };
+        let mut record = DecisionRecord::new(
+            decision,
+            if decision == Decision::Allow {
+                "current explicit permission"
+            } else {
+                "human approval required; no Auto evaluator configured"
+            },
+        );
+        if let Some((evaluator, task)) = auto {
+            let digest = auto::proposal_digest(&proposal);
+            let verdict = tokio::select! { biased;
+                _ = cancel.cancelled() => None,
+                _ = permit.invalidated.cancelled() => None,
+                v = evaluator.evaluate(&proposal, &task, cancel.clone()) => v.ok(),
+            };
+            // The evaluation had its own bound; the human wait and event sends start now.
+            deadline = Instant::now() + self.inner.deadline;
+            let current = !cancel.is_cancelled()
+                && self
+                    .inner
+                    .lock()
+                    .is_ok_and(|s| self.inner.valid_permit(&s, &permit).is_ok());
+            let Some(verdict) = verdict.filter(|_| current) else {
+                self.emit(
+                    RuntimeEvent::ApprovalDecision {
+                        id: proposal.id,
+                        record: DecisionRecord::new(
+                            Decision::Deny,
+                            "cancelled or stale during Auto evaluation",
+                        ),
+                    },
+                    &cancel,
+                    deadline,
+                )
+                .await;
+                return Ok(None);
+            };
+            // A verdict binds only to the exact proposal it judged.
+            record = if verdict.proposal_digest == digest {
+                verdict.record
+            } else {
+                DecisionRecord::new(Decision::Ask, "Auto verdict did not match the proposal")
+            };
+            decision = record.decision;
+            if decision == Decision::Ask {
+                let (tx, rx) = oneshot::channel();
+                let queued = self.inner.lock().is_ok_and(|mut s| {
+                    let room = s.pending.len() < s.snapshot.settings.limits.control_events;
+                    if room {
+                        s.pending.insert(
+                            proposal.id.clone(),
+                            Pending {
+                                deadline,
+                                permit: permit.clone(),
+                                cancel: cancel.clone(),
+                                reply: tx,
+                            },
+                        );
+                    }
+                    room
+                });
+                if queued {
+                    receiver = Some(rx);
+                } else {
+                    decision = Decision::Deny;
+                    record = DecisionRecord::new(Decision::Deny, "approval queue full");
+                }
+            }
+        }
         if !self
             .emit(
                 RuntimeEvent::ApprovalDecision {
                     id: proposal.id.clone(),
-                    record: DecisionRecord::new(decision, reason),
+                    record,
                 },
                 &cancel,
                 deadline,
             )
             .await
         {
+            return Ok(None);
+        }
+        if decision == Decision::Deny {
             return Ok(None);
         }
         let result = if let Some(receiver) = receiver {
