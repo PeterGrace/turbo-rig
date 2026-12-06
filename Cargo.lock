@@ -3615,6 +3615,7 @@ dependencies = [
 name = "turbo-rig-core"
 version = "0.1.0"
 dependencies = [
+ "async-stream",
  "futures",
  "globset",
  "ignore",
@@ -3622,6 +3623,7 @@ dependencies = [
  "regex",
  "rig-agent",
  "rig-core",
+ "rig-reqwest",
  "rig-rmcp",
  "rmcp",
  "rustix",

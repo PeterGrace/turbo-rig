@@ -4,6 +4,8 @@ Distilled from okf_mcp's workflow incidents and reviews; implementation-specific
 
 ## Execution and supervision
 
+- **A serial fixture can hide missing synchronization.** Exercise concurrent requests with an independently accepting fixture and prove the regression fails when the target lock is removed; a timeout against a serial fake is not evidence of serialization.
+
 - **A timeout must bound shutdown too.** A command that ignores TERM can consume its whole shutdown grace after its run budget. Reserve cleanup time inside outer deadlines; test a stubborn child and assert actual elapsed time, not just tick counts.
 - **Closing a descriptor is not always releasing a lock.** Forked children can retain an advisory lock through inherited descriptors until exec. Release the owned lock explicitly when its guard ends; regress a retained duplicate and a delayed child exec before attributing parallel failures to flakes.
 - **Captured output can defeat a timeout.** A detached descendant holding a command-substitution pipe open prevents EOF after its parent exits. Capture bounded calls to registered temporary files with closed stdin; test a detached output holder and preserve partial output. Use `agentic_run_captured`, not `$(agentic_run_bounded ...)`.
