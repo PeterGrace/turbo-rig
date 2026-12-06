@@ -26,6 +26,14 @@ pub(crate) enum Endpoint {
     Http { url: String },
 }
 
+/// OAuth settings of an HTTP server entry. None of these is a secret.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OAuthSettings {
+    pub client_id: Option<String>,
+    pub redirect_uri: Option<String>,
+    pub scopes: Vec<String>,
+}
+
 /// A validated server entry.
 #[derive(Clone, Debug)]
 pub(crate) struct ServerSpec {
@@ -35,6 +43,8 @@ pub(crate) struct ServerSpec {
     pub auth: AuthMode,
     /// Name of the environment variable holding the credential, if any.
     pub credential: Option<String>,
+    /// Present for HTTP entries; used only with [`AuthMode::OAuth`].
+    pub oauth: OAuthSettings,
     /// Binds the endpoint or launch command, credential reference and identity.
     pub fingerprint: Fingerprint,
 }
@@ -64,7 +74,7 @@ fn loopback(host: &url::Host<&str>) -> bool {
 
 /// Accept HTTPS, or HTTP only to a loopback host; refuse embedded credentials and any
 /// query or fragment (secrets and state do not belong in a configured URL).
-fn valid_url(raw: &str) -> bool {
+pub(crate) fn valid_url(raw: &str) -> bool {
     let Ok(url) = url::Url::parse(raw) else {
         return false;
     };
@@ -99,6 +109,7 @@ impl ServerSpec {
                 "server name must be 1-32 of A-Z a-z 0-9 _ - without __ or trailing _",
             ));
         }
+        let mut oauth = OAuthSettings::default();
         let (endpoint, enabled, auth, credential) = match server {
             McpServer::Stdio {
                 command,
@@ -125,13 +136,36 @@ impl ServerSpec {
                 enabled,
                 auth,
                 credential,
-                ..
+                client_id,
+                redirect_uri,
+                scopes,
             } => {
                 if !valid_url(url) {
                     return Err(invalid(
                         "http url must be https (or loopback http) without credentials or query",
                     ));
                 }
+                if redirect_uri.as_deref().is_some_and(|r| !valid_url(r)) {
+                    return Err(invalid(
+                        "oauth redirect_uri must be https (or loopback http) without credentials or query",
+                    ));
+                }
+                if client_id.as_deref().is_some_and(|c| {
+                    c.is_empty() || c.len() > 512 || c.chars().any(char::is_control)
+                }) || scopes.len() > 32
+                    || scopes.iter().any(|s| {
+                        s.is_empty()
+                            || s.len() > 128
+                            || s.chars().any(|c| c.is_control() || c.is_whitespace())
+                    })
+                {
+                    return Err(invalid("oauth client_id or scopes are invalid"));
+                }
+                oauth = OAuthSettings {
+                    client_id: client_id.clone(),
+                    redirect_uri: redirect_uri.clone(),
+                    scopes: scopes.clone(),
+                };
                 (
                     Endpoint::Http { url: url.clone() },
                     *enabled,
@@ -156,7 +190,20 @@ impl ServerSpec {
                 parts.extend(args.iter().map(String::as_str));
                 fingerprint(&parts)
             }
-            Endpoint::Http { url } => fingerprint(&["http", id.0.as_str(), url.as_str(), cred]),
+            Endpoint::Http { url } => {
+                let mut parts = vec!["http", id.0.as_str(), url.as_str(), cred];
+                // The credential binding of an OAuth server includes who it signs in as, so a
+                // changed client, redirect or scope set invalidates grants made for the old one.
+                let mut scopes = oauth.scopes.clone();
+                scopes.sort();
+                if auth == AuthMode::OAuth {
+                    parts.push("oauth");
+                    parts.push(oauth.client_id.as_deref().unwrap_or(""));
+                    parts.push(oauth.redirect_uri.as_deref().unwrap_or(""));
+                    parts.extend(scopes.iter().map(String::as_str));
+                }
+                fingerprint(&parts)
+            }
         };
         Ok(Self {
             id: id.clone(),
@@ -164,6 +211,7 @@ impl ServerSpec {
             enabled,
             auth,
             credential: credential.clone(),
+            oauth,
             fingerprint,
         })
     }

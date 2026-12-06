@@ -23,7 +23,8 @@ use secrecy::{ExposeSecret, SecretString};
 use tokio::{io::AsyncBufReadExt, process::Child, sync::Notify, task::JoinHandle};
 
 use super::{
-    McpError, McpErrorKind,
+    AccessTokens, McpError, McpErrorKind,
+    bearer::BearerClient,
     config::{Endpoint, ServerSpec},
 };
 use crate::tools::sanitize::OutputSanitizer;
@@ -223,6 +224,7 @@ fn classify(error: &rmcp::service::ClientInitializeError, http: bool) -> McpErro
 pub(super) async fn launch(
     spec: &ServerSpec,
     token: Option<SecretString>,
+    oauth: Option<Arc<dyn AccessTokens>>,
     deadline: Duration,
     cancel: &tokio_util::sync::CancellationToken,
     diagnostics: Arc<Diagnostics>,
@@ -314,8 +316,20 @@ pub(super) async fn launch(
             config.auth_header = token.map(|t| t.expose_secret().to_owned());
             // A recovered session would resend POSTs; a possibly executed call is never replayed.
             config.reinit_on_expired_session = false;
-            let transport = StreamableHttpClientTransport::from_config(config);
-            let service = serve(handler, transport, deadline, cancel, true).await?;
+            let service = match oauth {
+                // Each request asks for the current token, so a refresh needs no reconnect.
+                Some(tokens) => {
+                    let transport = StreamableHttpClientTransport::with_client(
+                        BearerClient::new(tokens),
+                        config,
+                    );
+                    serve(handler, transport, deadline, cancel, true).await?
+                }
+                None => {
+                    let transport = StreamableHttpClientTransport::from_config(config);
+                    serve(handler, transport, deadline, cancel, true).await?
+                }
+            };
             Ok(Launched {
                 service,
                 changed,

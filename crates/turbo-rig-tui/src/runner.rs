@@ -24,7 +24,7 @@ use tokio::{
 };
 use turbo_rig_core::{
     AppError, AppFuture, CallId, RuntimeCommand, RuntimeEvent, approval::ToolProposal,
-    runtime::RuntimeHandle,
+    auth::AuthEvent, runtime::RuntimeHandle,
 };
 
 use crate::app::TuiApp;
@@ -42,6 +42,11 @@ pub trait RuntimePort: Clone + Send + Sync + 'static {
     fn proposal(&self, call: &CallId) -> AppFuture<'_, Option<ToolProposal>>;
     /// Stop the runtime.
     fn shutdown(&self) -> AppFuture<'_, ()>;
+    /// The auth-only event channel (consent URLs and sign-in results), once; `None` when the
+    /// port has none.
+    fn take_auth_events(&self) -> Option<mpsc::Receiver<AuthEvent>> {
+        None
+    }
 }
 
 impl RuntimePort for RuntimeHandle {
@@ -53,6 +58,9 @@ impl RuntimePort for RuntimeHandle {
     }
     fn shutdown(&self) -> AppFuture<'_, ()> {
         RuntimeHandle::shutdown(self)
+    }
+    fn take_auth_events(&self) -> Option<mpsc::Receiver<AuthEvent>> {
+        RuntimeHandle::take_auth_events(self)
     }
 }
 
@@ -134,7 +142,11 @@ impl Lanes {
                     self.cancels.fetch_add(1, Ordering::SeqCst);
                     &self.urgent
                 }
-                RuntimeCommand::ResolveApproval { .. } => &self.urgent,
+                RuntimeCommand::ResolveApproval { .. }
+                | RuntimeCommand::BeginSignIn(_)
+                | RuntimeCommand::CompleteSignIn { .. }
+                | RuntimeCommand::CancelSignIn(_)
+                | RuntimeCommand::SignOut(_) => &self.urgent,
                 _ => &self.ordered,
             };
             let stamp = self.cancels.load(Ordering::SeqCst);
@@ -181,6 +193,7 @@ where
         cancels,
     };
     let mut fetches = Fetches::default();
+    let mut auth = port.take_auth_events();
     let mut tick = interval(FRAME);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut dirty = true;
@@ -196,6 +209,10 @@ where
                         Err(_) => break,
                     }
                 }
+                dirty = true;
+            }
+            Some(event) = next_auth(&mut auth) => {
+                app.auth_event(event);
                 dirty = true;
             }
             Some(joined) = fetches.set.join_next_with_id(), if !fetches.set.is_empty() => {
@@ -265,6 +282,20 @@ where
     tasks.abort_all();
     fetches.set.abort_all();
     result
+}
+
+/// The next auth event, or never when the port has no auth channel or it closed.
+async fn next_auth(auth: &mut Option<mpsc::Receiver<AuthEvent>>) -> Option<AuthEvent> {
+    match auth {
+        Some(rx) => match rx.recv().await {
+            Some(event) => Some(event),
+            None => {
+                *auth = None;
+                std::future::pending().await
+            }
+        },
+        None => std::future::pending().await,
+    }
 }
 
 fn apply_runtime<P: RuntimePort>(

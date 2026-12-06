@@ -1,0 +1,58 @@
+# Sign in to an OAuth-protected MCP server
+
+turbo-rig signs in to a remote MCP server (Streamable HTTP) with OAuth 2.1 and PKCE (S256). It
+does not run a local web server: you open the consent address in any browser, then paste the
+address the browser was sent to back into turbo-rig. This works over SSH and in containers.
+
+Compatibility with a specific hosted service (for example Telekin) has not been verified; only
+fake issuer and resource services are covered by tests.
+
+## Configure the server
+
+In `mcp.json`:
+
+```json
+{ "mcpServers": { "docs": {
+  "transport": "http", "url": "https://mcp.example.com/mcp", "auth": "oauth",
+  "client_id": "optional-preregistered-public-client",
+  "redirect_uri": "http://127.0.0.1:47683/callback",
+  "scopes": ["read"]
+} } }
+```
+
+- `client_id` is optional. Without it turbo-rig registers a public client dynamically, which
+  needs an issuer that offers registration; otherwise configure a `client_id`.
+- `redirect_uri` is optional and defaults to `http://127.0.0.1:47683/callback`. Nothing
+  listens there. A configured value must be HTTPS or a loopback HTTP address, and must be
+  allowed for your client at the issuer.
+- `scopes` is optional; empty lets the server's metadata decide.
+
+Changing the server URL, client, redirect or scopes starts a separate credential: tokens are
+never reused across those changes, or between server names.
+
+## Sign in
+
+1. Open the MCP menu (Alt-C). A server that needs credentials lists `Sign in: <name>`.
+2. Open the shown address in a browser (select and copy it; it is wrapped, so join the lines)
+   and approve.
+3. The browser is sent to the redirect address and normally shows a connection error. Copy that
+   page's full address from the address bar.
+4. Paste it into the dialog (the text is hidden) and press Enter. turbo-rig checks it, exchanges
+   the code once and connects.
+
+The pasted address must be exactly the redirect you configured plus `code` and `state`
+(and `iss` when the issuer sends it). A different state, host, port, path, issuer, a repeated
+or extra parameter, a fragment or any whitespace is refused with a fixed message and you can
+paste again (a few tries per sign-in). A sign-in expires after ten minutes; Esc cancels it.
+
+## Sign out
+
+MCP menu, `Sign out: <name>`: the server is disconnected and its stored credentials removed.
+
+## Where credentials live
+
+The OS credential store (the keyring on Linux through the Secret Service, Keychain on macOS,
+Credential Manager on Windows). If it is locked or missing, turbo-rig says so and keeps the
+sign-in in memory for this run only; it is lost on exit. There is never a plaintext file
+fallback. Several turbo-rig processes share one credential and refresh it one at a time under a
+lock file in `<global settings dir>/locks/` (owner-only; it holds no secrets).

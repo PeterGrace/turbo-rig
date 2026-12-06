@@ -33,6 +33,7 @@ use self::{
     mcp_lanes::McpLanes,
     turn::TurnReport,
 };
+use crate::ServerId;
 use crate::{
     AppError, AppFuture, CallId, ModelSelection, RuntimeCommand, RuntimeEvent, TurnId, TurnOutcome,
     approval::{Decision, ToolProposal},
@@ -99,6 +100,9 @@ pub struct RuntimeOptions {
     /// Connect every enabled MCP server at start and after each reload or new session.
     /// Servers in untrusted project files are not in the effective settings, so never start.
     pub auto_connect_mcp: bool,
+    /// OAuth sign-in for MCP servers configured with `auth = "oauth"`. Without it such
+    /// servers stay unauthenticated.
+    pub oauth: Option<crate::auth::OAuthService>,
 }
 impl Default for RuntimeOptions {
     fn default() -> Self {
@@ -106,6 +110,7 @@ impl Default for RuntimeOptions {
             approval_deadline: Duration::from_secs(600),
             on_backpressure: None,
             auto_connect_mcp: true,
+            oauth: None,
         }
     }
 }
@@ -167,13 +172,25 @@ impl Runtime {
     /// # Errors
     /// Returns an error when limits are invalid or the approval gate cannot be bound.
     pub fn start(config: RuntimeConfig, events: Events) -> Result<RuntimeHandle, AppError> {
+        Self::start_with_options(config, events, RuntimeOptions::default())
+    }
+
+    /// Start with real providers and explicit options (for example an OAuth service).
+    ///
+    /// # Errors
+    /// Returns an error when limits are invalid or the approval gate cannot be bound.
+    pub fn start_with_options(
+        config: RuntimeConfig,
+        events: Events,
+        options: RuntimeOptions,
+    ) -> Result<RuntimeHandle, AppError> {
         Self::start_with(
             config,
             events,
             Arc::new(|snapshot| {
                 Ok(Arc::new(ProviderRegistry::from_config(snapshot)?) as Arc<dyn ModelSource>)
             }),
-            RuntimeOptions::default(),
+            options,
         )
     }
 
@@ -196,6 +213,7 @@ impl Runtime {
             probe: options.on_backpressure.clone(),
         };
         let forwarder = tokio::spawn(forward(irx, events));
+        let (auth_tx, auth_rx) = mpsc::channel(limits.control_events);
         let (host, source) = match build_host(&config, &config.snapshot, &hub, &models, &options) {
             Ok(built) => built,
             Err(e) => {
@@ -233,6 +251,7 @@ impl Runtime {
             grace: limits.shutdown_grace,
             mcp_reload_pending: None,
             mcp: McpLanes::new(stop.clone()),
+            auth: auth_tx,
         };
         let mut actor = actor;
         actor.auto_connect(0);
@@ -245,6 +264,7 @@ impl Runtime {
             stop,
             send_timeout: limits.shutdown_grace,
             grace: limits.shutdown_grace,
+            auth_events: Arc::new(Mutex::new(Some(auth_rx))),
         })
     }
 }
@@ -269,8 +289,24 @@ fn build_host(
         snapshot.clone(),
         hub,
         options.approval_deadline,
+        options.oauth.clone(),
     )?;
     Ok((host, source))
+}
+
+fn auth_error(error: &AppError) -> crate::auth::OAuthError {
+    match error {
+        AppError::OAuth(e) => *e,
+        _ => crate::auth::OAuthError::new(
+            crate::auth::OAuthErrorKind::Exchange,
+            "the sign-in step failed",
+        ),
+    }
+}
+
+/// Deliver an auth event, bounded so a consumer that stopped reading cannot stall a lane.
+async fn send_auth(tx: &mpsc::Sender<crate::auth::AuthEvent>, event: crate::auth::AuthEvent) {
+    let _ = tokio::time::timeout(Duration::from_secs(5), tx.send(event)).await;
 }
 
 /// Single ordered path to the consumer. Observing a final Allow decision here lets the
@@ -302,9 +338,17 @@ pub struct RuntimeHandle {
     stop: CancellationToken,
     send_timeout: Duration,
     grace: Duration,
+    auth_events: Arc<Mutex<Option<mpsc::Receiver<crate::auth::AuthEvent>>>>,
 }
 
 impl RuntimeHandle {
+    /// The auth-only channel (consent URLs, sign-in results), once. It is separate from the
+    /// runtime event stream so a sign-in URL never reaches history or logs.
+    #[must_use]
+    pub fn take_auth_events(&self) -> Option<mpsc::Receiver<crate::auth::AuthEvent>> {
+        self.auth_events.lock().ok()?.take()
+    }
+
     async fn post(&self, message: Message) -> Result<(), AppError> {
         let lane = match &message {
             Message::Command(
@@ -433,6 +477,7 @@ struct Actor {
     grace: Duration,
     /// Sequence number of a `ReloadMcp` waiting for a turn boundary.
     mcp_reload_pending: Option<u64>,
+    auth: mpsc::Sender<crate::auth::AuthEvent>,
     /// MCP lifecycle work running beside the actor in per-server command order; aborted
     /// at shutdown.
     mcp: McpLanes,
@@ -659,8 +704,106 @@ impl Actor {
                     self.reload_mcp(seq);
                 }
             }
+            RuntimeCommand::BeginSignIn(server) => self.begin_sign_in(server),
+            RuntimeCommand::CompleteSignIn {
+                server,
+                flow,
+                callback,
+            } => self.complete_sign_in(server, flow, callback, seq),
+            RuntimeCommand::CancelSignIn(flow) => {
+                if let Some(oauth) = &self.host.oauth {
+                    oauth.cancel_flow(&flow);
+                }
+            }
+            RuntimeCommand::SignOut(server) => self.sign_out(server, seq),
             RuntimeCommand::Shutdown => {}
         }
+    }
+
+    fn oauth_for(&mut self, server: &ServerId) -> Option<crate::auth::OAuthService> {
+        let found = self
+            .host
+            .oauth
+            .clone()
+            .filter(|_| self.host.mcp.status(server).is_some());
+        if found.is_none() {
+            self.error("sign-in is not available for that server");
+        }
+        found
+    }
+
+    fn begin_sign_in(&mut self, server: ServerId) {
+        use crate::auth::AuthEvent;
+        let Some(oauth) = self.oauth_for(&server) else {
+            return;
+        };
+        let (auth, cancel) = (self.auth.clone(), self.stop.child_token());
+        self.mcp.enqueue(&server.clone(), async move {
+            let event = match oauth.begin(&server, cancel).await {
+                Ok(pending) => AuthEvent::SignInReady { server, pending },
+                Err(error) => AuthEvent::Failed {
+                    server,
+                    error: auth_error(&error),
+                },
+            };
+            send_auth(&auth, event).await;
+            if oauth.take_store_notice() {
+                send_auth(&auth, AuthEvent::SessionOnly).await;
+            }
+        });
+    }
+
+    fn complete_sign_in(
+        &mut self,
+        server: ServerId,
+        flow: crate::FlowId,
+        callback: crate::auth::SensitiveUrl,
+        seq: u64,
+    ) {
+        use crate::auth::AuthEvent;
+        let Some(oauth) = self.oauth_for(&server) else {
+            return;
+        };
+        let (auth, mcp) = (self.auth.clone(), self.host.mcp.clone());
+        let cancel = self.mcp.connect_token(&server, seq);
+        self.mcp.enqueue(&server.clone(), async move {
+            match oauth.complete(&flow, callback).await {
+                Ok(()) => {
+                    send_auth(&auth, AuthEvent::SignedIn(server.clone())).await;
+                    if oauth.take_store_notice() {
+                        send_auth(&auth, AuthEvent::SessionOnly).await;
+                    }
+                    if let Some(cancel) = cancel {
+                        let _ = mcp.connect(&server, cancel).await;
+                    }
+                }
+                Err(error) => {
+                    let error = auth_error(&error);
+                    send_auth(&auth, AuthEvent::Failed { server, error }).await;
+                }
+            }
+        });
+    }
+
+    fn sign_out(&mut self, server: ServerId, seq: u64) {
+        use crate::auth::AuthEvent;
+        let Some(oauth) = self.oauth_for(&server) else {
+            return;
+        };
+        // The connection goes first, and cancels connects queued before it.
+        self.mcp.disconnect(&server, seq);
+        let (auth, mcp) = (self.auth.clone(), self.host.mcp.clone());
+        self.mcp.enqueue(&server.clone(), async move {
+            let _ = mcp.disconnect(&server).await;
+            let event = match oauth.logout(&server).await {
+                Ok(()) => AuthEvent::SignedOut(server),
+                Err(error) => AuthEvent::Failed {
+                    server,
+                    error: auth_error(&error),
+                },
+            };
+            send_auth(&auth, event).await;
+        });
     }
 
     /// Disconnect every server, then reconnect the enabled ones a disconnect sent after

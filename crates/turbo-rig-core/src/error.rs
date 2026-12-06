@@ -49,4 +49,7 @@ pub enum AppError {
     /// An MCP connection could not be established or used; the text is a fixed safe message.
     #[error("MCP connection unavailable: {0}")]
     McpUnavailable(&'static str),
+    /// A sign-in step failed; the text is fixed and safe to show.
+    #[error("sign-in failed: {0}")]
+    OAuth(crate::auth::OAuthError),
 }

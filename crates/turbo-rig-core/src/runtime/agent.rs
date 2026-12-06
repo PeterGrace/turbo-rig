@@ -106,6 +106,8 @@ pub(super) struct Host {
     pub builtin: BuiltinTools,
     /// MCP connections; their tools exist only as registrations in `executor`.
     pub mcp: McpManager,
+    /// Sign-in service shared by every generation, when the program provides one.
+    pub oauth: Option<crate::auth::OAuthService>,
     pub project_root: PathBuf,
     pub limits: Limits,
     /// Calls whose incremental output may still be forwarded.
@@ -151,6 +153,7 @@ impl Host {
         snapshot: ConfigSnapshot,
         hub: &Hub,
         approval_deadline: std::time::Duration,
+        oauth: Option<crate::auth::OAuthService>,
     ) -> Result<Self, AppError> {
         let broker = ApprovalBroker::new(
             paths.clone(),
@@ -162,7 +165,13 @@ impl Host {
         let executor = GuardedExecutor::new(broker.clone());
         let limits = snapshot.settings.limits.clone();
         let builtin = BuiltinTools::register(&executor, &paths.project_root, &limits)?;
-        let mcp = McpManager::new(&snapshot, hub.tx.clone())?;
+        let mcp = match &oauth {
+            Some(service) => {
+                service.configure(&snapshot);
+                McpManager::with_credentials(&snapshot, hub.tx.clone(), Arc::new(service.clone()))?
+            }
+            None => McpManager::new(&snapshot, hub.tx.clone())?,
+        };
         mcp.bind(executor.clone())?;
         let (tx, mut rx) = mpsc::channel::<OutputChunk>(limits.control_events);
         builtin.set_output_channel(tx);
@@ -180,6 +189,7 @@ impl Host {
             executor,
             builtin,
             mcp,
+            oauth,
             project_root: paths.project_root.clone(),
             limits,
             outputs,

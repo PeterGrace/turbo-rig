@@ -1,6 +1,7 @@
 //! Shared contracts for the turbo-rig runtime.
 
 pub mod approval;
+pub mod auth;
 pub mod config;
 pub mod mcp;
 pub mod providers;

@@ -67,6 +67,9 @@ pub enum McpServer {
         client_id: Option<String>,
         /// Explicit OAuth redirect URI.
         redirect_uri: Option<String>,
+        /// OAuth scopes to request; empty lets the server's metadata decide.
+        #[serde(default)]
+        scopes: Vec<String>,
     },
 }
 
