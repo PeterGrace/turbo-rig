@@ -139,6 +139,7 @@ fn start(script: Vec<Step>) -> Session {
         RuntimeOptions {
             approval_deadline: Duration::from_secs(60),
             on_backpressure: None,
+            ..RuntimeOptions::default()
         },
     )
     .unwrap();

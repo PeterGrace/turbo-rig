@@ -2,6 +2,8 @@ use super::*;
 use std::task::Poll;
 
 /// Sole dispatch owner. There is no backend lookup or unguarded execution API.
+/// Clones share one broker and registry, so a clone can register but never bypass it.
+#[derive(Clone)]
 pub struct GuardedExecutor {
     broker: ApprovalBroker,
 }

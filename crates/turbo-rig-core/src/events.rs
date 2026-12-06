@@ -1,4 +1,6 @@
-use crate::{CallId, ModelSelection, TurnId, approval::ApprovalAction};
+use crate::{
+    CallId, ModelSelection, ServerId, TurnId, approval::ApprovalAction, mcp::ServerStatus,
+};
 
 /// Commands accepted by the runtime; later tasks add their own typed payloads.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +25,13 @@ pub enum RuntimeCommand {
     ReloadConfig,
     /// Discard history and approval-ID state, the recovery for unsupported history.
     NewSession,
+    /// Connect a configured, enabled MCP server. Progress is reported as
+    /// [`RuntimeEvent::McpStatus`].
+    ConnectMcp(ServerId),
+    /// Disconnect an MCP server at once; pending calls to it become uncertain.
+    DisconnectMcp(ServerId),
+    /// Disconnect every MCP server and reconnect the enabled ones at the next turn boundary.
+    ReloadMcp,
     /// Stop the runtime.
     Shutdown,
 }
@@ -90,6 +99,13 @@ pub enum RuntimeEvent {
         mode: crate::config::ApprovalMode,
         /// Whether dangerous bypass is effective.
         dangerous: bool,
+    },
+    /// An MCP server's lifecycle state changed. Carries only fixed, safe text.
+    McpStatus {
+        /// Configured server.
+        server: ServerId,
+        /// New status, including the connection generation.
+        status: ServerStatus,
     },
     /// A recoverable, sanitized error message.
     Error(String),
