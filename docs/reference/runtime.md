@@ -18,10 +18,16 @@
 | `ResolveApproval` | Resolves a pending approval through the broker. |
 | `ReloadConfig` | Reloads settings and rebuilds the gate at a turn boundary (`ModelsChanged`, then `ConfigReloaded`). |
 | `NewSession` | Clears history and rebuilds the gate (`ModelsChanged`, then `SessionReset`); refused while a turn runs. |
+| `ResumeSession(id)` | Loads a saved session of this project, repairs it (unanswered calls become `Uncertain`) and replaces the current one. Refused while a turn runs. Emits `SessionResumed` or `SessionResumeFailed`; see [sessions](sessions.md). |
+| `DeleteSession(id)` | Deletes a saved session other than the active one (`SessionDeleted`, then `SessionsListed`). |
 | `ConnectMcp(server)` | Connects one enabled MCP server in the background (`McpStatus` events). Ordered lane; dropped with an `Error` when a later `DisconnectMcp` for the server overtook it. |
 | `DisconnectMcp(server)` | Disconnects one server and unregisters its tools, after the server's earlier lifecycle work, whose pending connects it cancels. Urgent lane. |
 | `ReloadMcp` | Disconnects every server and reconnects the enabled ones, at a turn boundary. Ordered lane. |
 | `Shutdown` | Stops the runtime, including every MCP connection and child process. |
+
+## Sessions
+
+With `RuntimeOptions::sessions` set the runtime announces `SessionActive(id)` at start and after `NewSession`, and `SessionsListed(summaries)` (most recent first) whenever the saved set changes. `SessionResumed { session, model, events, total_events, uncertain_calls, interrupted_turn }` carries at most the last 500 transcript items, rebuilt from validated history. `SessionResumeFailed { session, reason }` leaves the current session untouched. Without a store, resume and delete answer with an `Error`. Files, redaction and safety rules are in [sessions](sessions.md).
 
 ## MCP
 

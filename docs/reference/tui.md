@@ -37,7 +37,11 @@ At least 100 columns: conversation (3/5) and inspector (2/5) side by side. Narro
 | Tab, Shift+Tab | Move focus |
 | PageUp/PageDown, wheel | Scroll the focused pane |
 
-Menus: Project (Reload settings), Session (New session, Cancel turn, Exit), Model (configured models), Help (Keys). MCP lists, for each server configured for OAuth, `Sign in: <server>` when no credentials are stored (or the stored ones were rejected) and `Sign out: <server>` when they are, from configuration and stored state rather than failures seen this run (otherwise a disabled "No server needs sign-in"); Settings is a disabled entry that says it is not available yet; only actions with working commands are bound.
+Menus: Project (Reload settings), Session (New session, Cancel turn, then Resume and Delete entries for up to six other saved sessions of this project, titled by their first message, then Exit), Model (configured models), Help (Keys). MCP lists, for each server configured for OAuth, `Sign in: <server>` when no credentials are stored (or the stored ones were rejected) and `Sign out: <server>` when they are, from configuration and stored state rather than failures seen this run (otherwise a disabled "No server needs sign-in"); Settings is a disabled entry that says it is not available yet; only actions with working commands are bound.
+
+## Resumed sessions
+
+Resume clears the view and rebuilds it from the saved transcript (display only: restored tool entries have no approval or output stream). Interrupted calls are shown as uncertain with a warning that they were not run again. A failed resume says why and keeps the current conversation. See [sessions](sessions.md).
 
 ## Approval dialog
 
@@ -54,4 +58,4 @@ Shows the exact proposal: source, tool, canonical path, an outside-project warni
 
 ## Known gaps
 
-No in-app way to leave dangerous mode (edit the settings, then Project > Reload settings). MCP and Settings dialogs, F3 and F4 arrive with the T11 dialogs. Session persistence is not wired.
+No in-app way to leave dangerous mode (edit the settings, then Project > Reload settings). MCP and Settings dialogs, F3 and F4 arrive with the T11 dialogs.
