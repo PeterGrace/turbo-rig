@@ -8,10 +8,8 @@
 #[path = "support/harness.rs"]
 mod harness;
 #[path = "../../turbo-rig-core/tests/support/mcp.rs"]
-#[allow(dead_code)]
 mod mcp_support;
 #[path = "../../turbo-rig-core/tests/support/oauth.rs"]
-#[allow(dead_code)]
 mod oauth_support;
 #[path = "support/ollama.rs"]
 mod ollama;
