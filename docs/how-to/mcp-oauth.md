@@ -33,8 +33,20 @@ never reused across those changes, or between server names.
 ## Sign in
 
 1. Open the MCP menu (Alt-C). A server that needs credentials lists `Sign in: <name>`.
-2. Open the shown address in a browser (select and copy it; it is wrapped, so join the lines)
-   and approve.
+2. Press `c` to copy the shown address, then open it in a browser and approve. `c` works while
+   nothing is pasted yet (once you paste, letters are typed text).
+   - With a local display (Wayland, X11, macOS, Windows) the address goes to the system
+     clipboard and the dialog says "Copied to clipboard."
+   - Either way turbo-rig also sends it to the terminal clipboard (OSC 52), which works over SSH
+     in terminals that allow it. When the system clipboard is not available the dialog says only
+     "Sent to the terminal clipboard (OSC 52); if nothing was copied, your terminal may not support
+     it", because a terminal never reports whether it copied. Some terminals, and tmux by default,
+     ignore OSC 52.
+   - If nothing copies, press `v`: the address alone fills the screen with no border, then hold
+     Shift and drag to select it (the mouse is captured, so a plain drag does not select). Any
+     key returns to the dialog; Esc there does not cancel the sign-in. A long address still wraps
+     at the screen edge, and the paste step ignores line breaks if you paste it back.
+   Only the consent address is ever copied, never the pasted redirect address or any token.
 3. The browser is sent to the redirect address and normally shows a connection error. Copy that
    page's full address from the address bar.
 4. Paste it into the dialog (the text is hidden) and press Enter. turbo-rig checks it, exchanges

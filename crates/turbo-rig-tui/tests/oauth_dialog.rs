@@ -190,3 +190,146 @@ fn sign_in_then_out_then_in_again_without_restarting() {
         "{shown}"
     );
 }
+
+const CONSENT: &str = "https://issuer.example.com/authorize?state=s1";
+const CONSENT_OSC: &[u8] =
+    b"\x1b]52;c;aHR0cHM6Ly9pc3N1ZXIuZXhhbXBsZS5jb20vYXV0aG9yaXplP3N0YXRlPXMx\x07";
+
+/// A clipboard that records what it was given, or refuses.
+#[derive(Clone, Default)]
+struct FakeClipboard {
+    copies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    refuse: bool,
+}
+
+impl turbo_rig_tui::Clipboard for FakeClipboard {
+    fn set_text(&mut self, text: &str) -> Result<(), turbo_rig_tui::ClipboardUnavailable> {
+        if self.refuse {
+            return Err(turbo_rig_tui::ClipboardUnavailable);
+        }
+        self.copies.lock().unwrap().push(text.to_owned());
+        Ok(())
+    }
+}
+
+fn with_clipboard(clipboard: &FakeClipboard) -> turbo_rig_tui::TuiApp {
+    let (app, _root) = app();
+    let mut app = app.with_clipboard(Box::new(clipboard.clone()));
+    screen(&mut app, 100, 30);
+    ready(&mut app);
+    app
+}
+
+#[test]
+fn the_copy_key_is_hinted_and_copies_only_the_consent_address() {
+    let clipboard = FakeClipboard::default();
+    let mut app = with_clipboard(&clipboard);
+    let shown = screen(&mut app, 100, 30);
+    assert!(shown.contains("c Copy address"), "{shown}");
+    assert!(!shown.contains("Copied"), "no claim before a copy: {shown}");
+
+    assert!(app.handle(key(KeyCode::Char('c'))).is_empty());
+    let shown = screen(&mut app, 100, 30);
+    assert!(shown.contains("Copied to clipboard."), "{shown}");
+    assert!(!shown.contains("OSC 52"), "{shown}");
+    assert_eq!(*clipboard.copies.lock().unwrap(), vec![CONSENT.to_owned()]);
+    assert_eq!(app.take_terminal_output(), CONSENT_OSC);
+    assert!(app.take_terminal_output().is_empty(), "taken once");
+}
+
+#[test]
+fn without_a_native_clipboard_it_says_only_that_the_terminal_was_asked() {
+    let clipboard = FakeClipboard {
+        refuse: true,
+        ..Default::default()
+    };
+    let mut app = with_clipboard(&clipboard);
+    app.handle(key(KeyCode::Char('c')));
+    let shown = screen(&mut app, 100, 30);
+    assert!(
+        shown.contains("Sent to the terminal clipboard (OSC 52)")
+            && shown.contains("may not support it"),
+        "{shown}"
+    );
+    assert!(!shown.contains("Copied to clipboard"), "{shown}");
+    assert!(clipboard.copies.lock().unwrap().is_empty());
+    assert_eq!(app.take_terminal_output(), CONSENT_OSC);
+}
+
+#[test]
+fn the_default_app_has_no_clipboard_and_never_claims_one() {
+    let (mut app, _root) = app();
+    screen(&mut app, 100, 30);
+    ready(&mut app);
+    app.handle(key(KeyCode::Char('c')));
+    assert!(!screen(&mut app, 100, 30).contains("Copied to clipboard"));
+}
+
+#[test]
+fn the_copy_key_is_typed_text_once_something_is_pasted_and_never_copies_the_paste() {
+    let clipboard = FakeClipboard::default();
+    let mut app = with_clipboard(&clipboard);
+    app.handle(Event::Paste(CALLBACK.into()));
+    app.handle(key(KeyCode::Char('c')));
+    assert!(clipboard.copies.lock().unwrap().is_empty());
+    assert!(app.take_terminal_output().is_empty());
+    assert_eq!(
+        app.handle(key(KeyCode::Enter)),
+        vec![RuntimeCommand::CompleteSignIn {
+            server: ServerId("alpha".into()),
+            flow: FlowId("f1".into()),
+            callback: SensitiveUrl::new(format!("{CALLBACK}c")),
+        }]
+    );
+}
+
+#[test]
+fn the_plain_view_shows_the_address_alone_and_any_key_returns() {
+    let clipboard = FakeClipboard::default();
+    let mut app = with_clipboard(&clipboard);
+    app.handle(key(KeyCode::Char('v')));
+    let shown = screen(&mut app, 100, 30);
+    let row = shown
+        .lines()
+        .find(|l| l.contains("issuer.example.com"))
+        .unwrap();
+    assert_eq!(row.trim_end(), CONSENT, "no border or indent: {shown}");
+    assert!(!shown.contains("Sign in"), "{shown}");
+
+    // Esc only leaves the view; the sign-in is still pending.
+    assert!(app.handle(key(KeyCode::Esc)).is_empty());
+    let shown = screen(&mut app, 100, 30);
+    assert!(
+        shown.contains("Sign in") && shown.contains("c Copy address"),
+        "{shown}"
+    );
+    assert_eq!(
+        app.handle(key(KeyCode::Esc)),
+        vec![RuntimeCommand::CancelSignIn(FlowId("f1".into()))]
+    );
+}
+
+#[test]
+fn a_long_address_in_the_plain_view_wraps_only_at_the_screen_edge() {
+    let long = format!(
+        "https://issuer.example.com/authorize?state={}",
+        "a".repeat(120)
+    );
+    let clipboard = FakeClipboard::default();
+    let (app, _root) = app();
+    let mut app = app.with_clipboard(Box::new(clipboard));
+    screen(&mut app, 60, 30);
+    app.auth_event(AuthEvent::SignInReady {
+        server: ServerId("alpha".into()),
+        pending: PendingSignIn {
+            id: FlowId("f1".into()),
+            authorization_url: SensitiveUrl::new(&long),
+            expires_at: std::time::SystemTime::now(),
+            redirect_origin_summary: "http://127.0.0.1:47683".into(),
+        },
+    });
+    app.handle(key(KeyCode::Char('v')));
+    let shown = screen(&mut app, 60, 30);
+    let joined: String = shown.lines().skip(2).take(4).map(str::trim_end).collect();
+    assert_eq!(joined, long, "{shown}");
+}

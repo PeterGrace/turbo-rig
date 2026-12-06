@@ -4,7 +4,7 @@
 
 ## Sign-in dialog
 
-Opened by an auth-only event (`TuiApp::auth_event`, fed from `RuntimeHandle::take_auth_events`), it shows the consent address and takes the pasted redirect URL into its own hidden buffer (never the prompt editor, so it cannot reach prompt history): Enter submits as `CompleteSignIn` and clears the buffer, Ctrl-U clears, Esc cancels (`CancelSignIn`). A rejected paste shows the fixed reason and accepts a new one. See [how to sign in](../how-to/mcp-oauth.md).
+Opened by an auth-only event (`TuiApp::auth_event`, fed from `RuntimeHandle::take_auth_events`), it shows the consent address and takes the pasted redirect URL into its own hidden buffer (never the prompt editor, so it cannot reach prompt history): Enter submits as `CompleteSignIn` and clears the buffer, Ctrl-U clears, Esc cancels (`CancelSignIn`). While nothing is pasted, `c` copies the exact consent address (only that) and `v` shows it alone, unwrapped and borderless, for a Shift+drag selection (any key returns; Esc there does not cancel). `c` offers the address to the `Clipboard` seam (`TuiApp::with_clipboard`; the binary supplies `arboard`, the default is none) and always queues an OSC 52 sequence (`ESC ] 52 ; c ; <base64> BEL`, refused if the address has a control character) that `run_loop` writes through the backend (`BackendOutput`). The status reads "Copied to clipboard." only when the native copy succeeded; otherwise "Sent to the terminal clipboard (OSC 52); if nothing was copied, your terminal may not support it." A rejected paste shows the fixed reason and accepts a new one. See [how to sign in](../how-to/mcp-oauth.md).
 
 ## Structure
 

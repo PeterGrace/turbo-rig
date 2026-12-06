@@ -24,6 +24,19 @@ pub enum Outcome {
     Submit(SensitiveUrl),
     /// Close and drop the pending sign-in.
     Cancel,
+    /// Copy this consent address (and only it) to the clipboard.
+    Copy(String),
+}
+
+/// What the last copy attempt can honestly claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyStatus {
+    /// The native clipboard accepted the address.
+    Copied,
+    /// Only the terminal was asked (OSC 52); whether it copied is not observable.
+    Sent,
+    /// Nothing could be sent.
+    Failed,
 }
 
 /// Dialog state for one pending sign-in.
@@ -35,6 +48,9 @@ pub struct OAuthDialog {
     pasted: SecretString,
     pub submitting: bool,
     pub error: Option<String>,
+    copy: Option<CopyStatus>,
+    /// The address alone, unwrapped and borderless, for a terminal selection.
+    plain: bool,
 }
 
 impl OAuthDialog {
@@ -48,7 +64,21 @@ impl OAuthDialog {
             pasted: SecretString::from(String::new()),
             submitting: false,
             error: None,
+            copy: None,
+            plain: false,
         }
+    }
+
+    /// Record a copy attempt: `native` is true only when the system clipboard took the text,
+    /// `sent` when the OSC 52 sequence was handed to the terminal.
+    pub fn copied(&mut self, native: bool, sent: bool) {
+        self.copy = Some(if native {
+            CopyStatus::Copied
+        } else if sent {
+            CopyStatus::Sent
+        } else {
+            CopyStatus::Failed
+        });
     }
 
     /// Number of characters currently in the paste buffer (the text itself is never shown).
@@ -83,7 +113,20 @@ impl OAuthDialog {
         if key.kind == KeyEventKind::Release {
             return Outcome::None;
         }
+        if self.plain {
+            // Any key leaves the plain view; Esc only closes it, it does not cancel sign-in.
+            self.plain = false;
+            return Outcome::None;
+        }
+        let idle = !self.submitting && self.pasted_len() == 0;
         match key.code {
+            KeyCode::Char('c') if idle && key.modifiers.is_empty() => {
+                Outcome::Copy(self.url.expose().to_owned())
+            }
+            KeyCode::Char('v') if idle && key.modifiers.is_empty() => {
+                self.plain = true;
+                Outcome::None
+            }
             KeyCode::Esc => {
                 self.set(String::new());
                 Outcome::Cancel
@@ -128,6 +171,10 @@ pub fn render(
 ) {
     let screen = frame.area();
     hits.block(screen);
+    if dialog.plain {
+        render_plain(frame, theme, dialog);
+        return;
+    }
     let width = 86.min(screen.width);
     let w = usize::from(width.saturating_sub(6));
     let url = dialog.url.expose();
@@ -139,6 +186,23 @@ pub fn render(
         false,
     )];
     rows.extend(wrap(&sanitize(url), w).into_iter().map(|r| (r, false)));
+    rows.push((String::new(), false));
+    rows.push((
+        "c Copy address, v Show it plain for selecting (when nothing is pasted yet).".to_owned(),
+        false,
+    ));
+    match dialog.copy {
+        Some(CopyStatus::Copied) => rows.push(("Copied to clipboard.".to_owned(), false)),
+        Some(CopyStatus::Sent) => rows.push((
+            "Sent to the terminal clipboard (OSC 52); if nothing was copied, your terminal may not support it. Press v to select it by hand.".to_owned(),
+            false,
+        )),
+        Some(CopyStatus::Failed) => rows.push((
+            "Could not copy the address. Press v to select it by hand.".to_owned(),
+            true,
+        )),
+        None => {}
+    }
     rows.push((String::new(), false));
     rows.push((
         format!(
@@ -194,6 +258,30 @@ pub fn render(
             frame.buffer_mut(),
             line,
             style,
+        );
+    }
+}
+
+/// The address alone on a cleared screen: no border, no indent, wrapped only at the screen
+/// edge, so a Shift+drag selection takes it without frame characters.
+fn render_plain(frame: &mut Frame, theme: Theme, dialog: &OAuthDialog) {
+    let screen = frame.area();
+    frame.render_widget(ratatui::widgets::Clear, screen);
+    frame.buffer_mut().set_style(screen, theme.dialog);
+    let mut lines = vec![
+        "Hold Shift and drag over the address below to select it. Any key returns.".to_owned(),
+        String::new(),
+    ];
+    lines.extend(wrap(
+        &sanitize(dialog.url.expose()),
+        usize::from(screen.width),
+    ));
+    for (y, line) in (screen.y..).zip(lines.iter().take(usize::from(screen.height))) {
+        text(
+            Rect::new(screen.x, y, screen.width, 1),
+            frame.buffer_mut(),
+            line,
+            theme.dialog,
         );
     }
 }

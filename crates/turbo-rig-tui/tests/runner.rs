@@ -535,3 +535,55 @@ async fn an_undeliverable_save_releases_the_dialog_so_the_user_can_retry() {
         .unwrap()
         .unwrap();
 }
+
+/// A writer the test can read while the loop owns the terminal.
+#[derive(Clone, Default)]
+struct Shared(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Shared {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The copy key's OSC 52 sequence reaches the terminal through the backend's own writer.
+#[tokio::test]
+async fn the_copy_key_writes_osc52_through_the_backend_writer() {
+    use turbo_rig_core::{
+        FlowId, ServerId,
+        auth::{AuthEvent, PendingSignIn, SensitiveUrl},
+    };
+    let (mut app, _) = app();
+    app.auth_event(AuthEvent::SignInReady {
+        server: ServerId("alpha".into()),
+        pending: PendingSignIn {
+            id: FlowId("f1".into()),
+            authorization_url: SensitiveUrl::new("https://issuer.example.com/authorize?state=s1"),
+            expires_at: std::time::SystemTime::now(),
+            redirect_origin_summary: "http://127.0.0.1:47683".into(),
+        },
+    });
+    let out = Shared::default();
+    let mut term = Terminal::new(ratatui::backend::CrosstermBackend::new(out.clone())).unwrap();
+    let (input_tx, input_rx) = input();
+    let (_events_tx, events_rx) = mpsc::channel(8);
+    let task = tokio::spawn(async move {
+        run_loop(&mut term, input_rx, app, FakePort::default(), events_rx).await
+    });
+    input_tx.send(Ok(key(KeyCode::Char('c')))).await.unwrap();
+    let want: &[u8] = b"\x1b]52;c;aHR0cHM6Ly9pc3N1ZXIuZXhhbXBsZS5jb20vYXV0aG9yaXplP3N0YXRlPXMx\x07";
+    until("the OSC 52 bytes", || {
+        out.0
+            .lock()
+            .unwrap()
+            .windows(want.len())
+            .any(|w| w == want)
+            .then_some(())
+    })
+    .await;
+    task.abort();
+}

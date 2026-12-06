@@ -27,7 +27,7 @@ use turbo_rig_core::{
     auth::AuthEvent, config::ConfigSnapshot, runtime::RuntimeHandle,
 };
 
-use crate::app::TuiApp;
+use crate::{app::TuiApp, clipboard::BackendOutput};
 
 const FRAME: Duration = Duration::from_millis(33);
 const SHUTDOWN_BOUND: Duration = Duration::from_secs(15);
@@ -204,7 +204,7 @@ pub async fn run_loop<B, S, P>(
     mut events: mpsc::Receiver<RuntimeEvent>,
 ) -> Result<(), AppError>
 where
-    B: Backend,
+    B: Backend + BackendOutput,
     S: Stream<Item = std::io::Result<Event>> + Unpin,
     P: RuntimePort,
 {
@@ -304,6 +304,11 @@ where
         }
         let commands = app.take_commands();
         lanes.dispatch(&mut app, commands);
+        // Terminal-clipboard escapes go out before the next frame, through the backend's writer.
+        let output = app.take_terminal_output();
+        if !output.is_empty() {
+            let _ = terminal.backend_mut().write_raw(&output);
+        }
         if app.should_quit() {
             break;
         }
