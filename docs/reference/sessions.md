@@ -24,6 +24,7 @@ Resume is explicit: `turbo-rig --resume <id>` or Session > Resume in the menu. `
 
 - Loading takes the claim first and reads the snapshot under it, so a save by another process that finished just before cannot be resumed over.
 - The history is checked against the window of the settings that will be in force after resume (a window shrunk since startup counts).
+- The settings are loaded and the window checked before a new approval gate is built, so a refused resume announces nothing and leaves the current session, gate and sign-ins as they were.
 - A file for another project is `NotFound` or `ProjectMismatch`; a damaged or oversized file is `Corrupt` or `TooLarge`; a newer schema is `UnsupportedVersion`. The running session is unchanged and the user is told to start a new one.
 - Every tool call with no recorded result becomes a result with status `Uncertain`, and the model is told it may or may not have run and must not be assumed to have. If the last record was a user message with no reply, a note says the turn was cut off. Nothing is re-executed.
 - Approvals come from configuration and policy as in a fresh start; a call that was approved before is asked again.
@@ -32,4 +33,4 @@ Resume is explicit: `turbo-rig --resume <id>` or Session > Resume in the menu. `
 
 ## Retention and deletion
 
-Nothing is deleted automatically. Session > Delete removes one session (the active session cannot be deleted); removing the state directory removes them all. Loads are bounded (32 MiB by default) and listing reads headers only, at most 1000 entries scanned and 100 shown.
+Nothing is deleted automatically. Session > Delete removes one session (its small empty `.lock` and `.save` coordination files stay, because unlinking a lock file that another process has open would let two of them hold the same session) (the active session cannot be deleted); removing the state directory removes them all. Loads are bounded (32 MiB by default) and listing reads headers only, at most 1000 entries scanned and 100 shown.
