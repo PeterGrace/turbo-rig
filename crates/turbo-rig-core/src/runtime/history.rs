@@ -93,6 +93,13 @@ pub struct History {
 }
 
 impl History {
+    /// History holding exactly `records`, for a resumed session. The caller has validated them.
+    #[must_use]
+    pub fn from_records(records: Vec<Record>) -> Self {
+        let mut history = Self::default();
+        history.extend(records);
+        history
+    }
     /// Records in order.
     #[must_use]
     pub fn records(&self) -> &[Record] {

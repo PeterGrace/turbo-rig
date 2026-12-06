@@ -160,3 +160,24 @@ fn config_check_succeeds_for_empty_configuration() {
         .unwrap();
     assert!(output.status.success());
 }
+
+#[test]
+fn listing_sessions_prints_nothing_for_a_project_without_any_and_stays_offline() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path().join("project");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&project).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_turbo-rig"))
+        .env_clear()
+        .env("XDG_STATE_HOME", &state)
+        .env("HOME", dir.path())
+        .arg("--project")
+        .arg(&project)
+        .arg("--config-dir")
+        .arg(dir.path().join("global"))
+        .arg("--list-sessions")
+        .output()
+        .expect("run binary");
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty());
+}

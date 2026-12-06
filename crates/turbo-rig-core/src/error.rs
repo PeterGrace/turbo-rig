@@ -52,4 +52,7 @@ pub enum AppError {
     /// A sign-in step failed; the text is fixed and safe to show.
     #[error("sign-in failed: {0}")]
     OAuth(crate::auth::OAuthError),
+    /// A session could not be saved, loaded or deleted; the text is fixed and safe to show.
+    #[error("session: {0}")]
+    Session(crate::sessions::SessionError),
 }

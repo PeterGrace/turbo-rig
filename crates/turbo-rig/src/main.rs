@@ -3,10 +3,11 @@ use std::io::IsTerminal;
 use clap::Parser;
 use turbo_rig::{cli::Cli, logging, terminal};
 use turbo_rig_core::{
-    AppError,
+    AppError, RuntimeCommand, SessionId,
     auth::OAuthService,
     config::{CliOverrides, ConfigLoader, ConfigPaths, EnvOverrides},
     runtime::{Runtime, RuntimeConfig, RuntimeOptions},
+    sessions::SessionStore,
 };
 
 fn main() -> std::process::ExitCode {
@@ -34,6 +35,15 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    if cli.list_sessions {
+        return match list_sessions(&cli) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("turbo-rig: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     match run(&cli) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -41,6 +51,38 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// The session store, unless it would sit inside the project: saved conversations can hold
+/// the user's code and must not end up in a repository.
+fn session_store(project_root: &std::path::Path) -> Option<SessionStore> {
+    let root = match SessionStore::default_root() {
+        Ok(root) => root,
+        Err(error) => {
+            tracing::warn!("sessions are not saved: {error}");
+            return None;
+        }
+    };
+    let inside = std::fs::canonicalize(project_root)
+        .is_ok_and(|project| root.starts_with(&project) || root.starts_with(project_root));
+    if inside {
+        tracing::warn!("sessions are not saved: the state directory is inside the project");
+        return None;
+    }
+    Some(SessionStore::new(root))
+}
+
+/// Print this project's saved sessions, one per line: id, turns, title.
+fn list_sessions(cli: &Cli) -> Result<(), AppError> {
+    let paths = ConfigPaths::discover(cli.project.as_deref(), cli.config_dir.as_deref())?;
+    let Some(store) = session_store(&paths.project_root) else {
+        return Err(AppError::Terminal("session storage is unavailable"));
+    };
+    for s in store.list(&paths.project_id)? {
+        let title: String = s.title.chars().filter(|c| !c.is_control()).collect();
+        println!("{}\t{} turn(s)\t{title}", s.session.0, s.turns);
+    }
+    Ok(())
 }
 
 /// Load settings, start the runtime and run the interface until the user exits.
@@ -65,6 +107,7 @@ fn run(cli: &Cli) -> Result<(), AppError> {
         // process only, and the interface says so. Never to a file.
         let options = RuntimeOptions {
             oauth: Some(OAuthService::with_os_store(&paths.global)),
+            sessions: session_store(&paths.project_root),
             ..RuntimeOptions::default()
         };
         let handle = Runtime::start_with_options(
@@ -77,6 +120,11 @@ fn run(cli: &Cli) -> Result<(), AppError> {
             events,
             options,
         )?;
+        if let Some(id) = &cli.resume {
+            handle
+                .send(RuntimeCommand::ResumeSession(SessionId(id.clone())))
+                .await?;
+        }
         let result = terminal::run_tui(snapshot, handle.clone(), receiver).await;
         let _ = handle.shutdown().await;
         result
