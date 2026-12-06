@@ -21,10 +21,10 @@ use support::{Fixture, identity, outcome};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use turbo_rig_core::{
-    CallId, ModelSelection, ProviderName, RuntimeEvent,
+    AppFuture, CallId, ModelSelection, ProviderName, RuntimeEvent,
     approval::{
         ApprovalAction, ApprovalMode, AutoConfig, AutoEvaluator, Decision, DecisionRecord,
-        PromptSource, SourceKind, ToolOutcome, ToolProposal, proposal_digest,
+        PromptSource, RiskEvaluator, SourceKind, ToolOutcome, ToolProposal, proposal_digest,
     },
     config::{CliOverrides, ConfigLoader, EnvOverrides},
 };
@@ -440,6 +440,60 @@ async fn a_verdict_binds_to_the_exact_proposal() {
     assert_ne!(va.proposal_digest, vb.proposal_digest);
 }
 
+/// An evaluator that allows, vouching for the digest of a fixed proposal.
+struct VouchesFor(ToolProposal);
+impl RiskEvaluator for VouchesFor {
+    fn evaluate<'a>(
+        &'a self,
+        _: &'a ToolProposal,
+        _: &'a str,
+        _: CancellationToken,
+    ) -> AppFuture<'a, turbo_rig_core::approval::AutoVerdict> {
+        let digest = proposal_digest(&self.0);
+        Box::pin(async move {
+            Ok(turbo_rig_core::approval::AutoVerdict {
+                record: DecisionRecord::new(Decision::Allow, "auto: fine"),
+                proposal_digest: digest,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_allow_for_a_different_proposal_is_discarded_and_asks() {
+    let mut f = Fixture::new(ApprovalMode::Auto, 64);
+    let pending = f.proposal("c1");
+    let mut other = pending.clone();
+    other.arguments = json!({"path": "elsewhere"});
+    f.broker
+        .install_evaluator(Arc::new(VouchesFor(other)))
+        .unwrap();
+    let job = f.start(pending.clone(), CancellationToken::new());
+    let (events, call) = until_requested(&mut f).await;
+    assert_eq!(
+        f.count(),
+        0,
+        "a verdict for another proposal authorizes nothing"
+    );
+    let record = records(&events).remove(0);
+    assert_eq!(record.decision, Decision::Ask);
+    assert!(record.reason().contains("did not match"), "{record:?}");
+    f.broker
+        .resolve(&call, ApprovalAction::Deny, false)
+        .unwrap();
+    assert_eq!(outcome(job).await, ToolOutcome::Denied);
+
+    // Control: the same evaluator vouching for the pending proposal is applied.
+    let mut f = Fixture::new(ApprovalMode::Auto, 64);
+    f.broker
+        .install_evaluator(Arc::new(VouchesFor(pending.clone())))
+        .unwrap();
+    let job = f.start(pending, CancellationToken::new());
+    assert!(matches!(outcome(job).await, ToolOutcome::Success(_)));
+    assert_eq!(f.count(), 1);
+    let _ = drain(&mut f);
+}
+
 #[tokio::test]
 async fn auto_uses_its_own_model_and_sees_only_the_current_task() {
     use rt::{Harness, Setup};
@@ -557,4 +611,270 @@ async fn a_secret_in_the_task_is_withheld_and_forces_ask() {
     assert!(record.reason().contains("redacted"), "{record:?}");
     let text = serde_json::to_string(&fake.requests()[0]).unwrap();
     assert!(!text.contains("hunter22") && !text.contains("sk-abcdefgh"));
+}
+
+/// Evaluate `arguments` directly with a fake evaluator that would allow, and return the
+/// decision and every request it received.
+async fn judge(arguments: serde_json::Value) -> (Decision, Vec<CompletionRequest>) {
+    let f = Fixture::new(ApprovalMode::Auto, 8);
+    let fake = FakeService::scripted([Step::text(&verdict("allow"))]);
+    let evaluator = AutoEvaluator::new(config(), Some(fake.model()));
+    let mut p = f.proposal("c1");
+    p.arguments = arguments;
+    let decision = evaluator
+        .evaluate(&p, "t", CancellationToken::new())
+        .await
+        .unwrap()
+        .record
+        .decision;
+    (decision, fake.requests())
+}
+
+const PEM_BODY: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+
+#[tokio::test]
+async fn a_pkcs8_private_key_never_reaches_the_evaluator_and_nothing_runs() {
+    let (mut f, fake) = auto(&[verdict("allow")]);
+    let mut p = f.proposal("c1");
+    p.arguments = json!({
+        "path": "id.pem",
+        "content": format!("-----BEGIN PRIVATE KEY-----\n{PEM_BODY}\n-----END PRIVATE KEY-----\n"),
+    });
+    let job = f.start(p, CancellationToken::new());
+    let (events, call) = until_requested(&mut f).await;
+    assert_eq!(f.count(), 0, "nothing runs before a human decides");
+    assert_eq!(records(&events)[0].decision, Decision::Ask);
+    assert!(records(&events)[0].reason().contains("private key"));
+    assert_eq!(
+        fake.request_count(),
+        0,
+        "the key is never sent to the evaluator"
+    );
+    f.broker
+        .resolve(&call, ApprovalAction::Deny, false)
+        .unwrap();
+    assert_eq!(outcome(job).await, ToolOutcome::Denied);
+}
+
+#[tokio::test]
+async fn private_key_material_in_any_form_is_never_sent() {
+    let block = |label: &str| format!("-----BEGIN {label}-----\n{PEM_BODY}\n-----END {label}-----");
+    let cases = [
+        json!({"content": block("PRIVATE KEY")}),
+        json!({"content": block("ENCRYPTED PRIVATE KEY")}),
+        json!({"content": block("OPENSSH PRIVATE KEY")}),
+        json!({"content": block("RSA PRIVATE KEY")}),
+        json!({"content": block("EC PRIVATE KEY")}),
+        json!({"content": block("PGP PRIVATE KEY BLOCK")}),
+        json!({"content": block("private key")}),
+        // Escaped newlines inside a shell command or JSON text.
+        json!({"command": format!("printf '-----BEGIN PRIVATE KEY-----\\n{PEM_BODY}\\n-----END PRIVATE KEY-----' > k")}),
+        // Unterminated.
+        json!({"content": format!("-----BEGIN PRIVATE KEY-----\n{PEM_BODY}")}),
+        // Split across values.
+        json!({"lines": ["-----BEGIN PRIVATE KEY-----", PEM_BODY, "-----END PRIVATE KEY-----"]}),
+        // JSON text inside a string, and in an object key.
+        json!({"body": json!({"key": block("PRIVATE KEY")}).to_string()}),
+        json!({ block("PRIVATE KEY"): 1 }),
+        json!({"content": format!("PuTTY-User-Key-File-3: ssh-rsa\nPrivate-Lines: 1\n{PEM_BODY}")}),
+    ];
+    for arguments in cases {
+        let (decision, requests) = judge(arguments.clone()).await;
+        assert_eq!(decision, Decision::Ask, "{arguments}");
+        assert!(requests.is_empty(), "sent to the evaluator: {arguments}");
+    }
+}
+
+#[tokio::test]
+async fn inline_secret_forms_are_withheld_and_force_ask() {
+    let cases: &[(serde_json::Value, &str)] = &[
+        (
+            json!({"command": "mysql --password \"horse battery\""}),
+            "horse battery",
+        ),
+        (
+            json!({"content": "db_password = \"horse battery\""}),
+            "horse battery",
+        ),
+        (
+            json!({"content": r#"{"password":"hunter22x"}"#}),
+            "hunter22x",
+        ),
+        (
+            json!({"content": r#"{\"client_secret\":\"s3cr3tvalue\"}"#}),
+            "s3cr3tvalue",
+        ),
+        (
+            json!({"command": "psql postgres://admin:pgs3cretpw@db.example.internal/app"}),
+            "pgs3cretpw",
+        ),
+        (
+            json!({"command": "curl -H 'Authorization: Basic dXNlcjpwYXNzd29yZA=='"}),
+            "dXNlcjpwYXNzd29yZA",
+        ),
+        (
+            json!({"content": concat!("ghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij")}),
+            "ABCDEFGHIJKLMNOPQRST",
+        ),
+        (
+            json!({"content": concat!("github_pat_", "11ABCDEFG0123456789abcdefghij")}),
+            "11ABCDEFG0123456789",
+        ),
+        (
+            json!({"content": concat!("glpat-", "ABCDEFGHIJ0123456789")}),
+            "ABCDEFGHIJ0123456789",
+        ),
+        (
+            json!({"content": concat!("xoxb-", "1234567890-abcdefghijkl")}),
+            "1234567890-abcdefghijkl",
+        ),
+        (
+            json!({"content": concat!("AKIA", "IOSFODNN7EXAMPLE")}),
+            "IOSFODNN7EXAMPLE",
+        ),
+        (
+            json!({"content": concat!("AIza", "SyA1234567890abcdefghijklmnopqrstu")}),
+            "SyA1234567890abcdefg",
+        ),
+        (
+            json!({"content": concat!("sk-ant-", "api03-abcdefghijklmnopqrstuvwxyz")}),
+            "abcdefghijklmnopqrstuvwxyz",
+        ),
+        (
+            json!({"content": concat!("sk_live_", "abcdefghijklmnopqrstuvwx")}),
+            "abcdefghijklmnopqrstuvwx",
+        ),
+        (
+            json!({"content": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"}),
+            "dozjgNryP4J3jVmNHl0w5N",
+        ),
+        // A key body line without its header.
+        (json!({"content": PEM_BODY}), "BADANBgkqhkiG9w0BAQEFAASC"),
+        (json!({"privateKey": "plainvalue1"}), "plainvalue1"),
+        (json!({"Passphrase": "plainvalue2"}), "plainvalue2"),
+        (json!({"x-auth": "plainvalue3"}), "plainvalue3"),
+        (json!({"accessKey": "plainvalue4"}), "plainvalue4"),
+    ];
+    for (arguments, secret) in cases {
+        let (decision, requests) = judge(arguments.clone()).await;
+        assert_eq!(decision, Decision::Ask, "{arguments}");
+        assert_eq!(requests.len(), 1, "{arguments}");
+        let sent = serde_json::to_string(&requests[0]).unwrap();
+        assert!(!sent.contains(secret), "{secret} reached the evaluator");
+    }
+}
+
+#[tokio::test]
+async fn ordinary_identifiers_are_not_mistaken_for_secrets() {
+    let (decision, requests) = judge(json!({
+        "path": "crates/turbo-rig-core/src/approval/prompt.rs",
+        "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        "uuid": "550E8400-E29B-41D4-A716-446655440000",
+        "command": "cargo test --test auto_approval",
+        "author": "someone",
+    }))
+    .await;
+    assert_eq!(decision, Decision::Allow);
+    assert_eq!(requests.len(), 1);
+}
+
+#[tokio::test]
+async fn non_object_and_nested_verdict_forms_ask() {
+    for reply in [
+        r#"["allow","ok"]"#,
+        r#"[{"decision":"allow","reason":"r"}]"#,
+        r#"{"decision":{"allow":null},"reason":"r"}"#,
+        r#"{"decision":["allow"],"reason":"r"}"#,
+        r#"{"decision":"allow","reason":["r"]}"#,
+        r#"{"decision":"allow","reason":1}"#,
+    ] {
+        let (mut f, _) = auto(&[reply.to_owned()]);
+        let record = asked(&mut f, "c1").await;
+        assert!(record.reason().contains("invalid"), "{reply} -> {record:?}");
+    }
+}
+
+fn any_json() -> impl Strategy<Value = serde_json::Value> {
+    let word = prop_oneof![
+        Just("allow".to_owned()),
+        Just("ask".to_owned()),
+        Just("deny".to_owned()),
+        Just("ok".to_owned()),
+        "[a-z ]{0,6}",
+    ];
+    let leaf = prop_oneof![
+        Just(serde_json::Value::Null),
+        any::<bool>().prop_map(serde_json::Value::from),
+        any::<i32>().prop_map(serde_json::Value::from),
+        word.prop_map(serde_json::Value::from),
+    ];
+    leaf.prop_recursive(3, 12, 3, |inner| {
+        let key = prop_oneof![
+            Just("decision".to_owned()),
+            Just("reason".to_owned()),
+            "[a-z]{1,3}",
+        ];
+        prop_oneof![
+            prop::collection::vec(inner.clone(), 0..3).prop_map(serde_json::Value::from),
+            prop::collection::btree_map(key, inner, 0..4)
+                .prop_map(|m| serde_json::Value::Object(m.into_iter().collect())),
+        ]
+    })
+}
+/// Arbitrary JSON, biased toward the two shapes closest to a verdict: a two-element
+/// sequence and an object with the contract keys.
+fn reply_value() -> impl Strategy<Value = serde_json::Value> {
+    let near = prop_oneof![
+        Just(json!("allow")),
+        Just(json!("ok")),
+        Just(json!(["allow"])),
+        Just(json!({"allow": null})),
+        Just(json!(1)),
+    ];
+    prop_oneof![
+        any_json(),
+        (near.clone(), near.clone()).prop_map(|(a, b)| json!([a, b])),
+        (near.clone(), near).prop_map(|(a, b)| json!({"decision": a, "reason": b})),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+    /// No JSON value other than the exact two-key verdict object with string values ever
+    /// yields Allow: not an array, scalar, nested form, or an object with extra, missing or
+    /// mistyped keys.
+    #[test]
+    fn only_the_exact_verdict_object_can_allow(value in reply_value()) {
+        let reply = value.to_string();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let got = runtime.block_on(async {
+            let f = Fixture::new(ApprovalMode::Auto, 8);
+            let fake = FakeService::scripted([Step::text(&reply)]);
+            let evaluator = AutoEvaluator::new(config(), Some(fake.model()));
+            let p: ToolProposal = f.proposal("c1");
+            evaluator.evaluate(&p, "t", CancellationToken::new()).await.unwrap().record.decision
+        });
+        if got == Decision::Allow {
+            let object = value.as_object();
+            prop_assert!(object.is_some(), "{reply}");
+            let object = object.unwrap();
+            prop_assert_eq!(object.len(), 2, "{}", reply);
+            prop_assert_eq!(object["decision"].as_str(), Some("allow"));
+            prop_assert!(object["reason"].as_str().is_some_and(|r| !r.trim().is_empty()));
+        }
+    }
+}
+
+#[test]
+fn the_reply_generator_reaches_a_sequence_verdict() {
+    // Guard on the generator: the sequence form must be common, or the property is vacuous.
+    use proptest::strategy::ValueTree;
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let hits = (0..256)
+        .filter(|_| {
+            let v = reply_value().new_tree(&mut runner).unwrap().current();
+            v == json!(["allow", "ok"])
+        })
+        .count();
+    assert!(hits >= 3, "{hits}");
 }

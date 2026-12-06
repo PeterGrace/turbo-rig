@@ -90,54 +90,139 @@ pub(super) struct Rendered {
     pub redacted: bool,
 }
 
-fn sensitive_key(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
-    [
-        "password",
-        "passwd",
-        "secret",
-        "token",
-        "api_key",
-        "apikey",
-        "api-key",
-        "authorization",
-        "credential",
-        "private_key",
-        "cookie",
-    ]
-    .iter()
-    .any(|s| k.contains(s))
+/// Why a call was not sent to the evaluator at all.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Withheld {
+    /// Larger than the input bound; never truncated.
+    TooLarge,
+    /// Private key material. Its body can sit in other values or lines that no pattern
+    /// identifies, so the call is not sent rather than partly redacted.
+    PrivateKey,
 }
 
-fn secret_text() -> &'static regex::Regex {
+// Redaction is a denylist and cannot be complete: it limits accidental disclosure of common
+// secret forms to the evaluator provider. Anything it matches forces Ask on an allow.
+fn sensitive_key(key: &str) -> bool {
+    let k: String = key
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    k.ends_with("auth")
+        || [
+            "password",
+            "passwd",
+            "passphrase",
+            "secret",
+            "token",
+            "apikey",
+            "accesskey",
+            "privatekey",
+            "authorization",
+            "credential",
+            "cookie",
+        ]
+        .iter()
+        .any(|s| k.contains(s))
+}
+
+/// Private key markers in any PEM label case, escaped or split form, and PuTTY keys.
+fn private_key() -> &'static regex::Regex {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| {
         regex::Regex::new(
-            r"(?i)(bearer\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:[A-Za-z0-9_]*(?:password|passwd|secret|token|api[_-]?key|authorization|credential)[A-Za-z0-9_]*)\s*[=:]\s*\S+|\bsk-[A-Za-z0-9_-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)",
+            r"(?i)BEGIN[A-Z0-9 _-]{0,40}PRIVATE[ _-]?KEY|PuTTY-User-Key-File|Private-Lines\s*:",
         )
         .expect("static pattern")
     })
 }
 
+fn secret_text() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        // A value: an auth scheme and its credential, a quoted string (also with
+        // JSON-escaped quotes) or a run of non-space.
+        const VALUE: &str = r#"(?:(?:bearer|basic|digest|token)\s+\S+|\\?"(?:[^"\\]|\\.)*?\\?"|'[^']*'|\S+)"#;
+        const WORD: &str = r"(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization|credential|cookie)";
+        let pattern = [
+            r"bearer\s+[A-Za-z0-9._~+/=-]{8,}".to_owned(),
+            // Basic credentials have a digit, `+`, `/` or padding; prose such as "basic
+            // validation" does not.
+            r"basic\s+(?:[A-Za-z0-9+/]*[0-9+/][A-Za-z0-9+/]*={0,2}|[A-Za-z0-9+/]{4,}={1,2})".to_owned(),
+            // key=value, key: value, "key":"value" and \"key\":\"value\" forms.
+            format!(r#"\b[A-Za-z0-9_.-]*{WORD}[A-Za-z0-9_-]*[\\"']*\s*[=:]\s*{VALUE}"#),
+            // Command-line flags: --password value.
+            format!(r#"(?:^|[\s"'])--?[A-Za-z0-9-]*{WORD}[A-Za-z0-9-]*[=\s]\s*{VALUE}"#),
+            // URL user information.
+            r"\b[a-z][a-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@".to_owned(),
+            // Common token prefixes.
+            r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}".to_owned(),
+            r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}".to_owned(),
+            r"\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}".to_owned(),
+            r"\bglpat-[A-Za-z0-9_-]{20,}|\bxox[abposr]-[A-Za-z0-9-]{10,}".to_owned(),
+            r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bAIza[A-Za-z0-9_-]{30,}".to_owned(),
+            r"\b(?:npm|hf)_[A-Za-z0-9]{30,}".to_owned(),
+            r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*".to_owned(),
+        ]
+        .join("|");
+        // Case-insensitive throughout: matching more only withholds more.
+        regex::Regex::new(&format!("(?i){pattern}")).expect("static pattern")
+    })
+}
+
+/// Long base64-like runs mixing upper case, lower case and digits, such as key bodies and
+/// unprefixed tokens. Hex digests, UUIDs and paths do not mix all three.
+fn high_entropy() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"[A-Za-z0-9+/_=-]{32,}").expect("static pattern"))
+}
+
+fn scrub_text(text: &str, redacted: &mut bool) -> String {
+    let out = secret_text().replace_all(text, "[REDACTED]");
+    let out = high_entropy().replace_all(&out, |c: &regex::Captures<'_>| {
+        let run = &c[0];
+        let count = |f: fn(&char) -> bool| run.chars().filter(f).count();
+        if count(char::is_ascii_uppercase) >= 4
+            && count(char::is_ascii_lowercase) >= 4
+            && count(char::is_ascii_digit) >= 2
+        {
+            "[REDACTED]".to_owned()
+        } else {
+            run.to_owned()
+        }
+    });
+    if out != text {
+        *redacted = true;
+    }
+    out.into_owned()
+}
+
+fn has_private_key(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => private_key().is_match(s),
+        Value::Array(items) => items.iter().any(has_private_key),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| private_key().is_match(k) || has_private_key(v)),
+        _ => false,
+    }
+}
+
 fn scrub(value: &serde_json::Value, redacted: &mut bool) -> serde_json::Value {
     use serde_json::Value;
     match value {
-        Value::String(s) => {
-            let out = secret_text().replace_all(s, "[REDACTED]");
-            if out != *s {
-                *redacted = true;
-            }
-            Value::String(out.into_owned())
-        }
+        Value::String(s) => Value::String(scrub_text(s, redacted)),
         Value::Array(items) => Value::Array(items.iter().map(|v| scrub(v, redacted)).collect()),
         Value::Object(map) => Value::Object(
             map.iter()
                 .map(|(k, v)| {
+                    let key = scrub_text(k, redacted);
                     if sensitive_key(k) && !v.is_null() {
                         *redacted = true;
-                        (k.clone(), Value::String("[REDACTED]".into()))
+                        (key, Value::String("[REDACTED]".into()))
                     } else {
-                        (k.clone(), scrub(v, redacted))
+                        (key, scrub(v, redacted))
                     }
                 })
                 .collect(),
@@ -159,18 +244,28 @@ fn excerpt(text: &str, max: usize) -> &str {
 /// close the tag or forge structure.
 ///
 /// # Errors
-/// Fails when the document exceeds `max_bytes`; it is never truncated, since a verdict on a
-/// partial view is not a verdict on the call.
+/// `PrivateKey` when any value holds private key material; `TooLarge` when the document
+/// exceeds `max_bytes`, since it is never truncated: a verdict on a partial view is not a
+/// verdict on the call.
 pub(super) fn render(
     proposal: &ToolProposal,
     task: &str,
     max_bytes: usize,
-) -> Result<Rendered, AppError> {
+) -> Result<Rendered, Withheld> {
+    let task = excerpt(task, MAX_TASK_BYTES);
+    let cwd = proposal.cwd.to_string_lossy();
+    if has_private_key(&proposal.arguments)
+        || [proposal.preview.as_deref().unwrap_or(""), task, &cwd]
+            .iter()
+            .any(|t| private_key().is_match(t))
+    {
+        return Err(Withheld::PrivateKey);
+    }
     let mut redacted = false;
     let preview = proposal
         .preview
         .as_deref()
-        .map(|p| scrub(&serde_json::Value::String(p.to_owned()), &mut redacted));
+        .map(|p| scrub_text(p, &mut redacted));
     let document = serde_json::json!({
         "tool": {
             "source_kind": proposal.identity.source_kind.as_str(),
@@ -178,20 +273,20 @@ pub(super) fn render(
             "name": proposal.identity.name,
         },
         "arguments": scrub(&proposal.arguments, &mut redacted),
-        "working_directory": scrub(&serde_json::Value::String(proposal.cwd.to_string_lossy().into_owned()), &mut redacted),
+        "working_directory": scrub_text(&cwd, &mut redacted),
         "preview": preview,
-        "user_task": scrub(&serde_json::Value::String(excerpt(task, MAX_TASK_BYTES).to_owned()), &mut redacted),
+        "user_task": scrub_text(task, &mut redacted),
         "arguments_redacted": false,
     });
     let mut document = document;
     document["arguments_redacted"] = serde_json::Value::Bool(redacted);
     let json = serde_json::to_string(&document)
-        .map_err(|_| AppError::InvalidProposal)?
+        .map_err(|_| Withheld::TooLarge)?
         .replace('<', "\\u003c")
         .replace('>', "\\u003e")
         .replace('&', "\\u0026");
     if json.len() > max_bytes {
-        return Err(AppError::InvalidProposal);
+        return Err(Withheld::TooLarge);
     }
     Ok(Rendered {
         message: format!(
@@ -201,18 +296,49 @@ pub(super) fn render(
     })
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Wire {
-    Allow,
-    Ask,
-    Deny,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The verdict object. Deserialized only from a JSON map with exactly the two contract keys,
+/// each a string, once: a derived struct deserializer would also accept a sequence such as
+/// `["allow","ok"]`, and a derived enum the map form `{"allow":null}`.
 struct Verdict {
-    decision: Wire,
+    decision: Decision,
     reason: String,
+}
+impl<'de> Deserialize<'de> for Verdict {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Map;
+        impl<'de> serde::de::Visitor<'de> for Map {
+            type Value = Verdict;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a verdict object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut m: A,
+            ) -> Result<Verdict, A::Error> {
+                use serde::de::Error;
+                let (mut decision, mut reason) = (None, None);
+                while let Some(key) = m.next_key::<String>()? {
+                    let slot = match key.as_str() {
+                        "decision" => &mut decision,
+                        "reason" => &mut reason,
+                        _ => return Err(A::Error::custom("unknown key")),
+                    };
+                    if slot.replace(m.next_value::<String>()?).is_some() {
+                        return Err(A::Error::custom("duplicate key"));
+                    }
+                }
+                let decision = match decision.as_deref() {
+                    Some("allow") => Decision::Allow,
+                    Some("ask") => Decision::Ask,
+                    Some("deny") => Decision::Deny,
+                    _ => return Err(A::Error::custom("decision")),
+                };
+                let reason = reason.ok_or_else(|| A::Error::custom("reason"))?;
+                Ok(Verdict { decision, reason })
+            }
+        }
+        d.deserialize_map(Map)
+    }
 }
 
 /// Parse a reply that must be exactly one verdict object. Anything else is `None`.
@@ -228,10 +354,5 @@ pub(super) fn parse(reply: &str) -> Option<(Decision, String)> {
     {
         return None;
     }
-    let decision = match verdict.decision {
-        Wire::Allow => Decision::Allow,
-        Wire::Ask => Decision::Ask,
-        Wire::Deny => Decision::Deny,
-    };
-    Some((decision, reason.to_owned()))
+    Some((verdict.decision, reason.to_owned()))
 }

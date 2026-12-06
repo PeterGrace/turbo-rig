@@ -9,7 +9,7 @@ mod policy;
 mod prompt;
 
 pub use crate::config::ApprovalMode;
-pub use auto::{AutoConfig, AutoEvaluator, AutoVerdict, proposal_digest};
+pub use auto::{AutoConfig, AutoEvaluator, AutoVerdict, RiskEvaluator, proposal_digest};
 pub use broker::ApprovalBroker;
 pub use guarded::GuardedExecutor;
 pub use policy::{
@@ -80,7 +80,7 @@ struct State {
     // Never evict IDs: exceeding the session budget fails closed rather than enabling replay.
     used: BTreeSet<CallId>,
     revision: u64,
-    evaluator: Option<Arc<AutoEvaluator>>,
+    evaluator: Option<Arc<dyn RiskEvaluator>>,
     // Latest user submission, a bounded excerpt of context for the Auto evaluator.
     task: String,
 }

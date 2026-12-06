@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     ToolProposal,
     policy::{AutoProvenance, Decision, DecisionRecord},
-    prompt::{self, AutoPrompt, PromptSource},
+    prompt::{self, AutoPrompt, PromptSource, Withheld},
 };
 use crate::{AppError, AppFuture, Fingerprint, ModelSelection, config::Settings};
 
@@ -56,6 +56,30 @@ pub fn proposal_digest(p: &ToolProposal) -> Fingerprint {
     }))
     .unwrap_or_default();
     Fingerprint(format!("{:x}", Sha256::digest(bytes)))
+}
+
+/// What the gate consults in Auto mode. [`AutoEvaluator`] is the implementation; the trait
+/// lets a test supply a verdict the real evaluator never produces, such as one for another
+/// proposal.
+pub trait RiskEvaluator: Send + Sync {
+    /// Judge one proposal; see [`AutoEvaluator::evaluate`].
+    fn evaluate<'a>(
+        &'a self,
+        proposal: &'a ToolProposal,
+        task: &'a str,
+        cancel: CancellationToken,
+    ) -> AppFuture<'a, AutoVerdict>;
+}
+
+impl RiskEvaluator for AutoEvaluator {
+    fn evaluate<'a>(
+        &'a self,
+        proposal: &'a ToolProposal,
+        task: &'a str,
+        cancel: CancellationToken,
+    ) -> AppFuture<'a, AutoVerdict> {
+        AutoEvaluator::evaluate(self, proposal, task, cancel)
+    }
 }
 
 /// Evaluates tool calls with a separate model request.
@@ -128,8 +152,12 @@ impl AutoEvaluator {
         let Some(model) = &self.model else {
             return ask("auto: evaluator model unavailable; asking");
         };
-        let Ok(rendered) = prompt::render(proposal, task, self.config.max_input_bytes) else {
-            return ask("auto: call too large to evaluate; asking");
+        let rendered = match prompt::render(proposal, task, self.config.max_input_bytes) {
+            Ok(rendered) => rendered,
+            Err(Withheld::TooLarge) => return ask("auto: call too large to evaluate; asking"),
+            Err(Withheld::PrivateKey) => {
+                return ask("auto: call holds private key material; not sent; asking");
+            }
         };
         let request = CompletionRequest::new(Message::user(rendered.message))
             .preamble(prompt.system())

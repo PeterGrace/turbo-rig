@@ -71,7 +71,7 @@ impl ApprovalBroker {
     /// only in Auto mode, after dangerous bypass and explicit grants.
     /// # Errors
     /// Returns an error if policy state is unavailable.
-    pub fn install_evaluator(&self, evaluator: Arc<AutoEvaluator>) -> Result<(), AppError> {
+    pub fn install_evaluator(&self, evaluator: Arc<dyn RiskEvaluator>) -> Result<(), AppError> {
         self.inner.lock()?.evaluator = Some(evaluator);
         Ok(())
     }
