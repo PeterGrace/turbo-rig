@@ -1078,6 +1078,15 @@ impl Actor {
     /// Load settings from disk and bind a fresh gate to them. Failure keeps the current gate.
     fn fresh_host(&self) -> Result<(ConfigSnapshot, Host, Arc<dyn ModelSource>), AppError> {
         let snapshot = ConfigLoader::load(&self.config.paths, &self.config.env, &self.config.cli)?;
+        self.host_for(snapshot)
+    }
+
+    /// Build a host for `snapshot`. This publishes the approval mode and reconfigures the
+    /// shared OAuth service, so call it only once the result will be installed.
+    fn host_for(
+        &self,
+        snapshot: ConfigSnapshot,
+    ) -> Result<(ConfigSnapshot, Host, Arc<dyn ModelSource>), AppError> {
         let (host, source) = build_host(
             &self.config,
             &snapshot,
@@ -1231,16 +1240,22 @@ impl Actor {
         let repaired = crate::sessions::repair(std::mem::take(&mut loaded.snapshot.history));
         let history = History::from_records(repaired.history.clone());
         // Approvals come from the policy files on disk, through a fresh gate; nothing in the
-        // saved file can grant anything. The window is checked against that fresh host, the
-        // limits that will actually be in force, before anything is replaced.
-        let fresh = self.fresh_host();
-        let Ok((snapshot, host, source)) = fresh else {
+        // saved file can grant anything. The settings are loaded, and the window checked
+        // against them (the limits that will be in force), before a host is built: building
+        // one publishes the approval mode and reconfigures the shared sign-in service, which a
+        // refused resume must not do.
+        let Ok(snapshot) =
+            ConfigLoader::load(&self.config.paths, &self.config.env, &self.config.cli)
+        else {
             return self.resume_failed(session, ResumeFailure::Unavailable);
         };
-        if history.bytes() > host.limits.session_window_bytes {
+        if history.bytes() > snapshot.settings.limits.session_window_bytes {
             // Never truncated silently: the user starts a new session instead.
             return self.resume_failed(session, ResumeFailure::ExceedsWindow);
         }
+        let Ok((snapshot, host, source)) = self.host_for(snapshot) else {
+            return self.resume_failed(session, ResumeFailure::Unavailable);
+        };
         self.announce_cancelled_sign_ins();
         if let Some(model) = &loaded.snapshot.model
             && source.model(model).is_ok()

@@ -731,3 +731,43 @@ async fn a_window_shrunk_after_startup_is_enforced_at_resume() {
     ));
     assert!(h2.handle.history().await.unwrap().records().is_empty());
 }
+
+#[tokio::test]
+async fn a_refused_resume_publishes_nothing_from_the_candidate_host() {
+    let (_state, store) = state();
+    let first = FakeService::scripted([Step::text(&"word ".repeat(4000))]);
+    let mut h1 = start(&first, &store, None);
+    let session = active(&mut h1).await;
+    h1.submit("write a lot").await;
+    finish_turn(&mut h1).await;
+    h1.handle.shutdown().await.unwrap();
+
+    let second = FakeService::scripted([]);
+    let mut h2 = start(&second, &store, Some(&h1));
+    // Startup announcements first, so only what the resume itself emits is checked.
+    active(&mut h2).await;
+    h2.until(|e| matches!(e, RuntimeEvent::SessionsListed(_)))
+        .await;
+    h2.trace.clear();
+    std::fs::write(
+        h2.paths.global.join("config.toml"),
+        "[limits]\nsession_window_bytes = 10000\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        resume(&mut h2, &session).await,
+        RuntimeEvent::SessionResumeFailed {
+            reason: ResumeFailure::ExceedsWindow,
+            ..
+        }
+    ));
+    h2.drain();
+    assert!(
+        !h2.trace.iter().any(|e| matches!(
+            e,
+            RuntimeEvent::ApprovalMode { .. } | RuntimeEvent::ModelsChanged { .. }
+        )),
+        "a refused resume announced candidate state: {:?}",
+        h2.trace
+    );
+}

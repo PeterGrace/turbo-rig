@@ -433,8 +433,8 @@ impl SessionStore {
         let path = dir.join(format!("{id}.session"));
         let removed = std::fs::remove_file(&path);
         remove_temps(&dir, id);
-        let _ = std::fs::remove_file(dir.join(format!("{id}.lock")));
-        let _ = std::fs::remove_file(dir.join(format!(".{id}.save")));
+        // The lock files stay: a claimant that already opened one would otherwise lock an
+        // unlinked inode while another locks a new file at the same path.
         match removed {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(SessionError::NotFound),

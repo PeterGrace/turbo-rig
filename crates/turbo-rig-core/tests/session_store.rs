@@ -570,8 +570,46 @@ fn deleting_removes_the_session_and_everything_left_of_it() {
         .iter()
         .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
-    assert!(names.iter().all(|n| !n.contains("s1")), "{names:?}");
+    // Only the coordination files may remain, and they hold no conversation.
+    assert!(
+        names
+            .iter()
+            .filter(|n| n.contains("s1"))
+            .all(|n| n.ends_with(".lock") || n.ends_with(".save")),
+        "{names:?}"
+    );
     assert_eq!(store.list(&project()).unwrap().len(), 1);
+}
+
+/// A claimant that opened the lock file before a delete must still exclude a later one: the
+/// lock file keeps its identity across the delete, so there is only one lock to take.
+#[test]
+fn deleting_does_not_replace_the_lock_files() {
+    use std::os::unix::fs::MetadataExt;
+    let (_dir, store) = store();
+    store.save(&snapshot("s1", 1)).unwrap();
+    let claim = store.claim(&project(), &sid("s1")).unwrap();
+    let dir = file_of(&store, "s1").parent().unwrap().to_path_buf();
+    drop(claim);
+    let inodes = |dir: &Path| {
+        ["s1.lock", ".s1.save"].map(|n| std::fs::metadata(dir.join(n)).map(|m| m.ino()).ok())
+    };
+    let before = inodes(&dir);
+    assert!(before.iter().all(Option::is_some), "{before:?}");
+    store.delete(&project(), &sid("s1")).unwrap();
+    assert_eq!(
+        inodes(&dir),
+        before,
+        "delete must not unlink or replace lock files"
+    );
+    // Re-created session: a held claim still excludes a second one.
+    store.save(&snapshot("s1", 1)).unwrap();
+    let first = store.claim(&project(), &sid("s1")).unwrap();
+    assert_eq!(
+        kind(store.claim(&project(), &sid("s1")).unwrap_err()),
+        SessionError::Locked
+    );
+    drop(first);
 }
 
 #[test]
