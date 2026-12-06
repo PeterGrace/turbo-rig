@@ -10,6 +10,8 @@ Apply only when the project uses the relevant mechanism. These examples generali
 - Retryable compare-and-set callbacks may run more than once: keep them free of external side effects and destructive consumption of captured state. Test a forced lost update.
 - Exclusive queue fetching does not imply exactly-once external delivery. A timeout after remote acceptance is ambiguous; document at-least-once behavior and use receiver-side idempotency keys.
 - A concurrency test must not assume a database wakes lock waiters FIFO. Assert all valid serial outcomes unless the fixture explicitly orders them.
+- A local buffer in front of a bounded channel escapes both its bound and its order: work keeps being admitted and other producers that send directly overtake it. Admit new work only after the buffer drains, keep cancellation on a separate always-read path, and release dependent producers only once their preceding marker is accepted. Regress repeated commands against a stalled consumer and force the overtaking interleaving (a paused clock makes "every task ran until blocked" deterministic).
+- Record that an operation started only after it is admitted. State set before a rejecting check makes settlement treat a call that never ran as possibly run. Assert the terminal status of the rejected call, not only that the excess work did not happen.
 
 ## Network and web behavior
 
