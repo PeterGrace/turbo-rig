@@ -57,7 +57,8 @@ pub enum TurnOutcome {
     Failed,
     /// The per-turn tool call budget was exceeded; remaining calls were not run.
     ToolBudgetExceeded,
-    /// History would exceed the session window; nothing was discarded.
+    /// History would exceed the session window. Retained history is kept; text or a
+    /// request that did not fit is not retained, and a result may be truncated to fit.
     ContextExhausted,
     /// Model output cannot be represented in normalized history.
     UnsupportedContent,
