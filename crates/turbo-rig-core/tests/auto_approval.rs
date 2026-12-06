@@ -546,3 +546,15 @@ proptest! {
         }
     }
 }
+
+#[tokio::test]
+async fn a_secret_in_the_task_is_withheld_and_forces_ask() {
+    let (mut f, fake) = auto(&[verdict("allow")]);
+    f.broker
+        .set_task("deploy with password=hunter22 and key sk-abcdefghijklmnopqrstuvwx")
+        .unwrap();
+    let record = asked(&mut f, "c1").await;
+    assert!(record.reason().contains("redacted"), "{record:?}");
+    let text = serde_json::to_string(&fake.requests()[0]).unwrap();
+    assert!(!text.contains("hunter22") && !text.contains("sk-abcdefgh"));
+}

@@ -29,7 +29,7 @@ If `[auto_model]` is not set, or the model cannot be built, Auto asks the human.
 - The document is JSON, so no value can contain a raw newline or quote, and `<`, `>` and `&`
   are escaped, so no value can close the tag or forge structure. The instruction to reply with
   one verdict object comes after the data.
-- Values that look like secrets (keys such as `password`, `token`, `api_key`, `authorization`;
+- The task excerpt, working directory, preview and arguments are scrubbed alike. Values that look like secrets (keys such as `password`, `token`, `api_key`, `authorization`;
   `Bearer ...`, `key=value` credentials, `sk-` keys, private key headers) are replaced with
   `[REDACTED]`. A verdict from a redacted view cannot vouch for the call: an `allow` becomes
   `ask`.

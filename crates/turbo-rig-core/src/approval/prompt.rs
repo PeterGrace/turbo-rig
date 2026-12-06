@@ -178,9 +178,9 @@ pub(super) fn render(
             "name": proposal.identity.name,
         },
         "arguments": scrub(&proposal.arguments, &mut redacted),
-        "working_directory": proposal.cwd.to_string_lossy(),
+        "working_directory": scrub(&serde_json::Value::String(proposal.cwd.to_string_lossy().into_owned()), &mut redacted),
         "preview": preview,
-        "user_task": excerpt(task, MAX_TASK_BYTES),
+        "user_task": scrub(&serde_json::Value::String(excerpt(task, MAX_TASK_BYTES).to_owned()), &mut redacted),
         "arguments_redacted": false,
     });
     let mut document = document;
