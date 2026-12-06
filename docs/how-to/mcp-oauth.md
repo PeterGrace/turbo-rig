@@ -49,6 +49,22 @@ paste again (a few tries per sign-in). A sign-in expires after ten minutes; Esc 
 
 MCP menu, `Sign out: <name>`: the server is disconnected and its stored credentials removed.
 
+Sign-out also records a new sign-out marker for that credential in the OS store (it holds no
+secret). A refresh pins the marker it started under and does not save once it has changed, and
+tokens saved under an older marker are never used. So a refresh running in another turbo-rig
+process cannot make a signed-out credential usable again, even if it finishes later.
+
+Sign-out first waits, for a bounded time, for any refresh of that credential in another process
+to finish. If that wait runs out, you are still signed out, but turbo-rig reports an error
+rather than "Signed out": the other process may still leave an unusable copy of the tokens in
+the OS store. Sign out again to remove it. Sign-out does not revoke tokens at the issuer, and an
+access token another running process already holds in memory stays valid there until it expires.
+
+If the configuration is reloaded while a sign-in is pending and the server's URL, client,
+redirect or scopes changed, the pending sign-in is cancelled and the dialog says so; start the
+sign-in again. A paste for the cancelled sign-in is refused, and an exchange already under way
+when the settings changed is discarded rather than saved.
+
 ## Where credentials live
 
 The OS credential store (the keyring on Linux through the Secret Service, Keychain on macOS,
