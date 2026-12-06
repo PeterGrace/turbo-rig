@@ -64,7 +64,7 @@ gate runs of this pull request (below).
 ## Flakes and failures
 
 A pass on a rerun does not erase a failure. Every occurrence seen while issue 16 was built and
-reviewed (PR 37), and on the milestone head it merged into:
+reviewed (PR 37), on the milestone head it merged into, and while issue 39 was fixed (PR 40):
 
 | Where | Head | Test | What happened |
 | --- | --- | --- | --- |
@@ -74,6 +74,7 @@ reviewed (PR 37), and on the milestone head it merged into:
 | Local gate (PR 37) | `e259a80` | `successful_shell_cleans_owned_descendant` (#31) | "owned pid ... status unknown"; the rerun of the same head passed |
 | Local gate (PR 37) | `0d2c57d` | `successful_shell_cleans_owned_descendant` (#31) | Same; documentation-only head; the rerun passed |
 | CI run 47688560678 (milestone push) | `c076e5b` | `a_hang_up_after_a_remote_write_never_repeats_it_on_resume` | "the MCP manager never showed the server connected" after the full 20 s bound |
+| CI run 47692083972 attempt 1 (PR 40) | `eaa0ba0` | `complete_coding_mcp_oauth_resume_workflow` (#41) | `timed out waiting for model selected`; attempt 2 of the same run, on the same head, passed |
 
 The PTY test failed four times in CI in all, with three different matchers on the drawn text:
 `onnected` at `85c6515` and `64fa007`, `connected` outside `disconnected` at `fe1dc30`, and the
@@ -97,6 +98,35 @@ the screen to show the row reading `[connected]`, and for the dialog to close af
 the pull request for issue 39.
 
 Issue 31 (shell cleanup tests) remains open; both occurrences above are recorded there.
+
+The end-to-end failure (issue 41) is the same class of bug. The test opened the model picker, waited
+only for the provider heading `local`, typed a filter and pressed Enter. The heading is drawn before
+the live listing arrives, and Enter with no listed model does nothing, so if the keypress came first
+it was lost and no model was ever selected. The CI screen shows the picker open, the listing
+arrived (`live, 2 models`) and `Current model: none`. Red: with a 1.5 s pause added to the fake
+Ollama `/api/tags` reply (a local change, not committed), the old test failed 5 of 5 runs with
+`timed out waiting for model selected`; the fixed test passed 5 of 5. Fix: every
+keypress in `end_to_end.rs` now waits for the state it acts on: the `coder-1  [live]` row before
+Enter, `[needs sign-in` before `i` (sign-in is refused until the interface knows the server needs
+it), the saved grant (`Saved grants (1)`) before `m` (the save carries the interface's settings
+generation), `Press l to leave it.` before `l`, and the save's result (`Mode saved to`,
+`Revoked in`) before Esc (the dialog ignores keys while a save is in flight, and the new mode can be
+drawn before the result). Only the model-picker race was reproduced; the other four are the same
+pattern found by reading the key handlers.
+
+Running the test 20 times on two CPUs shared with four busy loops then exposed two more races in
+the same test, neither seen in CI:
+- Without the pause, 10 of 20 runs failed in `Harness::quit`; with it, 8 of 20 did. After
+  `shutdown_runtime` the interface loop can end on its own, so sending Ctrl+Q panicked on the
+  closed input. `quit` now ignores a refused key and still waits, bounded, for the loop to end.
+- With the pause, 1 of 20 runs failed with `timed out waiting for approval request`; a run that
+  dumped the events caught it again (run 26). The events showed turn 5
+  starting while `docs` was reconnecting after the reload caused by leaving dangerous mode; the
+  model's call to a `docs` tool then failed the turn. The test now waits for `docs` to be
+  connected again before that turn.
+
+After those fixes the test passed 20 of 20 runs under the same load without the pause, and 20 of 20
+with it. No bound was lengthened and no assertion was removed.
 
 ## Skipped: live checks
 
