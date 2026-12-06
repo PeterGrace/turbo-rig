@@ -349,9 +349,14 @@ fn apply_runtime<P: RuntimePort>(
     if let RuntimeEvent::ApprovalRequested(call) = &event {
         fetches.spawn(port, notes, call.clone());
     }
+    // `ApprovalMode` follows every persistent decision (an always-allow grant is a settings
+    // save made outside the dialogs), so the Permissions dialog must not keep the old grants
+    // and generation.
     if matches!(
         event,
-        RuntimeEvent::ConfigReloaded { .. } | RuntimeEvent::SettingsResult { .. }
+        RuntimeEvent::ConfigReloaded { .. }
+            | RuntimeEvent::SettingsResult { .. }
+            | RuntimeEvent::ApprovalMode { .. }
     ) {
         fetches.settings(port, notes);
     }

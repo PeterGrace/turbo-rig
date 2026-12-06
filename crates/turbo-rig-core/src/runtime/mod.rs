@@ -692,7 +692,14 @@ impl Actor {
                 let _ = reply.send(self.host.broker.proposal(&call).ok().flatten());
             }
             Message::Settings(reply) => {
-                let _ = reply.send(self.config.snapshot.clone());
+                // An always-allow decision saves a permission file through the gate, so the
+                // gate can be a generation ahead of the last reload; a frontend must see (and
+                // expect) that one.
+                let snapshot = match self.host.broker.snapshot() {
+                    Ok(gate) if gate.generation > self.config.snapshot.generation => gate,
+                    _ => self.config.snapshot.clone(),
+                };
+                let _ = reply.send(snapshot);
             }
         }
     }
