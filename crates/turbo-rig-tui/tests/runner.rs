@@ -568,7 +568,14 @@ async fn the_copy_key_writes_osc52_through_the_backend_writer() {
         },
     });
     let out = Shared::default();
-    let mut term = Terminal::new(ratatui::backend::CrosstermBackend::new(out.clone())).unwrap();
+    // A fixed viewport, so no tty is queried for the size (CI has none).
+    let mut term = Terminal::with_options(
+        ratatui::backend::CrosstermBackend::new(out.clone()),
+        ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 30)),
+        },
+    )
+    .unwrap();
     let (input_tx, input_rx) = input();
     let (_events_tx, events_rx) = mpsc::channel(8);
     let task = tokio::spawn(async move {
