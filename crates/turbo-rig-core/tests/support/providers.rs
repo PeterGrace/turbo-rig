@@ -72,8 +72,13 @@ impl FakeServer {
                         let request = String::from_utf8_lossy(&data).into_owned();
                         recorded.lock().unwrap().push(request.clone());
                         let (status, body) = respond(&request);
+                        let content_type = if body.starts_with("data:") {
+                            "text/event-stream"
+                        } else {
+                            "application/json"
+                        };
                         let message = format!(
-                            "HTTP/1.1 {status} fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 {status} fixture\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
                         let _ = stream.write_all(message.as_bytes());

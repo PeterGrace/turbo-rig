@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::ConfigSnapshot;
 use crate::{AppError, AppFuture, ModelSelection, ProviderName};
-use transport::ListingTransport;
+use transport::{CompletionTransport, ListingTransport};
 
 const MAX_PROVIDERS: usize = 64;
 const MAX_MODELS: usize = 4096;
@@ -140,15 +140,28 @@ struct Instance {
     secret: Option<rig_core::wire::Secret>,
     native_ollama: bool,
     manual: Vec<ModelEntry>,
-    cache: Mutex<Option<ModelInventory>>,
+    cache: Mutex<Option<CachedInventory>>,
+    refresh: tokio::sync::Mutex<()>,
+}
+
+struct Fetched {
+    entries: Vec<ModelEntry>,
+    excluded: BTreeSet<String>,
+}
+
+struct CachedInventory {
+    inventory: ModelInventory,
+    excluded: BTreeSet<String>,
 }
 
 /// Independent configured provider aliases.
 pub struct ProviderRegistry {
     providers: BTreeMap<ProviderName, Instance>,
     timeout: Duration,
-    http: DynHttpClient,
+    transport: rig_reqwest::ReqwestClient,
     listing_http: DynHttpClient,
+    anthropic_http: DynHttpClient,
+    admission: tokio::sync::Semaphore,
 }
 
 fn valid_field(value: &str) -> bool {
@@ -220,6 +233,7 @@ impl ProviderRegistry {
                         native_ollama: false,
                         manual: Vec::new(),
                         cache: Mutex::new(None),
+                        refresh: tokio::sync::Mutex::new(()),
                     },
                 );
                 continue;
@@ -292,6 +306,7 @@ impl ProviderRegistry {
                     native_ollama: provider.backend == "ollama/native",
                     manual,
                     cache: Mutex::new(None),
+                    refresh: tokio::sync::Mutex::new(()),
                 },
             );
         }
@@ -299,8 +314,10 @@ impl ProviderRegistry {
         Ok(Self {
             providers,
             timeout,
-            http: DynHttpClient::new(transport.clone()),
-            listing_http: DynHttpClient::new(ListingTransport(transport)),
+            transport: transport.clone(),
+            listing_http: DynHttpClient::new(ListingTransport::new(transport.clone(), false)),
+            anthropic_http: DynHttpClient::new(ListingTransport::new(transport, true)),
+            admission: tokio::sync::Semaphore::new(8),
         })
     }
 
@@ -331,20 +348,20 @@ impl ProviderRegistry {
         {
             return Err(AppError::ProviderUnavailable);
         }
-        if instance
-            .cache
-            .lock()
-            .map_err(|_| AppError::ProviderUnavailable)?
-            .as_ref()
-            .is_some_and(|inventory| {
-                !inventory
-                    .entries
-                    .iter()
-                    .any(|entry| entry.id == selection.model)
-            })
+        if known_noncompletion(instance.id, &selection.model)
+            || instance
+                .cache
+                .lock()
+                .map_err(|_| AppError::ProviderUnavailable)?
+                .as_ref()
+                .is_some_and(|cache| cache.excluded.contains(&selection.model))
         {
             return Err(AppError::ProviderUnavailable);
         }
+        let http = DynHttpClient::new(CompletionTransport {
+            client: self.transport.clone(),
+            secret: instance.secret.clone(),
+        });
         let facts = Catalog::builtin().facts(instance.id, &selection.model);
         if instance.native_ollama {
             let config = instance
@@ -353,7 +370,7 @@ impl ProviderRegistry {
                 .ok_or(AppError::ProviderUnavailable)?;
             return Ok(Model::new(
                 ollama::Chat::new(config, &selection.model).with_facts(facts),
-                self.http.clone(),
+                http.clone(),
             )
             .erase());
         }
@@ -361,7 +378,7 @@ impl ProviderRegistry {
             .config
             .as_ref()
             .ok_or(AppError::ProviderUnavailable)?;
-        Ok(config.completion_model(&selection.model, self.http.clone(), facts))
+        Ok(config.completion_model(&selection.model, http, facts))
     }
 
     /// Refresh one provider, preserving its last successful list on failures.
@@ -406,32 +423,33 @@ impl ProviderRegistry {
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => Err(InventoryStatus::Cancelled),
-                value = tokio::time::timeout(self.timeout, self.fetch(instance)) => match value {
+                value = tokio::time::timeout(self.timeout, async {
+                    let _refresh = instance.refresh.lock().await;
+                    let _permit = self.admission.acquire().await.map_err(|_| InventoryStatus::RequestFailed)?;
+                    let fetched = self.fetch(instance).await?;
+                    let inventory = ModelInventory {
+                        provider: provider.clone(),
+                        entries: fetched.entries,
+                        origin: InventoryOrigin::Live,
+                        status: InventoryStatus::Ready,
+                        refreshed_at: Some(SystemTime::now()),
+                    };
+                    *instance.cache.lock().map_err(|_| InventoryStatus::RequestFailed)? = Some(CachedInventory { inventory: inventory.clone(), excluded: fetched.excluded });
+                    Ok(inventory)
+                }) => match value {
                     Ok(value) => value,
                     Err(_) => Err(InventoryStatus::TimedOut),
                 },
             };
             match result {
-                Ok(entries) => {
-                    let result = ModelInventory {
-                        provider: provider.clone(),
-                        entries,
-                        origin: InventoryOrigin::Live,
-                        status: InventoryStatus::Ready,
-                        refreshed_at: Some(SystemTime::now()),
-                    };
-                    *instance
-                        .cache
-                        .lock()
-                        .map_err(|_| AppError::ProviderUnavailable)? = Some(result.clone());
-                    Ok(result)
-                }
+                Ok(inventory) => Ok(inventory),
                 Err(status) => {
                     let cached = instance
                         .cache
                         .lock()
                         .map_err(|_| AppError::ProviderUnavailable)?
-                        .clone();
+                        .as_ref()
+                        .map(|cache| cache.inventory.clone());
                     Ok(match cached {
                         Some(inventory) => ModelInventory {
                             origin: InventoryOrigin::Cached,
@@ -445,7 +463,7 @@ impl ProviderRegistry {
         })
     }
 
-    async fn fetch(&self, instance: &Instance) -> Result<Vec<ModelEntry>, InventoryStatus> {
+    async fn fetch(&self, instance: &Instance) -> Result<Fetched, InventoryStatus> {
         let config = instance
             .config
             .as_ref()
@@ -460,7 +478,7 @@ impl ProviderRegistry {
                         anthropic::Models {
                             provider: config.clone(),
                         },
-                        self.listing_http.clone(),
+                        self.anthropic_http.clone(),
                     )
                     .call(cursor.clone())
                     .await
@@ -518,7 +536,20 @@ impl ProviderRegistry {
                 }
             }
             match page.next {
-                None => return Ok(models.into_values().filter_map(to_entry).collect()),
+                None => {
+                    let mut entries = Vec::new();
+                    let mut excluded = BTreeSet::new();
+                    for model in models.into_values() {
+                        if known_noncompletion(instance.id, &model.id)
+                            || is_noncompletion(model.r#type.as_deref())
+                        {
+                            excluded.insert(model.id);
+                        } else if let Some(entry) = to_entry(model) {
+                            entries.push(entry);
+                        }
+                    }
+                    return Ok(Fetched { entries, excluded });
+                }
                 Some(next) if valid_field(&next) && cursors.insert(next.clone()) => {
                     cursor = Some(next)
                 }
@@ -533,6 +564,9 @@ fn classify_error(error: ProviderError) -> InventoryStatus {
     let status = match error {
         ProviderError::InvalidAuthentication(_) => return InventoryStatus::AuthenticationFailed,
         ProviderError::ProviderResponse(response) => response.status.map(|status| status.as_u16()),
+        ProviderError::Http(error) if transport::is_invalid_continuation(&error) => {
+            return InventoryStatus::InvalidInventory;
+        }
         ProviderError::Http(error) => error.non_success_status().map(|status| status.as_u16()),
         _ => None,
     };
@@ -541,6 +575,19 @@ fn classify_error(error: ProviderError) -> InventoryStatus {
     } else {
         InventoryStatus::RequestFailed
     }
+}
+
+fn is_noncompletion(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some("embedding" | "image" | "audio" | "speech" | "moderation" | "rerank")
+    )
+}
+
+fn known_noncompletion(id: ProviderId, model: &str) -> bool {
+    Catalog::builtin()
+        .get_exact(id, model)
+        .is_some_and(|spec| is_noncompletion(spec.details.kind.as_deref()))
 }
 
 fn to_entry(model: ModelInfo) -> Option<ModelEntry> {

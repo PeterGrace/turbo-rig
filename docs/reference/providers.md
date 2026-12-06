@@ -45,8 +45,11 @@ provider SDK is included.
 ## Refresh and limits
 
 Each alias refreshes independently under its configured provider deadline and
-cancellation token. Listing follows at most 64 cursors, rejects repeated cursors
-or conflicting IDs, and retains at most 4096 entries from up to 2 MiB per page.
+cancellation token. Refreshes for one alias are serialized; at most eight
+provider requests run concurrently, and admission waits share the same deadline
+and cancellation. Listing follows at most 64 cursors, rejects repeated or
+missing continuation cursors and conflicting IDs, and retains at most 4096
+entries from up to 2 MiB per page.
 The configured registry accepts at most 64 providers and 4096 manual IDs per
 provider; IDs, aliases, endpoints and cursors are limited to 1024 bytes.
 
@@ -56,7 +59,9 @@ backend without discovery returns `Manual` entries and an explicit unsupported
 status; missing credentials and 401/403 are failures, not manual fallback.
 Responses and provider errors are not copied into inventory diagnostics.
 
-Known non-completion types are filtered; other model types remain unknown.
+Known non-completion types from listings or exact Rig catalog matches are filtered;
+other model types remain unknown. A single-page listing is not an allowlist:
+omitted IDs may still be selected unless known to be non-completion.
 Rig's listings usually do not report tool support, so `Unknown` must be shown as
 a warning and does not claim a model can use tools. Gemini's Rig listing drops
 `supportedGenerationMethods`, so those entries cannot be filtered by it. A

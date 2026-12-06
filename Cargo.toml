@@ -9,6 +9,7 @@ version = "0.1.0"
 license = "MIT"
 
 [workspace.dependencies]
+async-stream = "0.3"
 turbo-rig-core = { path = "crates/turbo-rig-core", version = "0.1.0" }
 turbo-rig-tui = { path = "crates/turbo-rig-tui", version = "0.1.0" }
 rig-core = { version = "=0.47.2", default-features = false, features = ["reqwest", "rustls"] }
