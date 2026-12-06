@@ -2,6 +2,7 @@
 
 pub mod approval;
 pub mod config;
+pub mod providers;
 pub mod tools;
 
 mod error;

@@ -20,6 +20,9 @@ pub enum AppError {
     /// A filesystem operation failed without exposing file contents.
     #[error("configuration filesystem operation failed: {0}")]
     ConfigIo(&'static str),
+    /// The selected provider or model is unavailable; details are deliberately omitted.
+    #[error("provider or model unavailable; inspect provider status")]
+    ProviderUnavailable,
     /// The loaded configuration no longer matches disk.
     #[error("configuration changed on disk; reload before saving")]
     ConfigConflict,

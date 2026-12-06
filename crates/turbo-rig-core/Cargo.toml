@@ -12,6 +12,7 @@ ignore.workspace = true
 regex.workspace = true
 rig-agent.workspace = true
 rig-core.workspace = true
+rig-reqwest.workspace = true
 rig-rmcp.workspace = true
 rmcp.workspace = true
 serde.workspace = true

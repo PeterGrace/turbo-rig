@@ -3622,6 +3622,7 @@ dependencies = [
  "regex",
  "rig-agent",
  "rig-core",
+ "rig-reqwest",
  "rig-rmcp",
  "rmcp",
  "rustix",

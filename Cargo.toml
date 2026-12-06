@@ -12,6 +12,7 @@ license = "MIT"
 turbo-rig-core = { path = "crates/turbo-rig-core", version = "0.1.0" }
 turbo-rig-tui = { path = "crates/turbo-rig-tui", version = "0.1.0" }
 rig-core = { version = "=0.47.2", default-features = false, features = ["reqwest", "rustls"] }
+rig-reqwest = { version = "=0.47.2", default-features = false, features = ["rustls"] }
 rig-agent = { version = "=0.47.2", default-features = false }
 rig-rmcp = "=0.47.2"
 rmcp = { version = "=3.9.0", default-features = false, features = ["auth", "client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
