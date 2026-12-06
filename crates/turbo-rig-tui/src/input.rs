@@ -53,7 +53,8 @@ impl Editor {
         self.cursor
     }
 
-    /// Record the wrap width used by vertical movement.
+    /// Record the wrap width used by vertical movement; the renderer sets it to the width it
+    /// draws at.
     pub fn set_width(&mut self, width: usize) {
         self.width = width.max(1);
     }

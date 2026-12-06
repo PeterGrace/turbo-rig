@@ -122,6 +122,8 @@ pub(crate) enum Modal {
 pub(crate) struct MenuState {
     pub menu: usize,
     pub item: usize,
+    /// First drawn entry; the renderer keeps `item` inside the drawn window.
+    pub top: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -787,7 +789,8 @@ impl TuiApp {
         let entries = self.menu_entries(menu);
         let item = entries.iter().position(|e| e.enabled).unwrap_or(0);
         self.modals.retain(|m| !matches!(m, Modal::Menu(_)));
-        self.modals.push(Modal::Menu(MenuState { menu, item }));
+        self.modals
+            .push(Modal::Menu(MenuState { menu, item, top: 0 }));
     }
 
     fn close_menu(&mut self) {
@@ -820,7 +823,11 @@ impl TuiApp {
         };
         let set = |app: &mut Self, menu: usize, item: usize| {
             app.close_menu();
-            app.modals.push(Modal::Menu(MenuState { menu, item }));
+            app.modals.push(Modal::Menu(MenuState {
+                menu,
+                item,
+                top: state.top,
+            }));
         };
         match key.code {
             KeyCode::Esc | KeyCode::F(10) => self.close_menu(),
@@ -1188,9 +1195,10 @@ impl TuiApp {
     /// Compute the layout for the current size.
     #[must_use]
     pub(crate) fn layout(&self, area: Rect) -> Layout {
+        // The prompt spans the full width.
         let rows = self
             .editor
-            .rows(usize::from(area.width.saturating_sub(4)).max(1))
+            .rows(crate::render::prompt_text_width(area.width, self.theme))
             .len();
         layout::compute(area, self.dangerous, rows)
     }

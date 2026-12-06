@@ -621,3 +621,33 @@ fn menus_and_help_are_inert_while_hidden() {
     restore(&mut app);
     assert!(screen(&mut app, 100, 30).contains("Keys"));
 }
+
+#[test]
+fn every_focusable_control_is_drawn_at_the_minimum_size() {
+    // Worst-case header: long tool name and cwd wrap, plus the outside-project warning.
+    let (mut app, root) = app();
+    let tool = format!("tool_{}", "n".repeat(90));
+    open_approval(&mut app, &root, "t1-c1", &tool, None);
+    let cwd = std::path::PathBuf::from(format!("/{}", "d".repeat(90)));
+    let p = proposal(
+        "t1-c1",
+        &tool,
+        serde_json::json!({"command": "ls"}),
+        cwd,
+        None,
+    );
+    app.set_proposal(&id("t1-c1"), Some(&p));
+    let s = screen(&mut app, 60, 20);
+    assert!(s.contains("OUTSIDE the project"), "{s}");
+    for label in [
+        "Allow once",
+        "Deny",
+        "Always tool",
+        "Always source",
+        "Allow everything",
+        "Project",
+        "Global",
+    ] {
+        assert!(s.contains(label), "control {label:?} not drawn:\n{s}");
+    }
+}

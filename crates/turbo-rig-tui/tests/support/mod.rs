@@ -59,6 +59,33 @@ pub fn screen(app: &mut TuiApp, w: u16, h: u16) -> String {
         .join("\n")
 }
 
+/// Render and return the raw buffer, for style checks.
+pub fn render_buffer(app: &mut TuiApp, w: u16, h: u16) -> ratatui::buffer::Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+/// Render and also return the terminal cursor, if the frame placed one.
+pub fn screen_cursor(app: &mut TuiApp, w: u16, h: u16) -> (String, Option<(u16, u16)>) {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let backend = terminal.backend();
+    let cursor = backend
+        .cursor_visible()
+        .then(|| (backend.cursor_position().x, backend.cursor_position().y));
+    let buffer = backend.buffer().clone();
+    let s = (0..h)
+        .map(|y| {
+            (0..w)
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (s, cursor)
+}
+
 pub fn key(code: KeyCode) -> Event {
     keym(code, KeyModifiers::NONE)
 }

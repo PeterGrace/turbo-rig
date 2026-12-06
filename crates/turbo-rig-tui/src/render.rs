@@ -115,6 +115,37 @@ const HELP: [&str; 9] = [
     "  the settings file, then Project > Reload settings.",
 ];
 
+/// The prompt's frame. Only its borders matter to [`prompt_text_width`].
+fn prompt_window(title: &str, active: bool, theme: Theme) -> Window<'_> {
+    Window {
+        active,
+        shadow: false,
+        ..Window::new(title, Surface::Editor, theme)
+    }
+}
+
+/// Text cells per prompt row in a prompt window `width` columns wide: its inner width less
+/// one cell kept for the cursor at a row end. Layout sizing, editor movement and drawing
+/// all wrap at this width, so the cursor moves across exactly the rows that are drawn.
+pub(crate) fn prompt_text_width(width: u16, theme: Theme) -> usize {
+    let inner = prompt_window("", false, theme).inner(Rect::new(0, 0, width, 3));
+    usize::from(inner.width.saturating_sub(1)).max(1)
+}
+
+/// First visible index so that `selected` is inside a `visible`-row window over `len`
+/// items, moving `top` as little as possible.
+pub(crate) fn scroll_into_view(top: usize, selected: usize, visible: usize, len: usize) -> usize {
+    let visible = visible.max(1);
+    let top = top.min(len.saturating_sub(visible));
+    if selected < top {
+        selected
+    } else if selected >= top + visible {
+        selected + 1 - visible
+    } else {
+        top
+    }
+}
+
 impl TuiApp {
     /// Draw the whole interface and rebuild the hit map for this frame.
     pub fn render(&mut self, frame: &mut Frame) {
@@ -128,8 +159,6 @@ impl TuiApp {
             self.render_too_small(frame, area);
             return;
         }
-        self.editor
-            .set_width(usize::from(layout.prompt.width.saturating_sub(2)).max(1));
         self.render_menu_bar(frame, &layout);
         self.render_banner(frame, &layout);
         self.render_conversation(frame, &layout);
@@ -496,11 +525,7 @@ impl TuiApp {
         } else {
             "Prompt"
         };
-        let win = Window {
-            active,
-            shadow: false,
-            ..Window::new(title, Surface::Editor, theme)
-        };
+        let win = prompt_window(title, active, theme);
         frame.render_widget(win, area);
         self.hits.register(area, Target::Prompt);
         let inner = win.inner(area);
@@ -508,7 +533,8 @@ impl TuiApp {
             return;
         }
         fill(inner, frame.buffer_mut(), " ", theme.input);
-        let w = usize::from(inner.width.saturating_sub(1)).max(1);
+        let w = prompt_text_width(area.width, theme);
+        self.editor.set_width(w);
         let h = usize::from(inner.height);
         if self.editor.is_empty() {
             text(
@@ -620,12 +646,18 @@ impl TuiApp {
             Some(Modal::Help) => {
                 let screen = frame.area();
                 self.hits.block(screen);
-                let area = centered(screen, 76, u16::try_from(HELP.len() + 4).unwrap_or(13));
+                // Wrap rather than clip, so a narrow screen still shows every key.
+                let pw = 76.min(screen.width);
+                let rows: Vec<String> = HELP
+                    .iter()
+                    .flat_map(|line| wrap(line, usize::from(pw.saturating_sub(4))))
+                    .collect();
+                let area = centered(screen, pw, u16::try_from(rows.len() + 4).unwrap_or(13));
                 let win = Window::new("Keys", Surface::Dialog, theme);
                 frame.render_widget(win, area);
                 self.hits.block(area);
                 let inner = win.inner(area);
-                for (i, line) in HELP.iter().enumerate() {
+                for (i, line) in rows.iter().take(usize::from(inner.height)).enumerate() {
                     text(
                         Rect::new(
                             inner.x + 1,
@@ -683,21 +715,47 @@ impl TuiApp {
                 let ph = u16::try_from(items.len() + 2).unwrap_or(3);
                 let x = anchor.min(screen.right().saturating_sub(pw));
                 let area = Rect::new(x, layout.menu.y + 1, pw, ph).intersection(screen);
+                // A clipped popup scrolls: draw only the window holding the selection.
+                let visible = usize::from(area.height.saturating_sub(2)).max(1);
+                let top = scroll_into_view(state.top, state.item, visible, items.len());
+                if let Some(Modal::Menu(open)) = self.modals.last_mut() {
+                    open.top = top;
+                }
+                let end = (top + visible).min(items.len());
                 let popup = PopupMenu {
-                    items: &items,
-                    selected: state.item,
+                    items: &items[top..end],
+                    selected: state.item.saturating_sub(top),
                     theme,
                 };
                 frame.render_widget(popup, area);
                 self.hits.block(area);
+                let more = theme.dialog.fg(ega::BLACK);
+                let arrow_x = area.right().saturating_sub(3);
+                if top > 0 {
+                    text(
+                        Rect::new(arrow_x, area.y, 1, 1),
+                        frame.buffer_mut(),
+                        "\u{25B2}",
+                        more,
+                    );
+                }
+                if end < items.len() {
+                    let y = area.bottom().saturating_sub(1);
+                    text(
+                        Rect::new(arrow_x, y, 1, 1),
+                        frame.buffer_mut(),
+                        "\u{25BC}",
+                        more,
+                    );
+                }
                 let popup = PopupMenu {
-                    items: &items,
-                    selected: state.item,
+                    items: &items[top..end],
+                    selected: state.item.saturating_sub(top),
                     theme,
                 };
-                for (i, entry) in entries.iter().enumerate() {
+                for (i, entry) in entries.iter().enumerate().take(end).skip(top) {
                     if entry.enabled
-                        && let Some(r) = popup.item_area(area, i)
+                        && let Some(r) = popup.item_area(area, i - top)
                     {
                         self.hits.register(r, Target::MenuItem(i));
                     }
