@@ -196,6 +196,9 @@ pub struct SettingsPatch {
     /// MCP servers, persisted in `mcp.json`.
     #[serde(skip)]
     pub servers: BTreeMap<ServerId, McpServer>,
+    /// MCP servers to delete from `mcp.json` (save only; never part of a loaded file).
+    #[serde(skip)]
+    pub removed_servers: std::collections::BTreeSet<ServerId>,
     /// Permissions, persisted in `permissions.toml`.
     #[serde(skip)]
     pub permissions: Option<Permissions>,

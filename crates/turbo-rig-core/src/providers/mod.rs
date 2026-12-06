@@ -117,7 +117,7 @@ pub enum InventoryStatus {
 }
 
 /// One provider's current or last successfully fetched inventory.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelInventory {
     /// Configured provider alias.
     pub provider: ProviderName,

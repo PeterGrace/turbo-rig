@@ -135,8 +135,9 @@ fn menu_actions_that_exist_are_bound_and_placeholders_are_disabled() {
         app.handle(key(KeyCode::Enter)),
         vec![RuntimeCommand::Cancel]
     );
-    // Settings is not implemented, and no MCP server needs sign-in: shown, but they do nothing.
-    for (m, text) in [('c', "No server needs sign-in"), ('t', "not available yet")] {
+    // With no server configured, MCP and Settings offer only their dialogs: Enter opens one
+    // and sends nothing to the runtime.
+    for (m, text) in [('c', "Manage servers"), ('t', "Edit settings")] {
         app.handle(alt(m));
         let s = screen(&mut app, 120, 30);
         assert!(s.contains(text), "{s}");
@@ -425,14 +426,7 @@ fn help_shows_every_word_at_the_minimum_size() {
     let s = screen(&mut app, 60, 20);
     let shown: std::collections::HashSet<&str> = s.split_whitespace().collect();
     for word in [
-        "menu",
-        "safe.",
-        "Tools.",
-        "it.",
-        "Ctrl+C.",
-        "source,",
-        "Global.",
-        "settings.",
+        "menu", "safe.", "Tools.", "Ctrl+C.", "source,", "Global.", "edits.", "(F4).",
     ] {
         assert!(shown.contains(word), "help word {word:?} not drawn:\n{s}");
     }

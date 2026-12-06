@@ -43,6 +43,9 @@ pub enum AppError {
     /// An explicit project trust approval is required.
     #[error("project configuration is not trusted; review and approve it before applying")]
     ProjectUntrusted,
+    /// The entry a change names does not exist (any more).
+    #[error("the requested entry does not exist")]
+    NotFound,
     /// The runtime has stopped or its bounded command queue stayed full.
     #[error("runtime is unavailable or its command queue is full")]
     RuntimeUnavailable,

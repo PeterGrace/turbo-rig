@@ -128,7 +128,8 @@ impl DecisionRecord {
             provenance: None,
         }
     }
-    pub(super) fn with_provenance(mut self, provenance: AutoProvenance) -> Self {
+    /// Attach the Auto evaluator's provenance. Public so frontends can build the events they consume in tests.
+    pub fn with_provenance(mut self, provenance: AutoProvenance) -> Self {
         self.provenance = Some(Box::new(provenance));
         self
     }

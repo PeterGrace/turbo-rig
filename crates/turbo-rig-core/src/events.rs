@@ -1,10 +1,89 @@
 use crate::{
-    CallId, ModelSelection, ServerId, TurnId, approval::ApprovalAction, mcp::ServerStatus,
+    CallId, Fingerprint, ModelSelection, ProviderName, Scope, ServerId, TurnId,
+    approval::ApprovalAction,
+    config::{ApprovalMode, Grant, SettingsPatch},
+    mcp::ServerStatus,
 };
+
+/// What a [`RuntimeCommand::RevokeGrant`] removes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RevokeTarget {
+    /// One persistent tool or source grant, matched exactly.
+    Grant(Grant),
+    /// The `dangerous` flag of the scope's permission file.
+    Dangerous,
+}
+
+/// Which configuration operation a [`RuntimeEvent::SettingsResult`] reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsAction {
+    /// A [`RuntimeCommand::SaveSettings`] to this scope.
+    Save(Scope),
+    /// A [`RuntimeCommand::RevokeGrant`] in this scope.
+    RevokeGrant(Scope),
+    /// A [`RuntimeCommand::SetMode`] in this scope.
+    SetMode(Scope),
+    /// A [`RuntimeCommand::ApproveProject`].
+    ApproveProject,
+}
+
+/// Why a configuration operation did not complete. Fixed categories: no file contents, paths
+/// or provider text ever travel in an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsError {
+    /// A turn is running; configuration changes wait for it to finish or be cancelled.
+    Busy,
+    /// The files changed since the settings were loaded; reload and try again.
+    Conflict,
+    /// The project's current files have not been approved, so a project save is refused.
+    ProjectUntrusted,
+    /// The change is not valid configuration; nothing was written.
+    Invalid,
+    /// The target (a grant or the project digest) is not what the runtime holds now.
+    NotFound,
+    /// The write may or may not have happened; reload and inspect before retrying.
+    Uncertain,
+    /// The change was written but could not be applied; use Project > Reload settings.
+    NotApplied,
+    /// The operation failed without changing anything.
+    Failed,
+    /// The command never reached the runtime (full queue or stopped runtime); nothing was
+    /// written. Raised by the frontend, never by the runtime.
+    NotDelivered,
+}
+impl SettingsError {
+    /// A short sentence safe to show.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Busy => "A turn is running. Cancel it or wait, then try again.",
+            Self::Conflict => "The settings changed on disk. Reload settings, then try again.",
+            Self::ProjectUntrusted => {
+                "The project files are not approved yet. Approve them first (Permissions, F4)."
+            }
+            Self::Invalid => "That is not valid configuration; nothing was saved.",
+            Self::NotFound => "That entry is no longer there; nothing was changed.",
+            Self::Uncertain => {
+                "The save may have happened but could not be confirmed. Reload settings and check."
+            }
+            Self::NotApplied => {
+                "Saved, but the new settings could not be applied. Use Project > Reload settings."
+            }
+            Self::Failed => "The change failed; nothing was saved.",
+            Self::NotDelivered => {
+                "The change could not be sent to the runtime; nothing was saved. Try again."
+            }
+        }
+    }
+}
 
 /// Commands accepted by the runtime; later tasks add their own typed payloads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "rare, user-driven commands; boxing would burden every caller"
+)]
 pub enum RuntimeCommand {
     /// Submit user text for a turn. A submission made during a turn is queued in order.
     Submit(String),
@@ -48,6 +127,43 @@ pub enum RuntimeCommand {
     CancelSignIn(crate::FlowId),
     /// Disconnect a server and clear its stored credentials.
     SignOut(ServerId),
+    /// Write one settings file of a scope at a turn boundary, then reload. `expected_generation`
+    /// is the generation the dialog was built from; a stale one is refused. The outcome is a
+    /// [`RuntimeEvent::SettingsResult`]; nothing counts as saved before it arrives.
+    SaveSettings {
+        /// Project or global settings.
+        scope: Scope,
+        /// One file's worth of changes.
+        patch: SettingsPatch,
+        /// Generation the change was prepared against.
+        expected_generation: u64,
+    },
+    /// Query one provider's models again (never blanks a healthy list on failure).
+    RefreshModels(ProviderName),
+    /// Remove a persistent grant, or the dangerous flag, from a scope's permission file.
+    RevokeGrant {
+        /// What to remove.
+        target: RevokeTarget,
+        /// Which scope's permission file.
+        scope: Scope,
+        /// Generation the change was prepared against.
+        expected_generation: u64,
+    },
+    /// Persist the approval mode for a scope. Leaving dangerous also needs the dangerous flag
+    /// revoked (`RevokeGrant`) when a permission file sets it.
+    SetMode {
+        /// New mode.
+        mode: ApprovalMode,
+        /// Which scope's `config.toml`.
+        scope: Scope,
+        /// Generation the change was prepared against.
+        expected_generation: u64,
+    },
+    /// Approve the project files whose digest the user reviewed. Refused when they changed.
+    ApproveProject {
+        /// Digest shown in the preview.
+        digest: Fingerprint,
+    },
     /// Replace the current session with a saved one chosen by the user. Refused while a turn
     /// runs. Restores conversation context only: approvals, in-flight calls and sign-ins are
     /// never restored, and a call that had no result is recorded as uncertain, not re-run.
@@ -209,6 +325,16 @@ pub enum RuntimeEvent {
     NewSessionRequired,
     /// History and approval state were reset by `NewSession`.
     SessionReset,
+    /// A provider's model listing finished (live, cached after a failure, or manual).
+    ModelInventory(crate::providers::ModelInventory),
+    /// The outcome of a configuration command. On success the value is the generation to use
+    /// for the next change; the settings were reloaded first.
+    SettingsResult {
+        /// What was attempted.
+        action: SettingsAction,
+        /// New generation, or the fixed reason it failed.
+        outcome: Result<u64, SettingsError>,
+    },
     /// The session now in use (at start, after `NewSession`). It is saved after each turn.
     SessionActive(crate::SessionId),
     /// Saved sessions of this project, newest first (at start and after anything changes).

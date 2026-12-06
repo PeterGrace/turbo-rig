@@ -24,7 +24,7 @@ use tokio::{
 };
 use turbo_rig_core::{
     AppError, AppFuture, CallId, RuntimeCommand, RuntimeEvent, approval::ToolProposal,
-    auth::AuthEvent, runtime::RuntimeHandle,
+    auth::AuthEvent, config::ConfigSnapshot, runtime::RuntimeHandle,
 };
 
 use crate::app::TuiApp;
@@ -42,6 +42,10 @@ pub trait RuntimePort: Clone + Send + Sync + 'static {
     fn proposal(&self, call: &CallId) -> AppFuture<'_, Option<ToolProposal>>;
     /// Stop the runtime.
     fn shutdown(&self) -> AppFuture<'_, ()>;
+    /// The effective settings and project trust state as the runtime holds them.
+    fn settings(&self) -> AppFuture<'_, ConfigSnapshot> {
+        Box::pin(async { Err(AppError::RuntimeUnavailable) })
+    }
     /// The auth-only event channel (consent URLs and sign-in results), once; `None` when the
     /// port has none.
     fn take_auth_events(&self) -> Option<mpsc::Receiver<AuthEvent>> {
@@ -59,6 +63,9 @@ impl RuntimePort for RuntimeHandle {
     fn shutdown(&self) -> AppFuture<'_, ()> {
         RuntimeHandle::shutdown(self)
     }
+    fn settings(&self) -> AppFuture<'_, ConfigSnapshot> {
+        RuntimeHandle::settings(self)
+    }
     fn take_auth_events(&self) -> Option<mpsc::Receiver<AuthEvent>> {
         RuntimeHandle::take_auth_events(self)
     }
@@ -66,7 +73,9 @@ impl RuntimePort for RuntimeHandle {
 
 enum Internal {
     Proposal(CallId, Box<Result<Option<ToolProposal>, AppError>>),
-    SendFailed,
+    Settings(Box<Result<ConfigSnapshot, AppError>>),
+    /// A command could not be delivered; the flag says whether it was a configuration change.
+    SendFailed(bool),
 }
 
 /// A command with the cancel generation it was typed in.
@@ -88,8 +97,15 @@ async fn pump<P: RuntimePort>(
         {
             continue;
         }
+        let change = TuiApp::is_change(&command);
         if port.send(command).await.is_err() {
-            let _ = notes.try_send(Internal::SendFailed);
+            if change {
+                // The only completion signal for a change that never reached the runtime, so
+                // it is never dropped: wait for room (the loop always drains notes).
+                let _ = notes.send(Internal::SendFailed(true)).await;
+            } else {
+                let _ = notes.try_send(Internal::SendFailed(false));
+            }
         }
     }
 }
@@ -119,6 +135,18 @@ impl Fetches {
         self.calls.insert(handle.id(), call);
     }
 
+    /// Fetch the runtime's settings after a change; the result arrives as `Internal::Settings`.
+    fn settings<P: RuntimePort>(&mut self, port: &P, notes: &mpsc::Sender<Internal>) {
+        if self.set.len() > 8 {
+            return;
+        }
+        let (port, notes) = (port.clone(), notes.clone());
+        self.set.spawn(async move {
+            let snapshot = port.settings().await;
+            let _ = notes.send(Internal::Settings(Box::new(snapshot))).await;
+        });
+    }
+
     /// The call whose fetch task died before reporting (a panic), if the join was such a failure.
     fn reaped(&mut self, joined: Result<(task::Id, ()), task::JoinError>) -> Option<CallId> {
         match joined {
@@ -143,6 +171,7 @@ impl Lanes {
                     &self.urgent
                 }
                 RuntimeCommand::ResolveApproval { .. }
+                | RuntimeCommand::RefreshModels(_)
                 | RuntimeCommand::BeginSignIn(_)
                 | RuntimeCommand::CompleteSignIn { .. }
                 | RuntimeCommand::CancelSignIn(_)
@@ -150,7 +179,11 @@ impl Lanes {
                 _ => &self.ordered,
             };
             let stamp = self.cancels.load(Ordering::SeqCst);
+            let change = TuiApp::is_change(&command);
             if lane.try_send((stamp, command)).is_err() {
+                if change {
+                    app.change_not_delivered();
+                }
                 let _ = app.update(RuntimeEvent::Error(
                     "Command not sent: the runtime queue is full.".into(),
                 ));
@@ -228,7 +261,15 @@ where
                         Ok(proposal) => app.set_proposal(&call, proposal.as_ref()),
                         Err(_) => app.proposal_unavailable(&call),
                     },
-                    Some(Internal::SendFailed) => {
+                    Some(Internal::Settings(result)) => {
+                        if let Ok(snapshot) = *result {
+                            app.set_snapshot(snapshot);
+                        }
+                    }
+                    Some(Internal::SendFailed(change)) => {
+                        if change {
+                            app.change_not_delivered();
+                        }
                         let _ = app.update(RuntimeEvent::Error(
                             "A command could not be delivered; the runtime may have stopped.".into(),
                         ));
@@ -308,5 +349,76 @@ fn apply_runtime<P: RuntimePort>(
     if let RuntimeEvent::ApprovalRequested(call) = &event {
         fetches.spawn(port, notes, call.clone());
     }
+    if matches!(
+        event,
+        RuntimeEvent::ConfigReloaded { .. } | RuntimeEvent::SettingsResult { .. }
+    ) {
+        fetches.settings(port, notes);
+    }
     let _ = app.update(event);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use turbo_rig_core::{Scope, config::SettingsPatch};
+
+    /// A runtime that is gone: every send fails, and says it was tried.
+    #[derive(Clone)]
+    struct Gone(Arc<tokio::sync::Notify>);
+
+    impl RuntimePort for Gone {
+        fn send(&self, _: RuntimeCommand) -> AppFuture<'_, ()> {
+            Box::pin(async {
+                self.0.notify_one();
+                Err(AppError::RuntimeUnavailable)
+            })
+        }
+        fn proposal(&self, _: &CallId) -> AppFuture<'_, Option<ToolProposal>> {
+            Box::pin(async { Err(AppError::RuntimeUnavailable) })
+        }
+        fn shutdown(&self) -> AppFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_undelivered_change_is_reported_even_when_the_notes_queue_is_full() {
+        let (notes_tx, mut notes) = mpsc::channel::<Internal>(1);
+        // The queue is full (a proposal reply nobody has read yet).
+        notes_tx
+            .try_send(Internal::SendFailed(false))
+            .unwrap_or_else(|_| panic!("fill"));
+        let (commands, commands_rx) = mpsc::channel::<Stamped>(4);
+        let tried = Arc::new(tokio::sync::Notify::new());
+        let pump = tokio::spawn(pump(Gone(tried.clone()), commands_rx, notes_tx, None));
+        commands
+            .send((
+                0,
+                RuntimeCommand::SaveSettings {
+                    scope: Scope::Global,
+                    patch: SettingsPatch::default(),
+                    expected_generation: 0,
+                },
+            ))
+            .await
+            .unwrap_or_else(|_| panic!("send"));
+        drop(commands);
+        let bound = Duration::from_secs(10);
+        // On this single-threaded runtime the pump reports the failure in the same poll as the
+        // failed send, so by the time this resumes it has done so against the full queue.
+        tokio::time::timeout(bound, tried.notified()).await.unwrap();
+        let first = tokio::time::timeout(bound, notes.recv()).await.unwrap();
+        assert!(
+            matches!(first, Some(Internal::SendFailed(false))),
+            "the filler"
+        );
+        // Dropped with `try_send`, the pump would end and the channel close (`None`) here.
+        let second = tokio::time::timeout(bound, notes.recv()).await.unwrap();
+        assert!(
+            matches!(second, Some(Internal::SendFailed(true))),
+            "the change's failure must arrive"
+        );
+        tokio::time::timeout(bound, pump).await.unwrap().unwrap();
+    }
 }

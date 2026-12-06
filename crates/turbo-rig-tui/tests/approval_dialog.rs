@@ -431,13 +431,21 @@ fn dialog_shows_exact_proposal_details_sanitized() {
     p.identity.source_kind = turbo_rig_core::approval::SourceKind::Mcp;
     p.identity.source_id = "files".into();
     app.set_proposal(&id("t1-c1"), Some(&p));
+    screen(&mut app, 100, 40);
+    // The diff follows the identity and arguments; scrolling reaches it.
+    for _ in 0..4 {
+        app.handle(key(KeyCode::Down));
+    }
+    let lower = screen(&mut app, 100, 40);
+    assert!(lower.contains("-old") && lower.contains("+new"), "{lower}");
+    for _ in 0..4 {
+        app.handle(key(KeyCode::Up));
+    }
     let s = screen(&mut app, 100, 40);
     for expected in [
         "mcp/files",
         "edit_file",
         "src/a~b.rs",
-        "-old",
-        "+new",
         "OUTSIDE the project",
         "Tool grant",
         "Source grant",
@@ -505,7 +513,7 @@ fn oversized_proposals_say_what_was_not_shown() {
     .unwrap();
     app.update(RuntimeEvent::ApprovalRequested(id("t1-c1")))
         .unwrap();
-    let big = "x".repeat(40_000);
+    let big = "x".repeat(140_000);
     let p = proposal(
         "t1-c1",
         "shell",
@@ -516,8 +524,85 @@ fn oversized_proposals_say_what_was_not_shown() {
     app.set_proposal(&id("t1-c1"), Some(&p));
     let v = turbo_rig_tui::dialogs::approval::ProposalView::new(&p, std::path::Path::new("/"));
     let text: Vec<&str> = v.details.iter().map(|(l, _)| l.as_str()).collect();
-    assert!(text.contains(&"[arguments truncated: the rest was NOT shown]"));
-    assert!(text.contains(&"[preview truncated: the rest was NOT shown]"));
+    assert!(!v.complete);
+    assert!(
+        text.iter()
+            .any(|l| l.contains("too large to show in full: this call can only be denied")),
+        "{text:?}"
+    );
+    assert!(
+        !text.iter().any(|l| l.contains("xxxx")),
+        "no partial arguments"
+    );
+    // What was not shown cannot be allowed: every allowing key and click does nothing.
+    let s = screen(&mut app, 100, 30);
+    assert!(s.contains("Arguments too large: Deny only."), "{s}");
+    assert!(keys(&mut app, "otse").is_empty());
+    app.handle(key(KeyCode::Tab));
+    app.handle(key(KeyCode::Enter));
+    assert!(app.take_commands().is_empty());
+    assert_eq!(
+        keys(&mut app, "d"),
+        vec![resolve("t1-c1", ApprovalAction::Deny, false)]
+    );
+    // A large diff alone is only a convenience view: arguments in full still allow.
+    let p = proposal(
+        "t1-c1",
+        "shell",
+        serde_json::json!({ "command": "ls" }),
+        std::path::PathBuf::from("/"),
+        Some(&"+y\n".repeat(20_000)),
+    );
+    let v = turbo_rig_tui::dialogs::approval::ProposalView::new(&p, std::path::Path::new("/"));
+    assert!(v.complete);
+    assert!(
+        v.details
+            .iter()
+            .any(|(l, _)| l.starts_with("[preview truncated"))
+    );
+}
+
+#[test]
+fn identity_and_arguments_are_shown_whole_with_hidden_characters_escaped() {
+    let (mut app, root) = app();
+    app.update(RuntimeEvent::TurnStarted(TurnId(1))).unwrap();
+    app.update(RuntimeEvent::ToolProposed {
+        turn: TurnId(1),
+        call: id("t1-c1"),
+        tool: "run".into(),
+    })
+    .unwrap();
+    app.update(RuntimeEvent::ApprovalRequested(id("t1-c1")))
+        .unwrap();
+    // A tool name long enough that the old two-row header cut it, ending in a marker.
+    let name = format!("{}_TAILMARK", "n".repeat(300));
+    let mut p = proposal(
+        "t1-c1",
+        &name,
+        serde_json::json!({"command": "echo ok \u{202E}gnp.exe\u{2066} # \u{200B}x"}),
+        root,
+        None,
+    );
+    p.identity.source_kind = turbo_rig_core::approval::SourceKind::Mcp;
+    p.identity.source_id = "files".into();
+    let v = turbo_rig_tui::dialogs::approval::ProposalView::new(&p, std::path::Path::new("/"));
+    let all: String = v.details.iter().map(|(l, _)| l.as_str()).collect();
+    assert!(all.contains("_TAILMARK"), "{all}");
+    // Bidi and invisible characters appear as escapes, never as themselves.
+    assert!(
+        all.contains("\\u202e") && all.contains("\\u2066") && all.contains("\\u200b"),
+        "{all}"
+    );
+    assert!(!all.contains('\u{202E}') && !all.contains('\u{2066}') && !all.contains('\u{200B}'));
+    app.set_proposal(&id("t1-c1"), Some(&p));
+    // The whole name is reachable on screen before deciding.
+    let mut seen = String::new();
+    for _ in 0..12 {
+        seen.push_str(&screen(&mut app, 100, 30));
+        app.handle(key(KeyCode::Down));
+    }
+    assert!(seen.contains("TAILMARK"), "{seen}");
+    assert!(seen.contains("\\u202egnp.exe"), "{seen}");
 }
 
 fn shrink(app: &mut turbo_rig_tui::TuiApp) -> String {

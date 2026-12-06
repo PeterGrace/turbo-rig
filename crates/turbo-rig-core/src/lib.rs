@@ -15,7 +15,10 @@ mod limits;
 mod types;
 
 pub use error::AppError;
-pub use events::{RuntimeCommand, RuntimeEvent, ToolStatus, TurnOutcome};
+pub use events::{
+    RevokeTarget, RuntimeCommand, RuntimeEvent, SettingsAction, SettingsError, ToolStatus,
+    TurnOutcome,
+};
 pub use limits::Limits;
 pub use runtime::Events;
 pub use types::{

@@ -36,10 +36,11 @@ use self::{
 };
 use crate::sessions::{ResumeFailure, SessionStore};
 use crate::{
-    AppError, AppFuture, CallId, ModelSelection, RuntimeCommand, RuntimeEvent, TurnId, TurnOutcome,
+    AppError, AppFuture, CallId, ModelSelection, ProviderName, RuntimeCommand, RuntimeEvent,
+    SettingsAction, SettingsError, TurnId, TurnOutcome,
     approval::{Decision, ToolProposal},
     config::{CliOverrides, ConfigLoader, ConfigPaths, ConfigSnapshot, ConfigStore, EnvOverrides},
-    providers::ProviderRegistry,
+    providers::{InventoryOrigin, InventoryStatus, ModelInventory, ProviderRegistry},
 };
 use crate::{ServerId, SessionId};
 
@@ -54,10 +55,27 @@ pub trait ModelSource: Send + Sync + 'static {
     /// # Errors
     /// Returns an error when the provider or model is unavailable.
     fn model(&self, selection: &ModelSelection) -> Result<DynModel<Completion>, AppError>;
+
+    /// Query one configured provider's models. A source without listing support reports the
+    /// provider as unavailable; the picker then shows only the manually configured models.
+    fn list<'a>(
+        &'a self,
+        _provider: &'a ProviderName,
+        _cancel: CancellationToken,
+    ) -> AppFuture<'a, ModelInventory> {
+        Box::pin(async { Err(AppError::ProviderUnavailable) })
+    }
 }
 impl ModelSource for ProviderRegistry {
     fn model(&self, selection: &ModelSelection) -> Result<DynModel<Completion>, AppError> {
         ProviderRegistry::model(self, selection)
+    }
+    fn list<'a>(
+        &'a self,
+        provider: &'a ProviderName,
+        cancel: CancellationToken,
+    ) -> AppFuture<'a, ModelInventory> {
+        ProviderRegistry::list(self, provider, cancel)
     }
 }
 
@@ -161,11 +179,16 @@ impl Hub {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "wraps RuntimeCommand; one short-lived value per command"
+)]
 enum Message {
     /// A command and its handle-wide sequence number (orders `Cancel` against `Submit`).
     Command(RuntimeCommand, u64),
     History(tokio::sync::oneshot::Sender<History>),
     Proposal(CallId, tokio::sync::oneshot::Sender<Option<ToolProposal>>),
+    Settings(tokio::sync::oneshot::Sender<ConfigSnapshot>),
 }
 
 /// Entry point for the headless runtime.
@@ -329,6 +352,22 @@ fn build_host(
     Ok((host, source))
 }
 
+/// The fixed category of a failed configuration change; never the error's own text.
+fn settings_error(error: &AppError) -> SettingsError {
+    match error {
+        AppError::ConfigConflict => SettingsError::Conflict,
+        AppError::ProjectUntrusted => SettingsError::ProjectUntrusted,
+        AppError::InvalidConfig(_)
+        | AppError::InvalidLimit(_)
+        | AppError::ConfigInputType
+        | AppError::ConfigInputTooLarge => SettingsError::Invalid,
+        AppError::NotFound => SettingsError::NotFound,
+        AppError::ConfigSaveUncertain => SettingsError::Uncertain,
+        AppError::ApprovalUnavailable => SettingsError::Busy,
+        _ => SettingsError::Failed,
+    }
+}
+
 fn auth_error(error: &AppError) -> crate::auth::OAuthError {
     match error {
         AppError::OAuth(e) => *e,
@@ -405,7 +444,11 @@ impl RuntimeHandle {
                 | RuntimeCommand::ReloadMcp
                 | RuntimeCommand::NewSession
                 | RuntimeCommand::ResumeSession(_)
-                | RuntimeCommand::DeleteSession(_),
+                | RuntimeCommand::DeleteSession(_)
+                | RuntimeCommand::SaveSettings { .. }
+                | RuntimeCommand::RevokeGrant { .. }
+                | RuntimeCommand::SetMode { .. }
+                | RuntimeCommand::ApproveProject { .. },
                 _,
             ) => &self.ordered,
             _ => &self.urgent,
@@ -448,6 +491,19 @@ impl RuntimeHandle {
         Box::pin(async move {
             let (tx, rx) = tokio::sync::oneshot::channel();
             self.post(Message::Proposal(call, tx)).await?;
+            tokio::time::timeout(self.send_timeout, rx)
+                .await
+                .map_err(|_| AppError::RuntimeUnavailable)?
+                .map_err(|_| AppError::RuntimeUnavailable)
+        })
+    }
+
+    /// The effective settings, their origins and the project trust state, as the runtime
+    /// holds them now. Transient: nothing here is persisted or put in an event.
+    pub fn settings(&self) -> AppFuture<'_, ConfigSnapshot> {
+        Box::pin(async move {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.post(Message::Settings(tx)).await?;
             tokio::time::timeout(self.send_timeout, rx)
                 .await
                 .map_err(|_| AppError::RuntimeUnavailable)?
@@ -635,6 +691,9 @@ impl Actor {
             Message::Proposal(call, reply) => {
                 let _ = reply.send(self.host.broker.proposal(&call).ok().flatten());
             }
+            Message::Settings(reply) => {
+                let _ = reply.send(self.config.snapshot.clone());
+            }
         }
     }
 
@@ -772,8 +831,132 @@ impl Actor {
                 }
             }
             RuntimeCommand::SignOut(server) => self.sign_out(server, seq),
+            RuntimeCommand::RefreshModels(provider) => self.refresh_models(provider),
+            RuntimeCommand::SaveSettings {
+                scope,
+                patch,
+                expected_generation,
+            } => {
+                self.change(SettingsAction::Save(scope), seq, |broker| {
+                    broker.save_settings(scope, patch, expected_generation)
+                })
+                .await;
+            }
+            RuntimeCommand::RevokeGrant {
+                target,
+                scope,
+                expected_generation,
+            } => {
+                self.change(SettingsAction::RevokeGrant(scope), seq, |broker| {
+                    broker.revoke(scope, &target, expected_generation)
+                })
+                .await;
+            }
+            RuntimeCommand::SetMode {
+                mode,
+                scope,
+                expected_generation,
+            } => {
+                let patch = crate::config::SettingsPatch {
+                    approval_mode: Some(mode),
+                    ..Default::default()
+                };
+                self.change(SettingsAction::SetMode(scope), seq, |broker| {
+                    broker.save_settings(scope, patch, expected_generation)
+                })
+                .await;
+            }
+            RuntimeCommand::ApproveProject { digest } => self.approve_project(&digest, seq).await,
             RuntimeCommand::Shutdown => {}
         }
+    }
+
+    fn settings_result(&mut self, action: SettingsAction, outcome: Result<u64, SettingsError>) {
+        self.emit(RuntimeEvent::SettingsResult { action, outcome });
+    }
+
+    /// Run a configuration write through the gate's store, then rebuild the gate from disk.
+    /// Never while a turn runs: a write would invalidate its pending approvals.
+    async fn change(
+        &mut self,
+        action: SettingsAction,
+        seq: u64,
+        write: impl FnOnce(&crate::approval::ApprovalBroker) -> Result<ConfigSnapshot, AppError>,
+    ) {
+        if self.active.is_some() {
+            return self.settings_result(action, Err(SettingsError::Busy));
+        }
+        match write(&self.host.broker) {
+            Ok(_) => self.after_write(action, seq, None).await,
+            Err(error) => {
+                let reason = settings_error(&error);
+                self.after_write(action, seq, Some(reason)).await;
+            }
+        }
+    }
+
+    /// Reload after a write (or an uncertain one) and report the outcome. A refused write
+    /// leaves the files alone, so it needs no reload.
+    async fn after_write(
+        &mut self,
+        action: SettingsAction,
+        seq: u64,
+        failure: Option<SettingsError>,
+    ) {
+        match failure {
+            Some(reason @ (SettingsError::Uncertain | SettingsError::NotApplied)) => {
+                let _ = self.try_reload(seq).await;
+                self.settings_result(action, Err(reason));
+            }
+            Some(reason) => self.settings_result(action, Err(reason)),
+            None => match self.try_reload(seq).await {
+                Ok(generation) => self.settings_result(action, Ok(generation)),
+                Err(()) => {
+                    self.error("configuration could not be reloaded; keeping current settings");
+                    self.settings_result(action, Err(SettingsError::NotApplied));
+                }
+            },
+        }
+    }
+
+    async fn approve_project(&mut self, digest: &crate::Fingerprint, seq: u64) {
+        let action = SettingsAction::ApproveProject;
+        if self.active.is_some() {
+            return self.settings_result(action, Err(SettingsError::Busy));
+        }
+        let trust = crate::config::TrustStore::new(&self.config.paths);
+        let project = self.config.snapshot.project_id.clone();
+        match trust.approve(&project, digest) {
+            Ok(()) => self.after_write(action, seq, None).await,
+            Err(error) => {
+                let reason = settings_error(&error);
+                self.after_write(action, seq, Some(reason)).await;
+            }
+        }
+    }
+
+    /// List one provider's models beside the actor. The result is an event; a provider that
+    /// cannot be queried at all is reported as a failed request, never as an empty success.
+    fn refresh_models(&mut self, provider: ProviderName) {
+        let (source, hub, cancel) = (
+            self.source.clone(),
+            self.hub.clone(),
+            self.stop.child_token(),
+        );
+        tokio::spawn(async move {
+            let inventory =
+                source
+                    .list(&provider, cancel)
+                    .await
+                    .unwrap_or_else(|_| ModelInventory {
+                        provider: provider.clone(),
+                        entries: Vec::new(),
+                        origin: InventoryOrigin::Live,
+                        status: InventoryStatus::RequestFailed,
+                        refreshed_at: None,
+                    });
+            hub.control(RuntimeEvent::ModelInventory(inventory)).await;
+        });
     }
 
     fn oauth_for(&mut self, server: &ServerId) -> Option<crate::auth::OAuthService> {
@@ -1085,8 +1268,11 @@ impl Actor {
     /// shared OAuth service, so call it only once the result will be installed.
     fn host_for(
         &self,
-        snapshot: ConfigSnapshot,
+        mut snapshot: ConfigSnapshot,
     ) -> Result<(ConfigSnapshot, Host, Arc<dyn ModelSource>), AppError> {
+        // The loader starts at 0; every reload (including a resume) must install a new
+        // generation, so a command prepared before it is stale.
+        snapshot.generation = self.config.snapshot.generation.saturating_add(1);
         let (host, source) = build_host(
             &self.config,
             &snapshot,
@@ -1139,18 +1325,20 @@ impl Actor {
 
     /// Rebuild the gate from disk at a safe boundary.
     async fn reload(&mut self, seq: u64) {
+        if self.try_reload(seq).await.is_err() {
+            self.error("configuration could not be reloaded; keeping current settings");
+        }
+    }
+
+    /// Rebuild the gate from disk; the new generation, or `Err` with the old gate kept.
+    async fn try_reload(&mut self, seq: u64) -> Result<u64, ()> {
         let fresh = self.fresh_host();
         self.announce_cancelled_sign_ins();
-        match fresh {
-            Ok((snapshot, host, source)) => {
-                let generation = snapshot.generation;
-                self.install(seq, snapshot, host, source).await;
-                self.emit(RuntimeEvent::ConfigReloaded { generation });
-            }
-            Err(_) => {
-                self.error("configuration could not be reloaded; keeping current settings");
-            }
-        }
+        let (snapshot, host, source) = fresh.map_err(|_| ())?;
+        let generation = snapshot.generation;
+        self.install(seq, snapshot, host, source).await;
+        self.emit(RuntimeEvent::ConfigReloaded { generation });
+        Ok(generation)
     }
 
     async fn new_session(&mut self, seq: u64) {

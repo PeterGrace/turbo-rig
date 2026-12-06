@@ -12,19 +12,25 @@ use crossterm::event::{
 use ratatui::layout::{Position, Rect};
 use ratatui_turbovision::{HitMap, Theme};
 use turbo_rig_core::{
-    AppError, CallId, ModelSelection, RuntimeCommand, RuntimeEvent, ServerId, SessionId,
-    ToolStatus, TurnId, TurnOutcome,
+    AppError, CallId, ModelSelection, ProviderName, RuntimeCommand, RuntimeEvent, ServerId,
+    SessionId, SettingsAction, SettingsError, ToolStatus, TurnId, TurnOutcome,
     approval::{ApprovalAction, ApprovalMode, Decision, ToolProposal},
     auth::AuthEvent,
     config::ConfigSnapshot,
     mcp::McpState,
+    providers::ModelInventory,
     sessions::{SessionSummary, VisibleEvent},
 };
 
 use crate::{
     dialogs::{
+        Act, Env,
         approval::{Confirm, ConfirmOutcome, Outcome, Pending, ProposalView},
+        mcp::McpDialog,
+        models::ModelPicker,
         oauth::{self, OAuthDialog},
+        permissions::PermissionsDialog,
+        settings::SettingsDialog,
     },
     input::Editor,
     layout::{self, Layout},
@@ -92,6 +98,10 @@ pub enum Target {
     ConfirmSlot(usize),
     /// An entry of the key hint bar.
     Hint(usize),
+    /// A selectable row of a management dialog.
+    DialogRow(usize),
+    /// A button of a management dialog; acts as pressing the key.
+    DialogKey(char),
 }
 
 pub(crate) enum EntryKind {
@@ -129,6 +139,10 @@ pub(crate) enum Modal {
     Menu(MenuState),
     Confirm(Confirm),
     OAuth(OAuthDialog),
+    Models(ModelPicker),
+    Mcp(McpDialog),
+    Settings(SettingsDialog),
+    Permissions(PermissionsDialog),
 }
 
 #[derive(Clone, Copy)]
@@ -147,6 +161,10 @@ pub(crate) enum MenuAction {
     Exit,
     Model(ModelSelection),
     Help,
+    BrowseModels,
+    ManageServers,
+    EditSettings,
+    Permissions,
     SignIn(ServerId),
     SignOut(ServerId),
     ResumeSession(SessionId),
@@ -178,6 +196,7 @@ enum Top {
     Approval,
     Help,
     Menu,
+    Manage,
     None,
 }
 
@@ -204,6 +223,17 @@ pub struct TuiApp {
     pub(crate) tools: Vec<ToolEntry>,
     pub(crate) approvals: VecDeque<Pending>,
     pub(crate) modals: Vec<Modal>,
+    /// The runtime's settings as last reported, and the generation to name in a change.
+    pub(crate) snapshot: ConfigSnapshot,
+    generation: u64,
+    /// A configuration change was sent and its result has not arrived.
+    saving: bool,
+    /// Changes waiting for the previous one to succeed.
+    chain: VecDeque<RuntimeCommand>,
+    /// The action of the configuration change awaiting its `SettingsResult`.
+    inflight: Option<SettingsAction>,
+    inventories: BTreeMap<ProviderName, ModelInventory>,
+    auto_reasons: BTreeMap<CallId, String>,
     /// Last known state of each MCP server, from runtime events.
     mcp_states: BTreeMap<ServerId, McpState>,
     /// Servers that asked for sign-in or were signed in: they offer sign-out.
@@ -269,6 +299,13 @@ impl TuiApp {
             tools: Vec::new(),
             approvals: VecDeque::new(),
             modals: Vec::new(),
+            generation: snapshot.generation,
+            snapshot: snapshot.clone(),
+            saving: false,
+            chain: VecDeque::new(),
+            inflight: None,
+            inventories: BTreeMap::new(),
+            auto_reasons: BTreeMap::new(),
             mcp_states: BTreeMap::new(),
             oauth_servers: BTreeMap::new(),
             focus: Focus::Prompt,
@@ -297,6 +334,18 @@ impl TuiApp {
             app.note("No model is selected; choose one from the Model menu (F2).");
         }
         app
+    }
+
+    /// The settings last reported by the runtime.
+    #[must_use]
+    pub fn snapshot(&self) -> &ConfigSnapshot {
+        &self.snapshot
+    }
+
+    /// The model the next turn uses.
+    #[must_use]
+    pub fn selected_model(&self) -> Option<&ModelSelection> {
+        self.model.as_ref()
     }
 
     /// True once the user chose to exit.
@@ -387,7 +436,12 @@ impl TuiApp {
                 self.note(&line);
             }
             RuntimeEvent::ApprovalDecision { id, record } => {
-                if record.decision != Decision::Ask {
+                if record.decision == Decision::Ask {
+                    // Only Auto's own verdicts carry provenance; the reason is its text.
+                    if record.provenance().is_some() {
+                        self.auto_reason(&id, record.reason());
+                    }
+                } else {
                     let line = format!("{}: {:?} ({})", id.0, record.decision, record.reason());
                     if let Some(tool) = self.tool_mut(&id) {
                         tool.decision = Some(sanitize(&line));
@@ -492,6 +546,7 @@ impl TuiApp {
                     );
                 }
                 self.approvals.clear();
+                self.auto_reasons.clear();
                 self.reconcile();
                 let label = match outcome {
                     TurnOutcome::Completed => "completed",
@@ -519,7 +574,19 @@ impl TuiApp {
                 self.models = models.into_iter().take(MAX_MODELS).collect();
                 self.model = selected;
             }
+            RuntimeEvent::ModelInventory(inventory) => {
+                if self.inventories.len() < MAX_MODELS
+                    || self.inventories.contains_key(&inventory.provider)
+                {
+                    self.inventories
+                        .insert(inventory.provider.clone(), inventory);
+                }
+            }
+            RuntimeEvent::SettingsResult { action, outcome } => {
+                self.settings_result(action, outcome);
+            }
             RuntimeEvent::ConfigReloaded { generation } => {
+                self.generation = generation;
                 self.note(&format!("Settings reloaded (generation {generation})"));
             }
             RuntimeEvent::NewSessionRequired => {
@@ -602,6 +669,24 @@ impl TuiApp {
         Ok(())
     }
 
+    /// Remember why Auto asked, for the call's approval dialog. Bounded and sanitized: it is
+    /// model output.
+    fn auto_reason(&mut self, call: &CallId, reason: &str) {
+        let clean: String = sanitize(truncate_bytes(reason, 400))
+            .chars()
+            .map(|c| if c == '\n' { ' ' } else { c })
+            .take(160)
+            .collect();
+        if let Some(p) = self.approvals.iter_mut().find(|p| &p.call == call) {
+            p.auto_reason = Some(clean);
+        } else {
+            if self.auto_reasons.len() >= MAX_APPROVALS {
+                self.auto_reasons.pop_first();
+            }
+            self.auto_reasons.insert(call.clone(), clean);
+        }
+    }
+
     /// Forget the visible conversation, as for a new or resumed session.
     fn clear_view(&mut self) {
         self.entries.clear();
@@ -664,7 +749,12 @@ impl TuiApp {
         // A menu or help window must not sit under (or be mistaken for) the dialog.
         self.modals
             .retain(|m| matches!(m, Modal::Confirm(_) | Modal::OAuth(_)));
-        self.approvals.push_back(Pending::new(call));
+        // Configuration changes in flight finish on their own; the dialog is gone.
+        self.chain.clear();
+        let reason = self.auto_reasons.remove(&call);
+        let mut pending = Pending::new(call);
+        pending.auto_reason = reason;
+        self.approvals.push_back(pending);
     }
 
     /// Supply the exact proposal for an approval, fetched through the runtime inspector.
@@ -753,6 +843,9 @@ impl TuiApp {
             match self.modals.last() {
                 Some(Modal::Help) => Top::Help,
                 Some(Modal::Menu(_)) => Top::Menu,
+                Some(
+                    Modal::Models(_) | Modal::Mcp(_) | Modal::Settings(_) | Modal::Permissions(_),
+                ) => Top::Manage,
                 _ => Top::None,
             }
         }
@@ -799,6 +892,7 @@ impl TuiApp {
                 }
             }
             Top::Menu => self.menu_key(key),
+            Top::Manage => self.manage_key(key),
             Top::None => self.main_key(key),
         }
     }
@@ -972,12 +1066,12 @@ impl TuiApp {
             ])
             .collect(),
             MODEL_MENU => {
+                let mut items = Vec::new();
                 if self.models.is_empty() {
-                    vec![disabled("No models configured")]
+                    items.push(disabled("No models configured"));
                 } else {
-                    self.models
-                        .iter()
-                        .map(|m| MenuEntry {
+                    items.extend(self.models.iter().map(|m| {
+                        MenuEntry {
                             // `~` is mnemonic markup in the widget; models are external text.
                             label: sanitize(&format!("{}/{}", m.provider.0, m.model))
                                 .replace('~', "\u{223C}"),
@@ -988,9 +1082,17 @@ impl TuiApp {
                             },
                             enabled: true,
                             action: Some(MenuAction::Model(m.clone())),
-                        })
-                        .collect()
+                        }
+                    }));
                 }
+                // F2 again opens it too.
+                items.push(entry(
+                    "~Browse models...",
+                    "F2",
+                    true,
+                    MenuAction::BrowseModels,
+                ));
+                items
             }
             3 => {
                 let mut items = Vec::new();
@@ -1023,12 +1125,18 @@ impl TuiApp {
                         ));
                     }
                 }
-                if items.is_empty() {
-                    items.push(disabled("No server needs sign-in"));
-                }
+                items.push(entry(
+                    "~Manage servers...",
+                    "F3",
+                    true,
+                    MenuAction::ManageServers,
+                ));
                 items
             }
-            4 => vec![disabled("Settings editor: not available yet")],
+            4 => vec![
+                entry("~Edit settings...", "", true, MenuAction::EditSettings),
+                entry("~Permissions...", "F4", true, MenuAction::Permissions),
+            ],
             _ => vec![entry("~Keys", "F1", true, MenuAction::Help)],
         }
     }
@@ -1129,6 +1237,7 @@ impl TuiApp {
         };
         match key.code {
             KeyCode::Esc | KeyCode::F(10) => self.close_menu(),
+            KeyCode::F(2) if state.menu == MODEL_MENU => self.open_models(),
             KeyCode::Down => set(self, state.menu, step(state.item, true)),
             KeyCode::Up => set(self, state.menu, step(state.item, false)),
             KeyCode::Left => self.open_menu((state.menu + MENUS.len() - 1) % MENUS.len()),
@@ -1174,6 +1283,10 @@ impl TuiApp {
                 self.commands.push(RuntimeCommand::SelectModel(selection));
             }
             Some(MenuAction::Help) => self.modals.push(Modal::Help),
+            Some(MenuAction::BrowseModels) => self.open_models(),
+            Some(MenuAction::ManageServers) => self.open_mcp(),
+            Some(MenuAction::EditSettings) => self.open_settings(),
+            Some(MenuAction::Permissions) => self.open_permissions(),
             Some(MenuAction::SignIn(server)) => {
                 self.commands.push(RuntimeCommand::BeginSignIn(server));
             }
@@ -1188,6 +1301,210 @@ impl TuiApp {
             }
             None => {}
         }
+    }
+
+    // ---- management dialogs ---------------------------------------------------------
+
+    pub(crate) fn env(&self) -> Env<'_> {
+        Env {
+            snapshot: &self.snapshot,
+            generation: self.generation,
+            saving: self.saving,
+            busy: self.busy(),
+            mcp: &self.mcp_states,
+            oauth: &self.oauth_servers,
+            inventories: &self.inventories,
+            model: self.model.as_ref(),
+        }
+    }
+
+    fn open_manage(&mut self, modal: Modal) {
+        self.modals.retain(|m| {
+            !matches!(
+                m,
+                Modal::Menu(_)
+                    | Modal::Models(_)
+                    | Modal::Mcp(_)
+                    | Modal::Settings(_)
+                    | Modal::Permissions(_)
+            )
+        });
+        self.modals.push(modal);
+    }
+
+    fn open_models(&mut self) {
+        let (picker, commands) = ModelPicker::open(&self.env());
+        self.open_manage(Modal::Models(picker));
+        self.send_changes(commands);
+    }
+
+    fn open_mcp(&mut self) {
+        self.open_manage(Modal::Mcp(McpDialog::new()));
+    }
+
+    fn open_settings(&mut self) {
+        let dialog = SettingsDialog::new(&self.env());
+        self.open_manage(Modal::Settings(dialog));
+    }
+
+    fn open_permissions(&mut self) {
+        self.open_manage(Modal::Permissions(PermissionsDialog::new()));
+    }
+
+    /// Run `f` on the open management dialog with a read-only view of the app. The dialog is
+    /// taken out of the stack meanwhile, so the view borrows nothing it holds.
+    fn with_manage(&mut self, f: impl FnOnce(&mut Modal, &Env<'_>) -> Act) {
+        let Some(mut modal) = self.modals.pop() else {
+            return;
+        };
+        let act = f(&mut modal, &self.env());
+        if !act.close {
+            self.modals.push(modal);
+        }
+        self.send_changes(act.commands);
+    }
+
+    fn manage_key(&mut self, key: KeyEvent) {
+        self.with_manage(|modal, env| match modal {
+            Modal::Models(d) => d.key(key, env),
+            Modal::Mcp(d) => d.key(key, env),
+            Modal::Settings(d) => d.key(key, env),
+            Modal::Permissions(d) => d.key(key, env),
+            _ => Act::none(),
+        });
+    }
+
+    fn manage_paste(&mut self, text: &str) {
+        match self.modals.last_mut() {
+            Some(Modal::Models(d)) => d.paste(text),
+            Some(Modal::Mcp(d)) => d.paste(text),
+            Some(Modal::Settings(d)) => d.paste(text),
+            _ => {}
+        }
+    }
+
+    fn manage_select(&mut self, slot: usize) {
+        match self.modals.last_mut() {
+            Some(Modal::Models(d)) => d.select(slot),
+            Some(Modal::Mcp(d)) => d.select(slot),
+            Some(Modal::Settings(d)) => d.select(slot),
+            Some(Modal::Permissions(d)) => d.select(slot),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn is_change(command: &RuntimeCommand) -> bool {
+        matches!(
+            command,
+            RuntimeCommand::SaveSettings { .. }
+                | RuntimeCommand::RevokeGrant { .. }
+                | RuntimeCommand::SetMode { .. }
+                | RuntimeCommand::ApproveProject { .. }
+        )
+    }
+
+    /// Queue commands from a dialog. Once a configuration change is in flight, everything
+    /// after it waits for its success, so a later step never runs against a failed earlier one.
+    fn send_changes(&mut self, commands: Vec<RuntimeCommand>) {
+        for command in commands {
+            if self.saving {
+                if self.chain.len() < 8 {
+                    self.chain.push_back(command);
+                }
+            } else {
+                self.saving = Self::is_change(&command);
+                self.inflight = Self::action_of(&command);
+                self.commands.push(command);
+            }
+        }
+    }
+
+    fn action_of(command: &RuntimeCommand) -> Option<SettingsAction> {
+        match command {
+            RuntimeCommand::SaveSettings { scope, .. } => Some(SettingsAction::Save(*scope)),
+            RuntimeCommand::RevokeGrant { scope, .. } => Some(SettingsAction::RevokeGrant(*scope)),
+            RuntimeCommand::SetMode { scope, .. } => Some(SettingsAction::SetMode(*scope)),
+            RuntimeCommand::ApproveProject { .. } => Some(SettingsAction::ApproveProject),
+            _ => None,
+        }
+    }
+
+    /// A configuration change could not be handed to the runtime: no result will ever come, so
+    /// release the latch, abandon the rest of the chain and let the dialog show the failure
+    /// with the user's edits intact.
+    pub fn change_not_delivered(&mut self) {
+        if self.saving
+            && let Some(action) = self.inflight
+        {
+            self.settings_result(action, Err(SettingsError::NotDelivered));
+        }
+    }
+
+    fn with_generation(mut command: RuntimeCommand, generation: u64) -> RuntimeCommand {
+        match &mut command {
+            RuntimeCommand::SaveSettings {
+                expected_generation,
+                ..
+            }
+            | RuntimeCommand::RevokeGrant {
+                expected_generation,
+                ..
+            }
+            | RuntimeCommand::SetMode {
+                expected_generation,
+                ..
+            } => *expected_generation = generation,
+            _ => {}
+        }
+        command
+    }
+
+    fn settings_result(&mut self, action: SettingsAction, outcome: Result<u64, SettingsError>) {
+        if let Ok(generation) = outcome {
+            self.generation = generation;
+            // The next step of a chain goes out only after this one succeeded.
+            let mut waiting = false;
+            while let Some(next) = self.chain.pop_front() {
+                let change = Self::is_change(&next);
+                if change {
+                    self.inflight = Self::action_of(&next);
+                }
+                self.commands.push(Self::with_generation(next, generation));
+                if change {
+                    waiting = true;
+                    break;
+                }
+            }
+            if waiting {
+                return;
+            }
+        } else {
+            self.chain.clear();
+        }
+        self.saving = false;
+        self.inflight = None;
+        match self.modals.last_mut() {
+            Some(Modal::Mcp(d)) => d.result(action, outcome),
+            Some(Modal::Settings(d)) => d.result(action, outcome),
+            Some(Modal::Permissions(d)) => d.result(action, outcome),
+            _ => match outcome {
+                Ok(_) => {}
+                Err(error) => self.push(
+                    EntryKind::Error,
+                    &format!("Settings not changed: {}", error.message()),
+                ),
+            },
+        }
+    }
+
+    /// Adopt the runtime's current settings (after a save, approval or reload).
+    pub fn set_snapshot(&mut self, snapshot: ConfigSnapshot) {
+        // Fetches run independently, so an older reply can arrive after a newer result.
+        if snapshot.generation < self.generation {
+            return;
+        }
+        self.generation = snapshot.generation;
+        self.snapshot = snapshot;
     }
 
     // ---- main keys ------------------------------------------------------------------
@@ -1268,6 +1585,8 @@ impl TuiApp {
         match key.code {
             KeyCode::F(1) => self.modals.push(Modal::Help),
             KeyCode::F(2) => self.open_menu(MODEL_MENU),
+            KeyCode::F(3) => self.open_mcp(),
+            KeyCode::F(4) => self.open_permissions(),
             KeyCode::F(10) => self.open_menu(0),
             KeyCode::Esc => {
                 if self.busy() {
@@ -1415,6 +1734,7 @@ impl TuiApp {
                     dialog.paste(text);
                 }
             }
+            Top::Manage => self.manage_paste(text),
             _ => {}
         }
     }
@@ -1455,6 +1775,13 @@ impl TuiApp {
                         }
                         _ => {}
                     },
+                    Top::Manage if matches!(self.modals.last(), Some(Modal::Permissions(_))) => {
+                        // The wheel moves the cursor, which the sheet keeps in view.
+                        let code = if up { KeyCode::Up } else { KeyCode::Down };
+                        for _ in 0..WHEEL_LINES {
+                            self.manage_key(KeyEvent::new(code, KeyModifiers::NONE));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1481,6 +1808,24 @@ impl TuiApp {
                     self.apply_outcome(outcome);
                 }
             }
+            (Top::Manage, Target::DialogRow(slot)) => self.manage_select(slot),
+            (Top::Manage, Target::DialogKey(c)) => {
+                let code = match c {
+                    '\n' => KeyCode::Enter,
+                    '\u{1b}' => KeyCode::Esc,
+                    other => KeyCode::Char(other),
+                };
+                let modifiers = match c {
+                    '\u{13}' | '\u{12}' => KeyModifiers::CONTROL,
+                    _ => KeyModifiers::NONE,
+                };
+                let code = match c {
+                    '\u{13}' => KeyCode::Char('s'),
+                    '\u{12}' => KeyCode::Char('r'),
+                    _ => code,
+                };
+                self.manage_key(KeyEvent::new(code, modifiers));
+            }
             (Top::Menu, Target::MenuHeader(menu)) => self.open_menu(menu),
             (Top::Menu, Target::MenuItem(item)) => {
                 if let Some(Modal::Menu(state)) = self.modals.last() {
@@ -1500,8 +1845,9 @@ impl TuiApp {
             (Top::None, Target::Hint(i)) => match i {
                 0 => self.modals.push(Modal::Help),
                 1 => self.open_menu(MODEL_MENU),
-                2 => self.open_menu(0),
-                3 => {
+                2 => self.open_mcp(),
+                3 => self.open_permissions(),
+                4 => {
                     if self.busy() {
                         self.cancel_turn();
                     }
