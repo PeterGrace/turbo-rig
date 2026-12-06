@@ -275,22 +275,29 @@ async fn a_hang_up_after_a_remote_write_never_repeats_it_on_resume() {
     let mut pty = setup.launch(&[]);
     ready(&pty);
     // Wait for the server to be connected: the MCP manager lists it.
-    // F3 can arrive before the interface starts reading input; press it again until the
-    // dialog is drawn (it is never open while its title is absent, so a repeat cannot close it).
+    // Wait asynchronously throughout: the fake server shares this runtime, so a blocking
+    // wait would starve it and the connection would never complete. F3 can also arrive
+    // before the interface reads input; press it again only if the dialog has not been
+    // drawn after a generous pause (a repeat while it is drawn would close it).
     let deadline = std::time::Instant::now() + pty::WAIT;
-    while !pty.text().contains("MCP servers") {
+    let step = std::time::Duration::from_millis(20);
+    let mut retry = std::time::Instant::now();
+    let connected = |text: &str| text.replace("disconnected", "").contains("connected");
+    loop {
+        let text = pty.text();
+        if text.contains("MCP servers") && connected(&text) {
+            break;
+        }
         assert!(
             std::time::Instant::now() < deadline,
-            "the MCP manager did not open:\n{}",
-            pty.text()
+            "the MCP server did not connect:\n{text}"
         );
-        pty.send(b"\x1bOR");
-        let retry = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !pty.text().contains("MCP servers") && std::time::Instant::now() < retry {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        if !text.contains("MCP servers") && std::time::Instant::now() >= retry {
+            pty.send(b"\x1bOR");
+            retry = std::time::Instant::now() + std::time::Duration::from_secs(5);
         }
+        tokio::time::sleep(step).await;
     }
-    pty.wait_text("onnected");
     // A lone Esc must reach the program as its own read, as a real keypress would.
     pty.send(b"\x1b");
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
