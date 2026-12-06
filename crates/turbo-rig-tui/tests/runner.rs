@@ -1,0 +1,309 @@
+//! The async loop against a fake runtime: no terminal, no provider, no network.
+mod support;
+
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use crossterm::event::{Event, KeyCode};
+use ratatui::{Terminal, backend::TestBackend};
+use support::*;
+use tokio::sync::mpsc;
+use turbo_rig_core::{
+    AppError, AppFuture, CallId, RuntimeCommand, RuntimeEvent, TurnId,
+    approval::{ApprovalAction, ToolProposal},
+};
+use turbo_rig_tui::{RuntimePort, run_loop};
+
+const WAIT: Duration = Duration::from_secs(10);
+
+type Proposals = Arc<Mutex<VecDeque<(CallId, Option<ToolProposal>)>>>;
+
+#[derive(Clone, Default)]
+struct FakePort {
+    sent: Arc<Mutex<Vec<RuntimeCommand>>>,
+    proposals: Proposals,
+    shutdowns: Arc<Mutex<usize>>,
+    /// Ordered commands never complete, like a runtime whose ordered lane is stalled.
+    stall_ordered: bool,
+    fail_proposal: bool,
+}
+
+impl FakePort {
+    fn sent(&self) -> Vec<RuntimeCommand> {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+impl RuntimePort for FakePort {
+    fn send(&self, command: RuntimeCommand) -> AppFuture<'_, ()> {
+        Box::pin(async move {
+            let ordered = !matches!(
+                command,
+                RuntimeCommand::Cancel | RuntimeCommand::ResolveApproval { .. }
+            );
+            if ordered && self.stall_ordered {
+                futures::future::pending::<()>().await;
+            }
+            self.sent.lock().unwrap().push(command);
+            Ok(())
+        })
+    }
+    fn proposal(&self, call: &CallId) -> AppFuture<'_, Option<ToolProposal>> {
+        let call = call.clone();
+        Box::pin(async move {
+            if self.fail_proposal {
+                return Err(AppError::RuntimeUnavailable);
+            }
+            let mut proposals = self.proposals.lock().unwrap();
+            let at = proposals.iter().position(|(c, _)| *c == call);
+            Ok(at.and_then(|i| proposals.remove(i)).and_then(|(_, p)| p))
+        })
+    }
+    fn shutdown(&self) -> AppFuture<'_, ()> {
+        Box::pin(async move {
+            *self.shutdowns.lock().unwrap() += 1;
+            Ok(())
+        })
+    }
+}
+
+type Input = mpsc::Sender<std::io::Result<Event>>;
+
+fn input() -> (
+    Input,
+    impl futures::Stream<Item = std::io::Result<Event>> + Unpin,
+) {
+    let (tx, rx) = mpsc::channel(256);
+    let stream = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|e| (e, rx))
+    }));
+    (tx, stream)
+}
+
+fn terminal() -> Terminal<TestBackend> {
+    Terminal::new(TestBackend::new(100, 30)).unwrap()
+}
+
+async fn until<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        if let Some(v) = probe() {
+            return v;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn keeps_draining_events_and_cancel_stays_urgent_while_the_ordered_lane_is_stalled() {
+    let (app, _) = app();
+    let port = FakePort {
+        stall_ordered: true,
+        ..Default::default()
+    };
+    let (input_tx, input_rx) = input();
+    // A tiny event queue: it only empties if the loop keeps reading.
+    let (events_tx, events_rx) = mpsc::channel(2);
+    let mut term = terminal();
+    let task = tokio::spawn({
+        let port = port.clone();
+        async move { run_loop(&mut term, input_rx, app, port, events_rx).await }
+    });
+    // Submit text: its ordered send never completes.
+    for c in "hello".chars() {
+        input_tx.send(Ok(ch(c))).await.unwrap();
+    }
+    input_tx.send(Ok(key(KeyCode::Enter))).await.unwrap();
+    input_tx.send(Ok(key(KeyCode::Enter))).await.unwrap();
+    // Far more events than the queue holds must all be accepted in bounded time.
+    events_tx
+        .send(RuntimeEvent::TurnStarted(TurnId(1)))
+        .await
+        .unwrap();
+    for i in 0..2_000 {
+        tokio::time::timeout(
+            WAIT,
+            events_tx.send(RuntimeEvent::TextDelta {
+                turn: TurnId(1),
+                text: format!("{i} "),
+            }),
+        )
+        .await
+        .expect("the loop stopped draining runtime events")
+        .unwrap();
+    }
+    // Escape's Cancel is delivered although the ordered lane is wedged.
+    input_tx.send(Ok(key(KeyCode::Esc))).await.unwrap();
+    until("cancel", || {
+        port.sent().contains(&RuntimeCommand::Cancel).then_some(())
+    })
+    .await;
+    assert!(
+        !port
+            .sent()
+            .iter()
+            .any(|c| matches!(c, RuntimeCommand::Submit(_))),
+        "stalled by design"
+    );
+    input_tx.send(Ok(ctrl('q'))).await.unwrap();
+    tokio::time::timeout(WAIT, task)
+        .await
+        .expect("loop exits")
+        .unwrap()
+        .unwrap();
+    assert_eq!(*port.shutdowns.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn approval_flow_fetches_the_proposal_then_resolves_through_the_keyboard() {
+    let (app, root) = app();
+    let port = FakePort::default();
+    port.proposals.lock().unwrap().push_back((
+        id("t1-c1"),
+        Some(proposal(
+            "t1-c1",
+            "shell",
+            serde_json::json!({"command":"ls"}),
+            root,
+            None,
+        )),
+    ));
+    let (input_tx, input_rx) = input();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let mut term = terminal();
+    let task = tokio::spawn({
+        let port = port.clone();
+        async move {
+            let result = run_loop(&mut term, input_rx, app, port, events_rx).await;
+            (result, term)
+        }
+    });
+    events_tx
+        .send(RuntimeEvent::TurnStarted(TurnId(1)))
+        .await
+        .unwrap();
+    events_tx
+        .send(RuntimeEvent::ToolProposed {
+            turn: TurnId(1),
+            call: id("t1-c1"),
+            tool: "shell".into(),
+        })
+        .await
+        .unwrap();
+    events_tx
+        .send(RuntimeEvent::ApprovalRequested(id("t1-c1")))
+        .await
+        .unwrap();
+    // Until the proposal arrives the key is ignored (safe); keep pressing until it lands.
+    until("resolution", || {
+        input_tx.try_send(Ok(ch('o'))).ok();
+        port.sent()
+            .iter()
+            .any(|c| {
+                matches!(
+                    c,
+                    RuntimeCommand::ResolveApproval {
+                        action: ApprovalAction::AllowOnce,
+                        ..
+                    }
+                )
+            })
+            .then_some(())
+    })
+    .await;
+    let resolutions = port
+        .sent()
+        .iter()
+        .filter(|c| matches!(c, RuntimeCommand::ResolveApproval { .. }))
+        .count();
+    assert_eq!(
+        resolutions, 1,
+        "a held or repeated key resolves the call once"
+    );
+    input_tx.send(Ok(ctrl('q'))).await.unwrap();
+    let (result, term) = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+    result.unwrap();
+    let drawn: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(drawn.contains("Conversation"), "the loop drew frames");
+}
+
+#[tokio::test]
+async fn an_unreadable_proposal_denies_the_call() {
+    let (app, _) = app();
+    let port = FakePort {
+        fail_proposal: true,
+        ..Default::default()
+    };
+    let (input_tx, input_rx) = input();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let mut term = terminal();
+    let task = tokio::spawn({
+        let port = port.clone();
+        async move { run_loop(&mut term, input_rx, app, port, events_rx).await }
+    });
+    events_tx
+        .send(RuntimeEvent::ApprovalRequested(id("t1-c9")))
+        .await
+        .unwrap();
+    until("deny", || {
+        port.sent()
+            .contains(&RuntimeCommand::ResolveApproval {
+                call: id("t1-c9"),
+                action: ApprovalAction::Deny,
+                confirmation: false,
+            })
+            .then_some(())
+    })
+    .await;
+    input_tx.send(Ok(ctrl('c'))).await.unwrap();
+    tokio::time::timeout(WAIT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn loop_ends_when_the_runtime_stops_and_reports_terminal_errors() {
+    // Runtime gone: clean exit.
+    let (first, _) = app();
+    let port = FakePort::default();
+    let (_keep, input_rx) = input();
+    let (events_tx, events_rx) = mpsc::channel(4);
+    let mut term = terminal();
+    drop(events_tx);
+    tokio::time::timeout(WAIT, run_loop(&mut term, input_rx, first, port, events_rx))
+        .await
+        .unwrap()
+        .unwrap();
+    // Input failure: an error, not a hang.
+    let (app, _) = app();
+    let (input_tx, input_rx) = input();
+    let (_events_tx, events_rx) = mpsc::channel(4);
+    let mut term = terminal();
+    input_tx
+        .send(Err(std::io::Error::other("boom")))
+        .await
+        .unwrap();
+    let error = tokio::time::timeout(
+        WAIT,
+        run_loop(&mut term, input_rx, app, FakePort::default(), events_rx),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(error, AppError::Terminal(_)));
+}

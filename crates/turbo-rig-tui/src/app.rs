@@ -1,0 +1,1213 @@
+//! Frontend state: focus, modal stack, hit map, scrolling, prompt buffer, and the rendered
+//! view of runtime events. It performs no I/O; every user action becomes a [`RuntimeCommand`].
+
+use std::{collections::VecDeque, path::PathBuf};
+
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::{Position, Rect};
+use ratatui_turbovision::{HitMap, Theme};
+use turbo_rig_core::{
+    AppError, CallId, ModelSelection, RuntimeCommand, RuntimeEvent, ToolStatus, TurnId,
+    TurnOutcome,
+    approval::{ApprovalAction, ApprovalMode, Decision, ToolProposal},
+    config::ConfigSnapshot,
+};
+
+use crate::{
+    dialogs::approval::{Confirm, ConfirmOutcome, Outcome, Pending, ProposalView},
+    input::Editor,
+    layout::{self, Layout},
+    render::LineKind,
+    text::{sanitize, truncate_bytes},
+};
+
+/// Bounds on what the view retains; older material is evicted.
+const MAX_ENTRIES: usize = 2000;
+const MAX_ENTRY_BYTES: usize = 64 * 1024;
+// Leaves room for the markers appended to a cut-off or interrupted reply.
+const MAX_STREAM_BYTES: usize = MAX_ENTRY_BYTES - 64;
+const MAX_TOTAL_BYTES: usize = 1024 * 1024;
+const MAX_TOOLS: usize = 512;
+const MAX_TOOL_OUTPUT: usize = 64 * 1024;
+const MAX_PREVIEWS: usize = 32;
+const MAX_APPROVALS: usize = 64;
+const MAX_PROMPT_BYTES: usize = 64 * 1024;
+const WHEEL_LINES: usize = 3;
+
+/// Which area receives keyboard input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    /// The prompt editor.
+    Prompt,
+    /// The conversation pane.
+    Conversation,
+    /// The inspector pane.
+    Inspector,
+}
+
+/// A pane selectable by tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    /// Conversation (narrow layouts only).
+    Conversation,
+    /// Proposed and applied changes.
+    Changes,
+    /// Tool call details.
+    Tools,
+}
+
+/// What a mouse click on a registered region does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// A menu bar heading.
+    MenuHeader(usize),
+    /// An item of the open popup menu.
+    MenuItem(usize),
+    /// The prompt window.
+    Prompt,
+    /// A pane body.
+    Pane(Focus),
+    /// A tab heading.
+    Tab(Tab),
+    /// A row of the tool list.
+    ToolRow(usize),
+    /// Focus slot of the approval dialog (buttons and scope).
+    ApprovalSlot(usize),
+    /// Button of the dangerous confirmation.
+    ConfirmSlot(usize),
+    /// An entry of the key hint bar.
+    Hint(usize),
+}
+
+pub(crate) enum EntryKind {
+    User,
+    Assistant,
+    Note,
+    Error,
+    Tool(CallId),
+}
+
+pub(crate) struct Entry {
+    pub kind: EntryKind,
+    pub text: String,
+    pub cache: Option<(usize, Vec<String>)>,
+}
+
+pub(crate) struct Streaming {
+    pub text: String,
+    pub cache: Option<(usize, Vec<String>)>,
+}
+
+pub(crate) struct ToolEntry {
+    pub call: CallId,
+    pub name: String,
+    pub status: Option<ToolStatus>,
+    pub started: bool,
+    pub decision: Option<String>,
+    pub output: String,
+    pub truncated: bool,
+    pub preview: Option<String>,
+}
+
+pub(crate) enum Modal {
+    Help,
+    Menu(MenuState),
+    Confirm(Confirm),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MenuState {
+    pub menu: usize,
+    pub item: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MenuAction {
+    Reload,
+    NewSession,
+    CancelTurn,
+    Exit,
+    Model(ModelSelection),
+    Help,
+}
+
+pub(crate) struct MenuEntry {
+    pub label: String,
+    pub shortcut: &'static str,
+    pub enabled: bool,
+    pub action: Option<MenuAction>,
+}
+
+/// Menu titles with `~` marking the mnemonic.
+pub(crate) const MENUS: [&str; 6] = [
+    "~Project",
+    "~Session",
+    "~Model",
+    "M~CP",
+    "Se~ttings",
+    "~Help",
+];
+const MENU_KEYS: [char; 6] = ['p', 's', 'm', 'c', 't', 'h'];
+const MODEL_MENU: usize = 2;
+
+enum Top {
+    Confirm,
+    Approval,
+    Help,
+    Menu,
+    None,
+}
+
+/// The terminal frontend. Drive it with [`TuiApp::update`] for runtime events and
+/// [`TuiApp::handle`] for terminal input, and draw it with [`TuiApp::render`].
+pub struct TuiApp {
+    pub(crate) theme: Theme,
+    pub(crate) project_root: PathBuf,
+    pub(crate) project_name: String,
+    pub(crate) models: Vec<ModelSelection>,
+    pub(crate) model: Option<ModelSelection>,
+    pub(crate) mode: ApprovalMode,
+    pub(crate) dangerous: bool,
+    pub(crate) turn_active: bool,
+    pub(crate) queued: usize,
+    pub(crate) last_turn: u64,
+    pub(crate) needs_new_session: bool,
+    pub(crate) entries: VecDeque<Entry>,
+    entry_bytes: usize,
+    pub(crate) streaming: Option<Streaming>,
+    pub(crate) tools: Vec<ToolEntry>,
+    pub(crate) approvals: VecDeque<Pending>,
+    pub(crate) modals: Vec<Modal>,
+    pub(crate) focus: Focus,
+    pub(crate) tab: Tab,
+    pub(crate) inspector_tab: Tab,
+    pub(crate) editor: Editor,
+    pub(crate) conv_scroll: usize,
+    pub(crate) conv_total: usize,
+    pub(crate) conv_page: usize,
+    pub(crate) insp_top: usize,
+    pub(crate) insp_page: usize,
+    pub(crate) selected_tool: Option<usize>,
+    pub(crate) selected_seen: Option<usize>,
+    pub(crate) hits: HitMap<Target>,
+    pub(crate) size: Rect,
+    commands: Vec<RuntimeCommand>,
+    quit: bool,
+}
+
+impl TuiApp {
+    /// A frontend for the loaded settings. Starts with a 80x24 assumption until the first
+    /// resize or render.
+    #[must_use]
+    pub fn new(snapshot: ConfigSnapshot) -> Self {
+        let settings = &snapshot.settings;
+        let project_root = PathBuf::from(&snapshot.project_id.0);
+        let project_name = project_root.file_name().map_or_else(
+            || snapshot.project_id.0.clone(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let models = settings
+            .providers
+            .iter()
+            .flat_map(|(name, provider)| {
+                provider.models.iter().map(|m| ModelSelection {
+                    provider: name.clone(),
+                    model: m.clone(),
+                })
+            })
+            .collect();
+        let size = Rect::new(0, 0, 80, 24);
+        let mut app = Self {
+            theme: Theme::default(),
+            project_name: sanitize(&project_name),
+            project_root,
+            models,
+            model: settings.selected_model.clone(),
+            mode: settings.approval_mode,
+            dangerous: settings.permissions.dangerous
+                || settings.approval_mode == ApprovalMode::Dangerous,
+            turn_active: false,
+            queued: 0,
+            last_turn: 0,
+            needs_new_session: false,
+            entries: VecDeque::new(),
+            entry_bytes: 0,
+            streaming: None,
+            tools: Vec::new(),
+            approvals: VecDeque::new(),
+            modals: Vec::new(),
+            focus: Focus::Prompt,
+            tab: Tab::Conversation,
+            inspector_tab: Tab::Tools,
+            editor: Editor::new(MAX_PROMPT_BYTES),
+            conv_scroll: 0,
+            conv_total: 0,
+            conv_page: 10,
+            insp_top: 0,
+            insp_page: 10,
+            selected_tool: None,
+            selected_seen: None,
+            hits: HitMap::new(size),
+            size,
+            commands: Vec::new(),
+            quit: false,
+        };
+        app.note("turbo-rig ready. Type a request and press Enter; F1 shows the keys.");
+        if snapshot.unapplied_project.is_some() {
+            app.note(
+                "Project settings are untrusted and were not applied; review them before relying on them.",
+            );
+        }
+        if app.model.is_none() {
+            app.note("No model is selected; choose one from the Model menu (F2).");
+        }
+        app
+    }
+
+    /// True once the user chose to exit.
+    #[must_use]
+    pub fn should_quit(&self) -> bool {
+        self.quit
+    }
+
+    /// Drain commands queued outside a [`TuiApp::handle`] call.
+    pub fn take_commands(&mut self) -> Vec<RuntimeCommand> {
+        std::mem::take(&mut self.commands)
+    }
+
+    /// The current prompt text.
+    #[must_use]
+    pub fn prompt(&self) -> &str {
+        self.editor.text()
+    }
+
+    /// True while a turn runs or a submission is waiting to start.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        self.turn_active || self.queued > 0
+    }
+
+    /// Text for the approval-mode indicator: `Ask`, `Auto`, or `ALL`.
+    #[must_use]
+    pub fn mode_label(&self) -> &'static str {
+        if self.dangerous || self.mode == ApprovalMode::Dangerous {
+            "ALL"
+        } else if self.mode == ApprovalMode::Auto {
+            "Auto"
+        } else {
+            "Ask"
+        }
+    }
+
+    // ---- conversation ---------------------------------------------------------------
+
+    fn push(&mut self, kind: EntryKind, text: &str) {
+        let mut clean = sanitize(truncate_bytes(text, MAX_ENTRY_BYTES));
+        if text.len() > MAX_ENTRY_BYTES {
+            clean.push_str(" [truncated]");
+        }
+        self.entry_bytes += clean.len();
+        self.entries.push_back(Entry {
+            kind,
+            text: clean,
+            cache: None,
+        });
+        while self.entries.len() > MAX_ENTRIES || self.entry_bytes > MAX_TOTAL_BYTES {
+            let Some(old) = self.entries.pop_front() else {
+                break;
+            };
+            self.entry_bytes = self.entry_bytes.saturating_sub(old.text.len());
+        }
+    }
+
+    fn note(&mut self, text: &str) {
+        self.push(EntryKind::Note, text);
+    }
+
+    fn tool_index(&self, call: &CallId) -> Option<usize> {
+        self.tools.iter().rposition(|t| &t.call == call)
+    }
+
+    fn tool_mut(&mut self, call: &CallId) -> Option<&mut ToolEntry> {
+        let index = self.tool_index(call)?;
+        self.tools.get_mut(index)
+    }
+
+    // ---- runtime events -------------------------------------------------------------
+
+    /// Apply one runtime event. Never blocks; cheap enough to run for every delta.
+    ///
+    /// # Errors
+    /// Currently infallible; the signature leaves room for events that cannot be applied.
+    #[allow(clippy::too_many_lines, clippy::unnecessary_wraps)]
+    pub fn update(&mut self, event: RuntimeEvent) -> Result<(), AppError> {
+        match event {
+            RuntimeEvent::ApprovalRequested(call) => self.request_approval(call),
+            RuntimeEvent::ApprovalAttemptRejected { id, record } => {
+                let line = format!(
+                    "Approval attempt for {} rejected: {}",
+                    id.0,
+                    record.reason()
+                );
+                self.note(&line);
+            }
+            RuntimeEvent::ApprovalDecision { id, record } => {
+                if record.decision != Decision::Ask {
+                    let line = format!("{}: {:?} ({})", id.0, record.decision, record.reason());
+                    if let Some(tool) = self.tool_mut(&id) {
+                        tool.decision = Some(sanitize(&line));
+                    }
+                    self.note(&format!("Approval {line}"));
+                    self.approvals.retain(|p| p.call != id);
+                    self.reconcile();
+                }
+            }
+            RuntimeEvent::ApprovalMode { mode, dangerous } => {
+                self.mode = mode;
+                self.dangerous = dangerous || mode == ApprovalMode::Dangerous;
+            }
+            RuntimeEvent::Error(message) => {
+                self.push(EntryKind::Error, &message);
+                for pending in &mut self.approvals {
+                    pending.submitted = false;
+                }
+                if !self.turn_active {
+                    self.queued = 0;
+                }
+            }
+            RuntimeEvent::TurnStarted(TurnId(n)) => {
+                self.turn_active = true;
+                self.last_turn = n;
+                self.queued = self.queued.saturating_sub(1);
+            }
+            RuntimeEvent::TextDelta { text, .. } => {
+                let stream = self.streaming.get_or_insert(Streaming {
+                    text: String::new(),
+                    cache: None,
+                });
+                if stream.text.len() < MAX_STREAM_BYTES {
+                    let room = MAX_STREAM_BYTES - stream.text.len();
+                    stream.text.push_str(&sanitize(truncate_bytes(&text, room)));
+                    stream.cache = None;
+                }
+            }
+            RuntimeEvent::AssistantMessage { text, .. } => {
+                self.streaming = None;
+                self.push(EntryKind::Assistant, &text);
+            }
+            RuntimeEvent::ToolProposed { call, tool, .. } => {
+                if self.tools.len() >= MAX_TOOLS {
+                    self.tools.remove(0);
+                    self.selected_tool = self.selected_tool.and_then(|i| i.checked_sub(1));
+                }
+                // Retained previews are bounded to the most recent calls.
+                if let Some(old) = self.tools.len().checked_sub(MAX_PREVIEWS) {
+                    self.tools[old].preview = None;
+                }
+                self.tools.push(ToolEntry {
+                    call: call.clone(),
+                    name: sanitize(&tool),
+                    status: None,
+                    started: false,
+                    decision: None,
+                    output: String::new(),
+                    truncated: false,
+                    preview: None,
+                });
+                if self.selected_tool.is_none() {
+                    self.selected_tool = Some(self.tools.len() - 1);
+                }
+                self.push(EntryKind::Tool(call), "");
+            }
+            RuntimeEvent::ToolStarted(call) => {
+                if let Some(tool) = self.tool_mut(&call) {
+                    tool.started = true;
+                }
+            }
+            RuntimeEvent::ToolOutput { call, text, .. } => {
+                if let Some(tool) = self.tool_mut(&call) {
+                    if tool.output.len() >= MAX_TOOL_OUTPUT {
+                        tool.truncated = true;
+                    } else {
+                        let room = MAX_TOOL_OUTPUT - tool.output.len();
+                        tool.output.push_str(&sanitize(truncate_bytes(&text, room)));
+                    }
+                }
+            }
+            RuntimeEvent::ToolFinished {
+                call,
+                status,
+                content,
+                ..
+            } => {
+                if let Some(tool) = self.tool_mut(&call) {
+                    tool.status = Some(status);
+                    tool.output = sanitize(truncate_bytes(&content, MAX_TOOL_OUTPUT));
+                    tool.truncated = content.len() > MAX_TOOL_OUTPUT;
+                }
+            }
+            RuntimeEvent::TurnFinished { turn, outcome } => {
+                self.turn_active = false;
+                if let Some(partial) = self.streaming.take()
+                    && !partial.text.is_empty()
+                {
+                    self.push(
+                        EntryKind::Assistant,
+                        &format!("{} [interrupted]", partial.text),
+                    );
+                }
+                self.approvals.clear();
+                self.reconcile();
+                let label = match outcome {
+                    TurnOutcome::Completed => "completed",
+                    TurnOutcome::Cancelled => "cancelled",
+                    TurnOutcome::Failed => "failed",
+                    TurnOutcome::ToolBudgetExceeded => "stopped: tool call budget exceeded",
+                    TurnOutcome::ContextExhausted => "stopped: session window full",
+                    TurnOutcome::UnsupportedContent => "stopped: unsupported model content",
+                };
+                self.note(&format!("-- turn {} {label} --", turn.0));
+            }
+            RuntimeEvent::ModelSelected(selection) => {
+                self.note(&format!(
+                    "Model: {}/{}",
+                    selection.provider.0, selection.model
+                ));
+                self.model = Some(selection);
+            }
+            RuntimeEvent::QueueDropped(n) => {
+                self.queued = self.queued.saturating_sub(n);
+                self.note(&format!("{n} queued message(s) dropped"));
+            }
+            RuntimeEvent::ConfigReloaded { generation } => {
+                self.note(&format!("Settings reloaded (generation {generation})"));
+            }
+            RuntimeEvent::NewSessionRequired => {
+                self.needs_new_session = true;
+                self.note("This conversation cannot continue; choose Session > New session.");
+            }
+            RuntimeEvent::SessionReset => {
+                self.entries.clear();
+                self.entry_bytes = 0;
+                self.streaming = None;
+                self.tools.clear();
+                self.selected_tool = None;
+                self.approvals.clear();
+                self.reconcile();
+                self.needs_new_session = false;
+                self.turn_active = false;
+                self.queued = 0;
+                self.conv_scroll = 0;
+                self.note("New session started.");
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn request_approval(&mut self, call: CallId) {
+        if self.approvals.iter().any(|p| p.call == call) {
+            return;
+        }
+        if self.approvals.len() >= MAX_APPROVALS {
+            self.note("Too many pending approvals; denying the newest.");
+            self.commands.push(RuntimeCommand::ResolveApproval {
+                call,
+                action: ApprovalAction::Deny,
+                confirmation: false,
+            });
+            return;
+        }
+        // A menu or help window must not sit under (or be mistaken for) the dialog.
+        self.modals.retain(|m| matches!(m, Modal::Confirm(_)));
+        self.approvals.push_back(Pending::new(call));
+    }
+
+    /// Supply the exact proposal for an approval, fetched through the runtime inspector.
+    /// `None` means the call is no longer pending, which dismisses its dialog.
+    pub fn set_proposal(&mut self, call: &CallId, proposal: Option<&ToolProposal>) {
+        let Some(proposal) = proposal else {
+            self.approvals.retain(|p| &p.call != call);
+            self.reconcile();
+            return;
+        };
+        let view = ProposalView::new(proposal, &self.project_root);
+        if let Some(preview) = view.preview.clone()
+            && let Some(tool) = self.tool_mut(call)
+        {
+            tool.preview = Some(preview);
+        }
+        if let Some(pending) = self.approvals.iter_mut().find(|p| &p.call == call) {
+            pending.view = Some(view);
+        }
+    }
+
+    /// The proposal could not be fetched: fail closed by denying the call.
+    pub fn proposal_unavailable(&mut self, call: &CallId) {
+        if self.approvals.iter().any(|p| &p.call == call) {
+            self.approvals.retain(|p| &p.call != call);
+            self.commands.push(RuntimeCommand::ResolveApproval {
+                call: call.clone(),
+                action: ApprovalAction::Deny,
+                confirmation: false,
+            });
+            self.push(
+                EntryKind::Error,
+                "Could not load a tool call's details; it was denied.",
+            );
+            self.reconcile();
+        }
+    }
+
+    /// Drop a confirmation whose call is no longer the front pending approval.
+    fn reconcile(&mut self) {
+        let front = self
+            .approvals
+            .front()
+            .filter(|p| !p.submitted)
+            .map(|p| p.call.clone());
+        self.modals.retain(|m| match m {
+            Modal::Confirm(c) => front.as_ref() == Some(&c.call),
+            _ => true,
+        });
+    }
+
+    // ---- input ----------------------------------------------------------------------
+
+    /// Handle one terminal event, returning the runtime commands it caused.
+    pub fn handle(&mut self, event: Event) -> Vec<RuntimeCommand> {
+        match event {
+            Event::Key(key) => self.key(key),
+            Event::Paste(text) => self.paste(&text),
+            Event::Mouse(mouse) => self.mouse(mouse),
+            Event::Resize(w, h) => self.resize(w, h),
+            _ => {}
+        }
+        std::mem::take(&mut self.commands)
+    }
+
+    fn resize(&mut self, w: u16, h: u16) {
+        self.size = Rect::new(0, 0, w, h);
+        // Stale regions must not receive clicks before the next render rebuilds them.
+        self.hits.clear(self.size);
+    }
+
+    fn top(&self) -> Top {
+        if matches!(self.modals.last(), Some(Modal::Confirm(_))) {
+            Top::Confirm
+        } else if !self.approvals.is_empty() {
+            Top::Approval
+        } else {
+            match self.modals.last() {
+                Some(Modal::Help) => Top::Help,
+                Some(Modal::Menu(_)) => Top::Menu,
+                _ => Top::None,
+            }
+        }
+    }
+
+    fn exit(&mut self) {
+        self.quit = true;
+        self.commands.push(RuntimeCommand::Shutdown);
+    }
+
+    fn cancel_turn(&mut self) {
+        self.queued = 0;
+        self.commands.push(RuntimeCommand::Cancel);
+    }
+
+    fn key(&mut self, key: KeyEvent) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'q'))
+        {
+            self.exit();
+            return;
+        }
+        match self.top() {
+            Top::Confirm => self.confirm_key(key),
+            Top::Approval => self.approval_key(key),
+            Top::Help => {
+                if key.kind == KeyEventKind::Press
+                    && matches!(
+                        key.code,
+                        KeyCode::Esc | KeyCode::Enter | KeyCode::F(1) | KeyCode::Char('q')
+                    )
+                {
+                    self.modals.pop();
+                }
+            }
+            Top::Menu => self.menu_key(key),
+            Top::None => self.main_key(key),
+        }
+    }
+
+    fn approval_key(&mut self, key: KeyEvent) {
+        let Some(pending) = self.approvals.front_mut() else {
+            return;
+        };
+        let outcome = pending.key(key);
+        self.apply_outcome(outcome);
+    }
+
+    fn apply_outcome(&mut self, outcome: Outcome) {
+        let Some(pending) = self.approvals.front_mut() else {
+            return;
+        };
+        let call = pending.call.clone();
+        match outcome {
+            Outcome::None => {}
+            Outcome::CancelTurn => self.cancel_turn(),
+            Outcome::Resolve(action) => {
+                pending.submitted = true;
+                self.commands.push(RuntimeCommand::ResolveApproval {
+                    call,
+                    action,
+                    confirmation: false,
+                });
+                self.reconcile();
+            }
+            Outcome::ConfirmEverything => {
+                let scope = pending.scope;
+                self.modals.push(Modal::Confirm(Confirm::new(call, scope)));
+            }
+        }
+    }
+
+    fn confirm_key(&mut self, key: KeyEvent) {
+        let Some(Modal::Confirm(confirm)) = self.modals.last_mut() else {
+            return;
+        };
+        let outcome = confirm.key(key);
+        self.apply_confirm(outcome);
+    }
+
+    fn apply_confirm(&mut self, outcome: ConfirmOutcome) {
+        match outcome {
+            ConfirmOutcome::None => {}
+            ConfirmOutcome::Cancel => {
+                self.modals.pop();
+            }
+            ConfirmOutcome::Confirm => {
+                if let Some(Modal::Confirm(confirm)) = self.modals.pop()
+                    && let Some(pending) = self
+                        .approvals
+                        .iter_mut()
+                        .find(|p| p.call == confirm.call && !p.submitted)
+                {
+                    pending.submitted = true;
+                    self.commands.push(RuntimeCommand::ResolveApproval {
+                        call: confirm.call,
+                        action: ApprovalAction::AllowEverything(confirm.scope),
+                        confirmation: true,
+                    });
+                }
+            }
+        }
+    }
+
+    // ---- menus ----------------------------------------------------------------------
+
+    pub(crate) fn menu_entries(&self, menu: usize) -> Vec<MenuEntry> {
+        let entry = |label: &str, shortcut: &'static str, enabled: bool, action| MenuEntry {
+            label: label.to_string(),
+            shortcut,
+            enabled,
+            action: Some(action),
+        };
+        let disabled = |label: &str| MenuEntry {
+            label: label.to_string(),
+            shortcut: "",
+            enabled: false,
+            action: None,
+        };
+        match menu {
+            0 => vec![entry("~Reload settings", "", true, MenuAction::Reload)],
+            1 => vec![
+                entry("~New session", "", !self.busy(), MenuAction::NewSession),
+                entry("~Cancel turn", "Esc", self.busy(), MenuAction::CancelTurn),
+                MenuEntry {
+                    label: String::new(),
+                    shortcut: "",
+                    enabled: false,
+                    action: None,
+                },
+                entry("E~xit", "^Q", true, MenuAction::Exit),
+            ],
+            MODEL_MENU => {
+                if self.models.is_empty() {
+                    vec![disabled("No models configured")]
+                } else {
+                    self.models
+                        .iter()
+                        .map(|m| MenuEntry {
+                            // `~` is mnemonic markup in the widget; models are external text.
+                            label: sanitize(&format!("{}/{}", m.provider.0, m.model))
+                                .replace('~', "\u{223C}"),
+                            shortcut: if self.model.as_ref() == Some(m) {
+                                "*"
+                            } else {
+                                ""
+                            },
+                            enabled: true,
+                            action: Some(MenuAction::Model(m.clone())),
+                        })
+                        .collect()
+                }
+            }
+            3 => vec![disabled("MCP servers: not available yet")],
+            4 => vec![disabled("Settings editor: not available yet")],
+            _ => vec![entry("~Keys", "F1", true, MenuAction::Help)],
+        }
+    }
+
+    fn open_menu(&mut self, menu: usize) {
+        let entries = self.menu_entries(menu);
+        let item = entries.iter().position(|e| e.enabled).unwrap_or(0);
+        self.modals.retain(|m| !matches!(m, Modal::Menu(_)));
+        self.modals.push(Modal::Menu(MenuState { menu, item }));
+    }
+
+    fn close_menu(&mut self) {
+        self.modals.retain(|m| !matches!(m, Modal::Menu(_)));
+    }
+
+    fn menu_key(&mut self, key: KeyEvent) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        let state = match self.modals.last() {
+            Some(Modal::Menu(state)) => *state,
+            _ => return,
+        };
+        let entries = self.menu_entries(state.menu);
+        let step = |from: usize, forward: bool| -> usize {
+            let n = entries.len();
+            let mut i = from;
+            for _ in 0..n {
+                i = if forward {
+                    (i + 1) % n
+                } else {
+                    (i + n - 1) % n
+                };
+                if entries[i].enabled {
+                    return i;
+                }
+            }
+            from
+        };
+        let set = |app: &mut Self, menu: usize, item: usize| {
+            app.close_menu();
+            app.modals.push(Modal::Menu(MenuState { menu, item }));
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::F(10) => self.close_menu(),
+            KeyCode::Down => set(self, state.menu, step(state.item, true)),
+            KeyCode::Up => set(self, state.menu, step(state.item, false)),
+            KeyCode::Left => self.open_menu((state.menu + MENUS.len() - 1) % MENUS.len()),
+            KeyCode::Right => self.open_menu((state.menu + 1) % MENUS.len()),
+            KeyCode::Enter => self.activate_menu_item(state.menu, state.item),
+            KeyCode::Char(c) => {
+                let c = c.to_ascii_lowercase();
+                if key.modifiers.contains(KeyModifiers::ALT)
+                    && let Some(menu) = MENU_KEYS.iter().position(|k| *k == c)
+                {
+                    self.open_menu(menu);
+                    return;
+                }
+                let hit = entries.iter().position(|e| {
+                    e.enabled
+                        && e.label
+                            .split_once('~')
+                            .and_then(|(_, rest)| rest.chars().next())
+                            .is_some_and(|m| m.to_ascii_lowercase() == c)
+                });
+                if let Some(item) = hit {
+                    self.activate_menu_item(state.menu, item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn activate_menu_item(&mut self, menu: usize, item: usize) {
+        let Some(entry) = self.menu_entries(menu).into_iter().nth(item) else {
+            return;
+        };
+        if !entry.enabled {
+            return;
+        }
+        self.close_menu();
+        match entry.action {
+            Some(MenuAction::Reload) => self.commands.push(RuntimeCommand::ReloadConfig),
+            Some(MenuAction::NewSession) => self.commands.push(RuntimeCommand::NewSession),
+            Some(MenuAction::CancelTurn) => self.cancel_turn(),
+            Some(MenuAction::Exit) => self.exit(),
+            Some(MenuAction::Model(selection)) => {
+                self.commands.push(RuntimeCommand::SelectModel(selection));
+            }
+            Some(MenuAction::Help) => self.modals.push(Modal::Help),
+            None => {}
+        }
+    }
+
+    // ---- main keys ------------------------------------------------------------------
+
+    fn visible_pane_focus(&self, layout_narrow: bool) -> Focus {
+        if layout_narrow && self.tab == Tab::Conversation {
+            Focus::Conversation
+        } else {
+            Focus::Inspector
+        }
+    }
+
+    fn is_narrow(&self) -> bool {
+        self.size.width < layout::WIDE_FROM
+    }
+
+    fn cycle_focus(&mut self, forward: bool) {
+        let narrow = self.is_narrow();
+        let order: Vec<Focus> = if narrow {
+            vec![Focus::Prompt, self.visible_pane_focus(true)]
+        } else {
+            vec![Focus::Prompt, Focus::Conversation, Focus::Inspector]
+        };
+        let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
+        let n = order.len();
+        self.focus = order[if forward {
+            (at + 1) % n
+        } else {
+            (at + n - 1) % n
+        }];
+    }
+
+    fn select_tab(&mut self, tab: Tab) {
+        if tab == Tab::Conversation {
+            self.tab = tab;
+            self.focus = Focus::Conversation;
+        } else {
+            self.inspector_tab = tab;
+            self.insp_top = 0;
+            if self.is_narrow() {
+                self.tab = tab;
+            }
+            self.focus = Focus::Inspector;
+        }
+    }
+
+    fn scroll_conversation(&mut self, up: bool, lines: usize) {
+        self.conv_scroll = if up {
+            self.conv_scroll.saturating_add(lines)
+        } else {
+            self.conv_scroll.saturating_sub(lines)
+        };
+    }
+
+    fn scroll_inspector(&mut self, up: bool, lines: usize) {
+        self.insp_top = if up {
+            self.insp_top.saturating_sub(lines)
+        } else {
+            self.insp_top.saturating_add(lines)
+        };
+    }
+
+    fn select_tool(&mut self, delta: isize) {
+        if self.tools.is_empty() {
+            return;
+        }
+        let at = self.selected_tool.unwrap_or(0);
+        self.selected_tool = Some(
+            at.saturating_add_signed(delta)
+                .min(self.tools.len().saturating_sub(1)),
+        );
+    }
+
+    fn main_key(&mut self, key: KeyEvent) {
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let page = self.conv_page.max(2) - 1;
+        match key.code {
+            KeyCode::F(1) => self.modals.push(Modal::Help),
+            KeyCode::F(2) => self.open_menu(MODEL_MENU),
+            KeyCode::F(10) => self.open_menu(0),
+            KeyCode::Esc => {
+                if self.busy() {
+                    self.cancel_turn();
+                }
+            }
+            KeyCode::Tab => self.cycle_focus(true),
+            KeyCode::BackTab => self.cycle_focus(false),
+            KeyCode::Char(c) if alt && !ctrl => {
+                let c = c.to_ascii_lowercase();
+                if let Some(menu) = MENU_KEYS.iter().position(|k| *k == c) {
+                    self.open_menu(menu);
+                } else {
+                    match c {
+                        '1' => self.select_tab(Tab::Conversation),
+                        '2' => self.select_tab(Tab::Changes),
+                        '3' => self.select_tab(Tab::Tools),
+                        _ => {}
+                    }
+                }
+            }
+            KeyCode::PageUp if self.focus == Focus::Inspector => {
+                self.scroll_inspector(true, self.insp_page.max(2) - 1);
+            }
+            KeyCode::PageDown if self.focus == Focus::Inspector => {
+                self.scroll_inspector(false, self.insp_page.max(2) - 1);
+            }
+            KeyCode::PageUp => self.scroll_conversation(true, page),
+            KeyCode::PageDown => self.scroll_conversation(false, page),
+            _ => match self.focus {
+                Focus::Prompt => self.prompt_key(key),
+                Focus::Conversation => self.conversation_key(key),
+                Focus::Inspector => self.inspector_key(key),
+            },
+        }
+    }
+
+    fn prompt_key(&mut self, key: KeyEvent) {
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.editor.newline();
+            }
+            KeyCode::Enter => {
+                if key.kind == KeyEventKind::Press {
+                    self.submit();
+                }
+            }
+            KeyCode::Char('j') if ctrl => self.editor.newline(),
+            KeyCode::Char(c) if !ctrl && !alt => self.editor.insert_str(c.encode_utf8(&mut [0; 4])),
+            KeyCode::Backspace => self.editor.backspace(),
+            KeyCode::Delete => self.editor.delete(),
+            KeyCode::Left => self.editor.left(),
+            KeyCode::Right => self.editor.right(),
+            KeyCode::Up => self.editor.up(),
+            KeyCode::Down => self.editor.down(),
+            KeyCode::Home => self.editor.home(),
+            KeyCode::End => self.editor.end(),
+            _ => {}
+        }
+    }
+
+    fn type_into_prompt(&mut self, key: KeyEvent) -> bool {
+        if let KeyCode::Char(c) = key.code
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            self.focus = Focus::Prompt;
+            self.editor.insert_str(c.encode_utf8(&mut [0; 4]));
+            return true;
+        }
+        if key.code == KeyCode::Enter {
+            self.focus = Focus::Prompt;
+            return true;
+        }
+        false
+    }
+
+    fn conversation_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up => self.scroll_conversation(true, 1),
+            KeyCode::Down => self.scroll_conversation(false, 1),
+            KeyCode::Home => self.conv_scroll = usize::MAX / 2,
+            KeyCode::End => self.conv_scroll = 0,
+            _ => {
+                self.type_into_prompt(key);
+            }
+        }
+    }
+
+    fn inspector_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Left | KeyCode::Right => {
+                let next = if self.inspector_tab == Tab::Tools {
+                    Tab::Changes
+                } else {
+                    Tab::Tools
+                };
+                self.select_tab(next);
+            }
+            KeyCode::Up if self.inspector_tab == Tab::Tools => self.select_tool(-1),
+            KeyCode::Down if self.inspector_tab == Tab::Tools => self.select_tool(1),
+            KeyCode::Up => self.scroll_inspector(true, 1),
+            KeyCode::Down => self.scroll_inspector(false, 1),
+            KeyCode::Home => self.insp_top = 0,
+            KeyCode::End => self.insp_top = usize::MAX / 2,
+            _ => {
+                self.type_into_prompt(key);
+            }
+        }
+    }
+
+    fn submit(&mut self) {
+        if self.editor.text().trim().is_empty() {
+            return;
+        }
+        if self.needs_new_session {
+            self.note("Choose Session > New session before sending another message.");
+            return;
+        }
+        let text = self.editor.take();
+        let text = text.trim_end().to_string();
+        self.push(EntryKind::User, &text);
+        self.queued += 1;
+        self.conv_scroll = 0;
+        self.commands.push(RuntimeCommand::Submit(text));
+    }
+
+    fn paste(&mut self, text: &str) {
+        // Modals own the keyboard; a paste must never type into the hidden prompt or act as a
+        // confirmation.
+        if matches!(self.top(), Top::None) {
+            self.focus = Focus::Prompt;
+            self.editor.insert_str(text);
+        }
+    }
+
+    // ---- mouse ----------------------------------------------------------------------
+
+    fn mouse(&mut self, mouse: MouseEvent) {
+        let position = Position::new(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(target) = self.hits.hit(position).copied() {
+                    self.activate_target(target);
+                } else if matches!(self.top(), Top::Menu) {
+                    self.close_menu();
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let up = mouse.kind == MouseEventKind::ScrollUp;
+                match self.top() {
+                    Top::Approval => {
+                        if let Some(p) = self.approvals.front_mut() {
+                            p.scroll = if up {
+                                p.scroll.saturating_sub(WHEEL_LINES)
+                            } else {
+                                p.scroll.saturating_add(WHEEL_LINES)
+                            };
+                        }
+                    }
+                    Top::None => match self.hits.hit(position).copied() {
+                        Some(Target::Pane(Focus::Inspector) | Target::ToolRow(_)) => {
+                            self.scroll_inspector(up, WHEEL_LINES);
+                        }
+                        Some(Target::Pane(Focus::Conversation)) => {
+                            self.scroll_conversation(up, WHEEL_LINES);
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn activate_target(&mut self, target: Target) {
+        match (self.top(), target) {
+            (Top::Confirm, Target::ConfirmSlot(slot)) => {
+                if let Some(Modal::Confirm(confirm)) = self.modals.last_mut() {
+                    confirm.focus = slot;
+                    let outcome = confirm.activate(slot);
+                    self.apply_confirm(outcome);
+                }
+            }
+            (Top::Approval, Target::ApprovalSlot(slot)) => {
+                if let Some(pending) = self.approvals.front_mut()
+                    && !pending.submitted
+                    && pending.view.is_some()
+                {
+                    pending.focus = slot;
+                    let outcome = pending.activate(slot);
+                    self.apply_outcome(outcome);
+                }
+            }
+            (Top::Menu, Target::MenuHeader(menu)) => self.open_menu(menu),
+            (Top::Menu, Target::MenuItem(item)) => {
+                if let Some(Modal::Menu(state)) = self.modals.last() {
+                    let menu = state.menu;
+                    self.activate_menu_item(menu, item);
+                }
+            }
+            (Top::None, Target::MenuHeader(menu)) => self.open_menu(menu),
+            (Top::None, Target::Prompt) => self.focus = Focus::Prompt,
+            (Top::None, Target::Pane(focus)) => self.focus = focus,
+            (Top::None, Target::Tab(tab)) => self.select_tab(tab),
+            (Top::None, Target::ToolRow(i)) => {
+                self.selected_tool = Some(i);
+                self.inspector_tab = Tab::Tools;
+                self.focus = Focus::Inspector;
+            }
+            (Top::None, Target::Hint(i)) => match i {
+                0 => self.modals.push(Modal::Help),
+                1 => self.open_menu(MODEL_MENU),
+                2 => self.open_menu(0),
+                3 => {
+                    if self.busy() {
+                        self.cancel_turn();
+                    }
+                }
+                _ => self.exit(),
+            },
+            _ => {}
+        }
+    }
+
+    // ---- drawing --------------------------------------------------------------------
+
+    /// Compute the layout for the current size.
+    #[must_use]
+    pub(crate) fn layout(&self, area: Rect) -> Layout {
+        let rows = self
+            .editor
+            .rows(usize::from(area.width.saturating_sub(4)).max(1))
+            .len();
+        layout::compute(area, self.dangerous, rows)
+    }
+
+    /// Conversation rows for an entry's `Tool` summary.
+    pub(crate) fn tool_summary(&self, call: &CallId) -> (String, LineKind) {
+        let Some(tool) = self.tools.iter().rev().find(|t| &t.call == call) else {
+            return (
+                format!("[tool] {} (details evicted)", call.0),
+                LineKind::Dim,
+            );
+        };
+        let state = match (tool.status, tool.started) {
+            (Some(ToolStatus::Success), _) => "ok",
+            (Some(ToolStatus::Error), _) => "error",
+            (Some(ToolStatus::Denied), _) => "denied",
+            (Some(ToolStatus::Cancelled), _) => "cancelled",
+            (Some(ToolStatus::TimedOut), _) => "timed out",
+            (Some(ToolStatus::Uncertain), _) => "UNCERTAIN: may have run",
+            (Some(ToolStatus::NotExecuted), _) => "not run",
+            (None, true) => "running",
+            (None, false) => "waiting",
+        };
+        let kind = match tool.status {
+            Some(ToolStatus::Success) => LineKind::Add,
+            Some(ToolStatus::Error | ToolStatus::Uncertain) => LineKind::Error,
+            Some(_) => LineKind::Dim,
+            None => LineKind::Tool,
+        };
+        (
+            format!("[tool] {} {} - {state}", tool.name, tool.call.0),
+            kind,
+        )
+    }
+}
+
+impl std::fmt::Debug for TuiApp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TuiApp")
+    }
+}

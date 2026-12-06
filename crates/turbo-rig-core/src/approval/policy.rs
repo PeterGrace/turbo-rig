@@ -101,7 +101,9 @@ pub struct DecisionRecord {
     reason: String,
 }
 impl DecisionRecord {
-    pub(super) fn new(decision: Decision, reason: &'static str) -> Self {
+    /// A record with a fixed reason, truncated to 160 characters. Public so frontends can
+    /// build the events they consume in tests.
+    pub fn new(decision: Decision, reason: &'static str) -> Self {
         Self {
             decision,
             reason: reason.chars().take(160).collect(),

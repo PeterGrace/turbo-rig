@@ -23,6 +23,9 @@ pub enum AppError {
     /// The selected provider or model is unavailable; details are deliberately omitted.
     #[error("provider or model unavailable; inspect provider status")]
     ProviderUnavailable,
+    /// A terminal operation failed; details are deliberately omitted.
+    #[error("terminal operation failed: {0}")]
+    Terminal(&'static str),
     /// The loaded configuration no longer matches disk.
     #[error("configuration changed on disk; reload before saving")]
     ConfigConflict,
