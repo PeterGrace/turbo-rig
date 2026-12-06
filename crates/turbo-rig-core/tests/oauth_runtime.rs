@@ -120,13 +120,11 @@ impl turbo_rig_core::auth::SecretBackend for FailSet {
         self.inner.delete(key)
     }
 }
-use turbo_rig_core::auth::SecretBackend;
 
 /// Red without the runtime forwarding the vault's first fallback: sign in with a working
 /// store, make writes fail, force a refresh, and see exactly one SessionOnly with no command.
 #[tokio::test]
 async fn a_fallback_during_a_background_refresh_is_announced_once() {
-    use turbo_rig_core::mcp::AccessTokens;
     let fake = FakeOAuth::start_with(|c| c.expires_in = 3600).await;
     let tmp = tempfile::tempdir().unwrap();
     let backend = Arc::new(FailSet {
@@ -138,7 +136,7 @@ async fn a_fallback_during_a_background_refresh_is_announced_once() {
     let mut setup = Setup::new(&provider);
     setup.mcp = Some(json!({"mcpServers": {SERVER: entry(&fake.mcp_url, json!({}))}}).to_string());
     setup.oauth = Some(svc.clone());
-    let mut h = Harness::start(setup);
+    let h = Harness::start(setup);
     let mut auth = h.handle.take_auth_events().expect("auth channel");
     assert!(matches!(
         next(&mut auth).await,
