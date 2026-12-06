@@ -84,12 +84,20 @@ impl OwnedChild {
     /// itself: a descendant can outlive its parent and ignore TERM. Only then is the leader
     /// reaped. Returns whether the leader was confirmed reaped.
     pub(super) async fn stop(&mut self, grace: Duration) -> bool {
+        self.stop_after(grace, grace).await
+    }
+
+    /// As [`stop`](Self::stop), but waits only `patience` for a voluntary exit before TERM.
+    async fn stop_after(&mut self, patience: Duration, grace: Duration) -> bool {
         // 1. Let the server exit on its own (observed without reaping).
-        self.wait_exited(grace).await;
-        // 2. Always TERM the group, give it one grace, then KILL it.
+        self.wait_exited(patience).await;
+        // 2. Always TERM the group, give the leader and its descendants one grace to
+        // finish (a TERM handler may flush state), then KILL.
         self.signal(Signal::TERM);
         let deadline = tokio::time::Instant::now() + grace;
-        while self.group_has_live_members() && tokio::time::Instant::now() < deadline {
+        while (self.leader_running() || self.group_has_live_members())
+            && tokio::time::Instant::now() < deadline
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         self.signal(Signal::KILL);
@@ -99,6 +107,18 @@ impl OwnedChild {
             task.abort();
         }
         reaped
+    }
+    /// Whether the leader has not exited yet (observed without reaping it).
+    fn leader_running(&self) -> bool {
+        self.pid.is_some_and(|pid| {
+            matches!(
+                waitid(
+                    WaitId::Pid(pid),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+                ),
+                Ok(None)
+            )
+        })
     }
     /// Whether any process other than the (possibly zombie) leader is still in the group.
     /// Unreadable process information counts as alive: cleanup is never assumed.
@@ -206,6 +226,7 @@ pub(super) async fn launch(
     deadline: Duration,
     cancel: &tokio_util::sync::CancellationToken,
     diagnostics: Arc<Diagnostics>,
+    grace: Duration,
 ) -> Result<Launched, McpError> {
     let changed = Arc::new(Notify::new());
     let handler = Handler {
@@ -281,7 +302,9 @@ pub(super) async fn launch(
                     child: Some(owned),
                 }),
                 Err(error) => {
-                    owned.stop(Duration::from_millis(200)).await;
+                    // A server that never finished its handshake gets a short wait before TERM, then the
+                    // full grace to finish its TERM handling.
+                    owned.stop_after(Duration::from_millis(200), grace).await;
                     Err(error)
                 }
             }

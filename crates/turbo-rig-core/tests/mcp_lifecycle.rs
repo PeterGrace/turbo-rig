@@ -10,7 +10,7 @@ use turbo_rig_core::{approval::ToolOutcome, mcp::*};
 /// Red without the fix: a reconnect must never replay a write that may have happened.
 #[tokio::test]
 async fn disconnect_does_not_replay_write() {
-    let server = HttpServer::start(Fake::new(&[&["hold_write"]])).await;
+    let server = HttpServer::start(Fake::new(&[&["hold_write", "read"]])).await;
     let mut rig = Rig::new(json!({"alpha": http_entry(&server.url)}), fast());
     rig.connect("alpha").await.unwrap();
 
@@ -26,9 +26,20 @@ async fn disconnect_does_not_replay_write() {
     assert!(matches!(outcome, ToolOutcome::Uncertain), "{outcome:?}");
 
     rig.connect("alpha").await.unwrap();
+    // A replay would be sent while reconnecting, ahead of these round trips on the new
+    // session; the fake counts a request when its handler starts, so no timing is needed.
+    for id in ["r1", "r2"] {
+        let read = rig.call(id, "mcp__alpha__read", json!({})).await;
+        assert!(matches!(read, ToolOutcome::Success(_)), "{read:?}");
+    }
     server.fake.release.notify_waiters();
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(server.fake.writes(), 1, "the write was replayed");
+    assert!(
+        tokio::time::timeout(std::time::Duration::ZERO, server.fake.entered.notified())
+            .await
+            .is_err(),
+        "the write was dispatched again"
+    );
     rig.manager.shutdown().await;
 }
 
@@ -159,6 +170,50 @@ async fn a_close_during_publication_is_not_overwritten() {
         rig.names().is_empty(),
         "tools of a dead connection stay registered"
     );
+}
+
+/// Red on the old code: cancelling a connect that is only announcing a finished
+/// establishment (full event queue) left a Failed status over live tools and a live connection.
+#[tokio::test]
+async fn cancelling_during_the_announcement_leaves_one_consistent_connection() {
+    let server = HttpServer::start(Fake::new(&[&["read"]])).await;
+    // The Connecting event fills the one-slot queue and nothing reads it, so the
+    // announcement after publication blocks.
+    let rig = Rig::with_capacity(json!({"alpha": http_entry(&server.url)}), fast(), 1);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let manager = rig.manager.clone();
+    let token = cancel.clone();
+    let attempt = tokio::spawn(async move { manager.connect(&Rig::id("alpha"), token).await });
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while rig.names().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "tools never published"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(!attempt.is_finished(), "the announcement did not block");
+    cancel.cancel();
+    let result = tokio::time::timeout(WAIT, attempt).await.unwrap().unwrap();
+    let status = rig.manager.status(&Rig::id("alpha")).unwrap();
+    let connected = status.state == McpState::Connected;
+    assert_eq!(
+        connected,
+        !rig.names().is_empty(),
+        "state {:?} disagrees with the registered tools",
+        status.state
+    );
+    assert_eq!(result.is_ok(), connected, "result {result:?} vs {status:?}");
+
+    // Whatever the outcome, the entry owns exactly what is running: disconnect clears
+    // all of it, and a reconnect owns exactly one new connection.
+    rig.manager.disconnect(&Rig::id("alpha")).await.unwrap();
+    assert!(rig.names().is_empty());
+    let before = server.fake.peers.lock().unwrap().len();
+    rig.connect("alpha").await.unwrap();
+    assert_eq!(server.fake.peers.lock().unwrap().len(), before + 1);
+    assert_eq!(rig.names().len(), 1);
+    rig.manager.shutdown().await;
 }
 
 /// Server fixture for the test above.

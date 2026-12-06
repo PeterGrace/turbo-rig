@@ -184,3 +184,36 @@ async fn a_failed_connect_kills_the_whole_group() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
+
+/// Red on the old stop: a lone server (no descendants) got KILL right after TERM, so its
+/// TERM handler never finished. The handler here needs a moment, then writes a marker.
+#[tokio::test]
+async fn a_term_handler_gets_time_to_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("cleaned");
+    // The handler spends 0.3s in shell builtins only, so the group has no other member
+    // to keep the old wait going: the leader itself is all that is left.
+    let script = format!(
+        "trap 't=${{EPOCHREALTIME/./}}; while [ \"${{EPOCHREALTIME/./}}\" -lt $((t+300000)) ]; do :; done; echo done > {m}; exit 0' TERM; sleep 300 & wait",
+        m = marker.display()
+    );
+    let limits = turbo_rig_core::config::LimitsPatch {
+        mcp_request_seconds: Some(1),
+        shutdown_grace_seconds: Some(2),
+        ..Default::default()
+    };
+    let rig = Rig::new(
+        json!({"local": {"transport":"stdio","command":"bash","args":["-c", script]}}),
+        limits,
+    );
+    // The handshake never completes, so the connect fails and the child is stopped.
+    assert!(rig.connect("local").await.is_err());
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !marker.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the TERM handler was killed before it finished"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}

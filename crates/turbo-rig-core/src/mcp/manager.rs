@@ -382,12 +382,38 @@ async fn connect(
             l.status = status(McpState::Connecting, generation)
         })
         .await;
+    // `establish` awaits only before it publishes, so dropping it on cancellation leaves
+    // nothing installed; cancelling the attempt as well stops anything it was waiting on.
     let result = tokio::select! { biased;
-        () = cancel.cancelled() => Err(McpError::new(McpErrorKind::Cancelled, "connection was cancelled")),
+        () = cancel.cancelled() => {
+            attempt.cancel();
+            Err(McpError::new(McpErrorKind::Cancelled, "connection was cancelled"))
+        }
         r = establish(inner, &spec, &executor, generation, &attempt) => r,
     };
     match result {
-        Ok(()) => Ok(()),
+        Ok(published) => {
+            // Establishment finished without an await after publication, so the connection
+            // is owned and running; the caller's token no longer applies. Only the
+            // announcements wait for queue space, and abandoning them loses nothing.
+            if published.rejected > 0 {
+                inner
+                    .emit(RuntimeEvent::Error(format!(
+                        "mcp {}: {} tool(s) refused (unsupported, oversized or colliding name or schema)",
+                        spec.id.0, published.rejected
+                    )))
+                    .await;
+            }
+            if let Some(status) = published.status {
+                inner
+                    .emit(RuntimeEvent::McpStatus {
+                        server: server.clone(),
+                        status,
+                    })
+                    .await;
+            }
+            Ok(())
+        }
         Err(error) => {
             let state = if error.kind() == McpErrorKind::Authentication {
                 McpState::AuthenticationRequired
@@ -408,14 +434,21 @@ async fn connect(
     }
 }
 
-/// Handshake, list, register and start the connection task.
+/// What `establish` left for the caller to announce.
+struct Published {
+    status: Option<ServerStatus>,
+    rejected: usize,
+}
+
+/// Handshake, list, register and start the connection task. Every await is before the
+/// connection is published; publication and release of the task are synchronous.
 async fn establish(
     inner: &Arc<Inner>,
     spec: &ServerSpec,
     executor: &GuardedExecutor,
     generation: u64,
     attempt: &CancellationToken,
-) -> Result<(), McpError> {
+) -> Result<Published, McpError> {
     let deadline = inner.limits.mcp_request;
     let token = match spec.auth {
         AuthMode::None => None,
@@ -435,7 +468,15 @@ async fn establish(
     // Installed before launching so a failed start still shows what the child said.
     let diagnostics = Arc::new(Diagnostics::default());
     inner.update(&spec.id, |l| l.diagnostics = Some(diagnostics.clone()));
-    let mut launched = transport::launch(spec, token, deadline, attempt, diagnostics).await?;
+    let mut launched = transport::launch(
+        spec,
+        token,
+        deadline,
+        attempt,
+        diagnostics,
+        inner.limits.shutdown_grace,
+    )
+    .await?;
     let connection = McpConnection::new(launched.service);
     let peer = connection.peer().clone();
     let listed = tokio::select! { biased;
@@ -496,25 +537,12 @@ async fn establish(
             ..status(McpState::Connected, generation)
         };
     });
-    if rejected > 0 {
-        inner
-            .emit(RuntimeEvent::Error(format!(
-                "mcp {}: {rejected} tool(s) refused (unsupported, oversized or colliding name or schema)",
-                spec.id.0
-            )))
-            .await;
-    }
-    if let Some(status) = published {
-        inner
-            .emit(RuntimeEvent::McpStatus {
-                server: spec.id.clone(),
-                status,
-            })
-            .await;
-    }
-    // Dropping `go` (the attempt was cancelled while delivering) releases the task too.
+    // Released with no await since the ownership was recorded.
     let _ = go.send(());
-    Ok(())
+    Ok(Published {
+        status: published,
+        rejected,
+    })
 }
 
 async fn disconnect(inner: &Arc<Inner>, server: &ServerId) -> Result<(), AppError> {
