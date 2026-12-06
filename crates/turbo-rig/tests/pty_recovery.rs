@@ -275,7 +275,21 @@ async fn a_hang_up_after_a_remote_write_never_repeats_it_on_resume() {
     let mut pty = setup.launch(&[]);
     ready(&pty);
     // Wait for the server to be connected: the MCP manager lists it.
-    pty.send(b"\x1bOR");
+    // F3 can arrive before the interface starts reading input; press it again until the
+    // dialog is drawn (it is never open while its title is absent, so a repeat cannot close it).
+    let deadline = std::time::Instant::now() + pty::WAIT;
+    while !pty.text().contains("MCP servers") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the MCP manager did not open:\n{}",
+            pty.text()
+        );
+        pty.send(b"\x1bOR");
+        let retry = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !pty.text().contains("MCP servers") && std::time::Instant::now() < retry {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
     pty.wait_text("onnected");
     // A lone Esc must reach the program as its own read, as a real keypress would.
     pty.send(b"\x1b");
