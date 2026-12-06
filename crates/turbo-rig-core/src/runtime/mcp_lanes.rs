@@ -43,7 +43,11 @@ impl McpLanes {
     }
 
     /// Token for a connect sent at `seq`, or `None` when a later disconnect overtook it.
-    pub(super) fn connect_token(&mut self, server: &ServerId, seq: u64) -> Option<CancellationToken> {
+    pub(super) fn connect_token(
+        &mut self,
+        server: &ServerId,
+        seq: u64,
+    ) -> Option<CancellationToken> {
         let lane = self.lane(server);
         (seq >= lane.floor).then(|| lane.connects.child_token())
     }
@@ -143,7 +147,11 @@ mod tests {
         );
         // A connect sent before the disconnect never runs; a later one does.
         assert!(lanes.connect_token(&alpha, 1).is_none());
-        assert!(lanes.connect_token(&alpha, 3).is_some_and(|t| !t.is_cancelled()));
+        assert!(
+            lanes
+                .connect_token(&alpha, 3)
+                .is_some_and(|t| !t.is_cancelled())
+        );
     }
 
     #[tokio::test]

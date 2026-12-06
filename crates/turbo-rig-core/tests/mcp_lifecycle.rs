@@ -191,7 +191,10 @@ async fn a_close_during_publication_is_announced_last() {
     let manager = rig.manager.clone();
     let mut attempt = tokio::spawn(async move {
         manager
-            .connect(&Rig::id("alpha"), tokio_util::sync::CancellationToken::new())
+            .connect(
+                &Rig::id("alpha"),
+                tokio_util::sync::CancellationToken::new(),
+            )
             .await
     });
     // Connecting fills the queue; the refused-tool Error waits, and the server exits.
@@ -214,7 +217,10 @@ async fn a_close_during_publication_is_announced_last() {
     }
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(statuses.last(), Some(&McpState::Failed), "{statuses:?}");
-    let failed = statuses.iter().position(|s| *s == McpState::Failed).unwrap();
+    let failed = statuses
+        .iter()
+        .position(|s| *s == McpState::Failed)
+        .unwrap();
     assert!(
         !statuses[failed..].contains(&McpState::Connected),
         "Connected announced after the loss: {statuses:?}"

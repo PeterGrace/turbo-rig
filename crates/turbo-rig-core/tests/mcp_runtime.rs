@@ -235,7 +235,11 @@ async fn new_session_reconnects_through_a_fresh_manager() {
         up && reset
     })
     .await;
-    assert_eq!(server.fake.peers.lock().unwrap().len(), 2, "no fresh session");
+    assert_eq!(
+        server.fake.peers.lock().unwrap().len(),
+        2,
+        "no fresh session"
+    );
     h.submit("one").await;
     h.auto_approve_until_finished().await;
     assert!(offers(&service, 0, "mcp__alpha__read"));
@@ -262,8 +266,10 @@ async fn reload_mcp_during_a_turn_waits_for_the_boundary() {
     h.send(RuntimeCommand::ReloadMcp).await;
     // Ordered after ReloadMcp, and refused at once: once it is answered, the reload was
     // taken (and deferred).
-    h.send(RuntimeCommand::SelectModel(support::selection("none", "none")))
-        .await;
+    h.send(RuntimeCommand::SelectModel(support::selection(
+        "none", "none",
+    )))
+    .await;
     h.until(|e| matches!(e, RuntimeEvent::Error(m) if m.contains("model selection")))
         .await;
     h.resolve(&call, turbo_rig_core::approval::ApprovalAction::AllowOnce)
@@ -273,7 +279,11 @@ async fn reload_mcp_during_a_turn_waits_for_the_boundary() {
         TurnOutcome::Completed
     );
     assert_eq!(server.fake.writes(), 1);
-    assert_eq!(server.fake.peers.lock().unwrap().len(), 1, "reconnected mid-turn");
+    assert_eq!(
+        server.fake.peers.lock().unwrap().len(),
+        1,
+        "reconnected mid-turn"
+    );
     assert!(
         h.trace
             .iter()
