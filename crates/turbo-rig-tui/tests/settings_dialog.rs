@@ -345,6 +345,31 @@ fn a_delayed_older_snapshot_does_not_roll_back_state_or_generation() {
     );
 }
 
+/// Two saved grants show generation 2; the reload after them installs 3 (the runtime keeps one
+/// increasing clock), so a settings reply fetched before the reload and delivered after it is
+/// older than the generation the reload announced and must not replace the reloaded state.
+#[test]
+fn an_older_settings_reply_delivered_after_a_reload_is_ignored() {
+    let mut app = TuiApp::new(snapshot_with(CONFIG, &[]));
+    let mut shown = snapshot_with(CONFIG, &[]);
+    shown.generation = 2;
+    app.set_snapshot(shown.clone());
+    let _ = app.update(RuntimeEvent::ConfigReloaded { generation: 3 });
+    let mut reloaded = snapshot_selecting("beta");
+    reloaded.generation = 3;
+    app.set_snapshot(reloaded);
+    app.set_snapshot(shown);
+    assert_eq!(
+        app.snapshot().settings.selected_model,
+        Some(sel("local", "beta")),
+        "the delayed generation-2 reply did not overwrite the reloaded settings"
+    );
+    open(&mut app);
+    set(&mut app, "local/alpha");
+    let (_, _, generation) = saved(&app.handle(key(KeyCode::Enter)));
+    assert_eq!(generation, 3, "the next save names the reloaded generation");
+}
+
 #[test]
 fn clearing_the_theme_is_refused_because_the_save_cannot_remove_it() {
     let config = format!("{CONFIG}\n[ui]\ntheme = \"dark\"\n");

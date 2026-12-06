@@ -4253,16 +4253,24 @@ dependencies = [
 name = "turbo-rig"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "clap",
  "crossterm",
  "futures",
+ "oauth2",
  "ratatui",
+ "rmcp",
+ "rustix",
+ "secrecy",
+ "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "turbo-rig-core",
  "turbo-rig-tui",
+ "url",
 ]
 
 [[package]]

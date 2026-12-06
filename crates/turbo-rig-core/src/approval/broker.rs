@@ -67,6 +67,13 @@ impl ApprovalBroker {
     pub fn generation(&self) -> Result<u64, AppError> {
         Ok(self.inner.lock()?.snapshot.generation)
     }
+    /// The gate's current settings, which include any grant an approval saved since the
+    /// runtime last reloaded.
+    /// # Errors
+    /// Returns an error if policy state is unavailable.
+    pub fn snapshot(&self) -> Result<ConfigSnapshot, AppError> {
+        Ok(self.inner.lock()?.snapshot.clone())
+    }
     /// Install the Auto evaluator. Trusted controller API, never a model tool. Consulted
     /// only in Auto mode, after dangerous bypass and explicit grants.
     /// # Errors

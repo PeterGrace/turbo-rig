@@ -83,6 +83,21 @@ fn list_sessions(cli: &Cli) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Completes on SIGHUP or SIGTERM. If the handlers cannot be installed it never completes.
+async fn terminal_closed() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut hangup), Ok(mut terminate)) = (
+        signal(SignalKind::hangup()),
+        signal(SignalKind::terminate()),
+    ) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = hangup.recv() => {}
+        _ = terminate.recv() => {}
+    }
+}
+
 /// Load settings, start the runtime and run the interface until the user exits.
 fn run(cli: &Cli) -> Result<(), AppError> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
@@ -123,7 +138,18 @@ fn run(cli: &Cli) -> Result<(), AppError> {
                 .send(RuntimeCommand::ResumeSession(SessionId(id.clone())))
                 .await?;
         }
+        // A closed terminal (SIGHUP) or a termination request must still stop the owned
+        // processes. Shutting the runtime down while the interface still drains its events
+        // ends the interface loop, which restores the terminal as on any other exit.
+        let watcher = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                terminal_closed().await;
+                let _ = handle.shutdown().await;
+            }
+        });
         let result = terminal::run_tui(snapshot, handle.clone(), receiver).await;
+        watcher.abort();
         let _ = handle.shutdown().await;
         result
     })

@@ -85,3 +85,22 @@ async fn persistent_save_transition_cannot_survive_a_second_intervening_generati
     assert_eq!(future.await.unwrap(), ToolOutcome::Denied);
     assert_eq!(f.count(), 1);
 }
+
+/// A frontend that asks the runtime for settings after an always-allow decision must see the
+/// grant and the generation the next change has to use, not the state from the last reload.
+#[tokio::test]
+async fn the_gate_snapshot_includes_a_grant_saved_by_an_approval() {
+    let mut f = Fixture::new(ApprovalMode::Ask, 64);
+    let before = f.broker.snapshot().unwrap();
+    assert!(before.settings.permissions.grants.is_empty());
+    let p = f.proposal("grant-me");
+    let job = f.start(p.clone(), CancellationToken::new());
+    assert_eq!(f.requested().await, p.id);
+    f.broker
+        .resolve(&p.id, ApprovalAction::AllowTool(Scope::Global), false)
+        .unwrap();
+    assert!(matches!(outcome(job).await, ToolOutcome::Success(_)));
+    let after = f.broker.snapshot().unwrap();
+    assert_eq!(after.generation, before.generation + 1);
+    assert_eq!(after.settings.permissions.grants.len(), 1);
+}
