@@ -497,3 +497,53 @@ async fn two_dangerous_project_settings_cannot_be_cleared_in_one_chain() {
             .dangerous
     );
 }
+
+/// Always-allow decisions save permission files through the gate and advance its generation
+/// past the last reload. The next reload must still install a strictly newer generation than
+/// anything a frontend has been shown, or the frontend would drop it as stale.
+#[tokio::test]
+async fn generations_stay_strictly_increasing_across_saved_grants_and_a_reload() {
+    use turbo_rig_core::approval::ApprovalAction;
+    let service = FakeService::scripted([
+        Step::tool("c1", "read_file", serde_json::json!({"path": "a.txt"})),
+        Step::tool(
+            "c2",
+            "shell",
+            serde_json::json!({"command": "true", "cwd": "."}),
+        ),
+        Step::text("done"),
+    ]);
+    let mut h = Harness::start(Setup::new(&service));
+    std::fs::write(h.project.join("a.txt"), "text\n").unwrap();
+    let mut seen = vec![h.handle.settings().await.unwrap().generation];
+    h.submit("go").await;
+    for _ in 0..2 {
+        let call = h.approval_request().await;
+        h.resolve(&call, ApprovalAction::AllowTool(Scope::Global))
+            .await;
+    }
+    h.until(|e| matches!(e, RuntimeEvent::TurnFinished { .. }))
+        .await;
+    let after_grants = h.handle.settings().await.unwrap();
+    assert_eq!(after_grants.settings.permissions.grants.len(), 2);
+    seen.push(after_grants.generation);
+    // A save through the frontend's generation reloads from disk.
+    let (_, outcome) = save(
+        &mut h,
+        Scope::Global,
+        provider_patch(),
+        after_grants.generation,
+    )
+    .await;
+    let reloaded = outcome.expect("the save at the shown generation is accepted");
+    let settled = h.handle.settings().await.unwrap().generation;
+    seen.extend([reloaded, settled]);
+    assert!(
+        seen[0] < seen[1] && seen[1] < seen[2] && seen[2] == seen[3],
+        "generations must strictly increase and settle: {seen:?}"
+    );
+    // The same holds for a new session and a plain reload.
+    h.send(RuntimeCommand::NewSession).await;
+    h.until(|e| matches!(e, RuntimeEvent::SessionReset)).await;
+    assert!(h.handle.settings().await.unwrap().generation > settled);
+}

@@ -297,6 +297,7 @@ impl Runtime {
             cancel_floor: 0,
             active: None,
             needs_new_session: false,
+            written: None,
             next_turn: 1,
             next_call: Arc::new(AtomicU64::new(1)),
             grace: limits.shutdown_grace,
@@ -576,6 +577,9 @@ struct Actor {
     cancel_floor: u64,
     active: Option<ActiveTurn>,
     needs_new_session: bool,
+    /// The generation a settings save already advanced the gate's store to; the reload that
+    /// follows installs exactly that (or the next one up), not one more.
+    written: Option<u64>,
     next_turn: u64,
     next_call: Arc<AtomicU64>,
     grace: Duration,
@@ -699,6 +703,7 @@ impl Actor {
                     Ok(gate) if gate.generation > self.config.snapshot.generation => gate,
                     _ => self.config.snapshot.clone(),
                 };
+                debug_assert_eq!(snapshot.generation, self.generation());
                 let _ = reply.send(snapshot);
             }
         }
@@ -893,7 +898,13 @@ impl Actor {
         if self.active.is_some() {
             return self.settings_result(action, Err(SettingsError::Busy));
         }
-        match write(&self.host.broker) {
+        let before = self.generation();
+        let outcome = write(&self.host.broker);
+        let after = self.generation();
+        if after > before {
+            self.written = Some(after);
+        }
+        match outcome {
             Ok(_) => self.after_write(action, seq, None).await,
             Err(error) => {
                 let reason = settings_error(&error);
@@ -1266,20 +1277,34 @@ impl Actor {
     }
 
     /// Load settings from disk and bind a fresh gate to them. Failure keeps the current gate.
-    fn fresh_host(&self) -> Result<(ConfigSnapshot, Host, Arc<dyn ModelSource>), AppError> {
+    fn fresh_host(&mut self) -> Result<(ConfigSnapshot, Host, Arc<dyn ModelSource>), AppError> {
         let snapshot = ConfigLoader::load(&self.config.paths, &self.config.env, &self.config.cli)?;
         self.host_for(snapshot)
+    }
+
+    /// The newest generation in play: always-allow decisions save through the gate's store and
+    /// advance it past the last installed snapshot, so every new generation (reload, new
+    /// session, resume, project approval) must start from the larger of the two to stay
+    /// strictly increasing, and `Settings` reports the same one.
+    fn generation(&self) -> u64 {
+        let gate = self.host.broker.generation().unwrap_or(0);
+        gate.max(self.config.snapshot.generation)
     }
 
     /// Build a host for `snapshot`. This publishes the approval mode and reconfigures the
     /// shared OAuth service, so call it only once the result will be installed.
     fn host_for(
-        &self,
+        &mut self,
         mut snapshot: ConfigSnapshot,
     ) -> Result<(ConfigSnapshot, Host, Arc<dyn ModelSource>), AppError> {
         // The loader starts at 0; every reload (including a resume) must install a new
         // generation, so a command prepared before it is stale.
-        snapshot.generation = self.config.snapshot.generation.saturating_add(1);
+        snapshot.generation = match self.written.take() {
+            // A save advanced the gate past everything a frontend was shown: that is the new
+            // generation (never below the next one after the installed snapshot).
+            Some(written) => written.max(self.config.snapshot.generation.saturating_add(1)),
+            None => self.generation().saturating_add(1),
+        };
         let (host, source) = build_host(
             &self.config,
             &snapshot,
