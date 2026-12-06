@@ -19,10 +19,6 @@ use crate::render::LineKind;
 const MAX_ID: usize = 32;
 const CREDENTIAL_HELP: &str = "Credential variable must be the NAME of an environment variable (A-Z, 0-9, _), not the secret itself. The value was cleared.";
 
-#[allow(
-    clippy::large_enum_variant,
-    reason = "one short-lived value per open dialog"
-)]
 /// Arguments are edited as a JSON list of strings, so spaces and empty arguments survive.
 fn parse_args(text: &str) -> Result<Vec<String>, String> {
     let text = text.trim();
@@ -33,6 +29,10 @@ fn parse_args(text: &str) -> Result<Vec<String>, String> {
         .map_err(|_| "Arguments must be a JSON list of strings, e.g. [\"--flag\", \"a b\"].".into())
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one short-lived value per open dialog"
+)]
 enum Mode {
     List,
     Edit {
