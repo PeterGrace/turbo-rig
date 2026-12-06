@@ -443,6 +443,7 @@ fn git_boolean(value: &std::ffi::OsStr) -> Result<bool, ()> {
         Some(b'g' | b'G') => (&value[..value.len() - 1], 1_i64 << 30),
         _ => (value, 1),
     };
+    let sign = if value.starts_with('-') { -1 } else { 1 };
     let digits = value
         .strip_prefix('-')
         .or_else(|| value.strip_prefix('+'))
@@ -465,10 +466,11 @@ fn git_boolean(value: &std::ffi::OsStr) -> Result<bool, ()> {
     if digits.starts_with(['+', '-']) {
         return Err(());
     }
-    // Git bounds the magnitude to INT_MAX even for negative values.
+    // Fixed signed-i32 contract, including MIN; older Git rejected its magnitude.
     let number = i64::from_str_radix(digits, radix)
         .map_err(|_| ())?
         .checked_mul(scale)
+        .and_then(|number| number.checked_mul(sign))
         .ok_or(())?;
     Ok(i32::try_from(number).map_err(|_| ())? != 0)
 }
@@ -1128,66 +1130,105 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn nosystem_numeric_contract_has_signed_32_bit_bounds() {
+        for value in [
+            "2147483647",
+            "-2147483647",
+            "-2147483648",
+            "-2097152k",
+            "-2048M",
+            "-2g",
+            "-0x80000000",
+            "-020000000000",
+            "-0b10000000000000000000000000000000",
+        ] {
+            assert_eq!(
+                git_boolean(std::ffi::OsStr::new(value)),
+                Ok(true),
+                "{value}"
+            );
+        }
+        for value in [
+            "2147483648",
+            "-2147483649",
+            "2097152k",
+            "-2097153k",
+            "2048m",
+            "-2049m",
+            "2g",
+            "-3g",
+            "0x80000000",
+            "-0x80000001",
+            "-020000000001",
+            "-0b10000000000000000000000000000001",
+            "9223372036854775807g",
+            "-9223372036854775808g",
+        ] {
+            assert!(git_boolean(std::ffi::OsStr::new(value)).is_err(), "{value}");
+        }
+    }
+
+    #[test]
     fn nosystem_boolean_matches_git_and_revalidates_system_inputs() {
         const CHILD: &str = "TURBO_RIG_NOSYSTEM_BOOLEAN";
         if std::env::var_os(CHILD).is_none() {
             let mut failures = Vec::new();
-            for value in [
-                "",
-                "false",
-                "FALSE",
-                "no",
-                "No",
-                "off",
-                "OFF",
-                "0",
-                "00",
-                "-0",
-                "+0",
-                "true",
-                "TRUE",
-                "yes",
-                "on",
-                "1",
-                "2",
-                "-1",
-                "+1",
-                "01",
-                "0x0",
-                "0x1",
-                "1k",
-                " 0",
-                "0 ",
-                "invalid",
-                "2147483648",
-                "-2147483648",
-                "08",
-                "1M",
-                "-2g",
-                "-2147483647",
-                "0x+1",
-                "0x-1",
-                "+-1",
-                "0x",
-                "-0x0",
-                "0K",
-                "-0M",
-                "2g",
-                "0b0",
-                "0B0",
-                "-0b0",
-                "+0b0",
-                "0b1",
-                "0B1",
-                "-0b1",
-                "0b1k",
-                "0b2",
-                "0b",
-                "0b-1",
-                "0b+1",
-                "0b1111111111111111111111111111111",
-                "0b10000000000000000000000000000000",
-                "0b10g",
+            for (value, expected) in [
+                ("", Some(false)),
+                ("false", Some(false)),
+                ("FALSE", Some(false)),
+                ("no", Some(false)),
+                ("No", Some(false)),
+                ("off", Some(false)),
+                ("OFF", Some(false)),
+                ("0", Some(false)),
+                ("00", Some(false)),
+                ("-0", Some(false)),
+                ("+0", Some(false)),
+                ("true", Some(true)),
+                ("TRUE", Some(true)),
+                ("yes", Some(true)),
+                ("on", Some(true)),
+                ("1", Some(true)),
+                ("2", Some(true)),
+                ("-1", Some(true)),
+                ("+1", Some(true)),
+                ("01", Some(true)),
+                ("0x0", Some(false)),
+                ("0x1", Some(true)),
+                ("1k", Some(true)),
+                (" 0", Some(false)),
+                ("0 ", None),
+                ("invalid", None),
+                ("2147483648", None),
+                ("-2147483648", Some(true)),
+                ("08", None),
+                ("1M", Some(true)),
+                ("-2g", Some(true)),
+                ("-2147483647", Some(true)),
+                ("0x+1", None),
+                ("0x-1", None),
+                ("+-1", None),
+                ("0x", None),
+                ("-0x0", Some(false)),
+                ("0K", Some(false)),
+                ("-0M", Some(false)),
+                ("2g", None),
+                ("0b0", Some(false)),
+                ("0B0", Some(false)),
+                ("-0b0", Some(false)),
+                ("+0b0", Some(false)),
+                ("0b1", Some(true)),
+                ("0B1", Some(true)),
+                ("-0b1", Some(true)),
+                ("0b1k", Some(true)),
+                ("0b2", None),
+                ("0b", None),
+                ("0b-1", None),
+                ("0b+1", None),
+                ("0b1111111111111111111111111111111", Some(true)),
+                ("0b10000000000000000000000000000000", None),
+                ("0b10g", None),
             ] {
                 let dir = tempfile::tempdir().unwrap();
                 std::fs::write(dir.path().join("global"), "").unwrap();
@@ -1195,6 +1236,7 @@ mod tests {
                     .args(["--exact", "tools::search::tests::nosystem_boolean_matches_git_and_revalidates_system_inputs", "--nocapture"])
                     .env(CHILD, dir.path()).env("HOME", dir.path()).env("XDG_CONFIG_HOME", dir.path())
                     .env("GIT_CONFIG_NOSYSTEM", value)
+                    .env("TURBO_RIG_NOSYSTEM_EXPECTED", match expected { Some(true) => "true", Some(false) => "false", None => "invalid" })
                     .env("GIT_CONFIG_SYSTEM", dir.path().join("system"))
                     .env("GIT_CONFIG_GLOBAL", dir.path().join("global"))
                     .env_remove("GIT_CONFIG_COUNT").env_remove("GIT_CONFIG_PARAMETERS")
@@ -1219,17 +1261,52 @@ mod tests {
         std::fs::write(&excludes, "private.txt\n").unwrap();
         let config = format!("[core]\n excludesFile = {}\n", excludes.display());
         std::fs::write(base.join("system"), &config).unwrap();
-        let git = std::process::Command::new("git")
-            .args(["config", "--get", "core.excludesFile"])
-            .current_dir(&root)
-            .output()
-            .unwrap();
-        let enabled = match git.status.code() {
-            Some(0) => Some(true),
-            Some(1) => Some(false),
-            Some(128) => None,
-            other => panic!("unexpected Git result: {other:?}"),
+        let expected = match std::env::var("TURBO_RIG_NOSYSTEM_EXPECTED")
+            .unwrap()
+            .as_str()
+        {
+            "true" => Some(true),
+            "false" => Some(false),
+            "invalid" => None,
+            other => panic!("invalid fixture expectation: {other}"),
         };
+        let value = std::env::var("GIT_CONFIG_NOSYSTEM").unwrap();
+        // Native Git versions disagree at numeric bounds and libc-dependent bases.
+        // The explicit table governs all cases; only common cases use Git as oracle.
+        if matches!(
+            value.as_str(),
+            "" | "false"
+                | "FALSE"
+                | "no"
+                | "No"
+                | "off"
+                | "OFF"
+                | "0"
+                | "true"
+                | "TRUE"
+                | "yes"
+                | "on"
+                | "1"
+                | "-1"
+                | "invalid"
+        ) {
+            let git = std::process::Command::new("git")
+                .args(["config", "--get", "core.excludesFile"])
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert_eq!(
+                git.status.code(),
+                Some(match expected {
+                    Some(false) => 0,
+                    Some(true) => 1,
+                    None => 128,
+                }),
+                "Git disagrees for {value:?}: {}",
+                String::from_utf8_lossy(&git.stderr)
+            );
+        }
+        let enabled = expected.map(|no_system| !no_system);
         for name in ["search", "glob"] {
             std::fs::write(base.join("system"), &config).unwrap();
             let args = json!({"pattern":if name == "search" { "needle" } else { "*" }});
