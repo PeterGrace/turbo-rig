@@ -22,7 +22,7 @@
 
 ## Turn events
 
-Per call the order is `ToolProposed`, `ApprovalRequested`, `ApprovalDecision`, `ToolStarted`, `ToolFinished`. `ToolStarted` follows a final allow decision and is never emitted for a denied or cancelled call. `TextDelta` and `ToolOutput` are best-effort and coalesced; `AssistantMessage`, `ToolFinished` and `TurnFinished` are lossless and authoritative until shutdown begins, after which undelivered events are abandoned.
+Per call the order is `ToolProposed`, `ApprovalRequested`, `ApprovalDecision`, `ToolStarted`, `ToolFinished`. `ToolStarted` follows a final allow decision and is never emitted for a denied or cancelled call. `TextDelta` and `ToolOutput` are best-effort and coalesced; `AssistantMessage`, `ToolFinished` and `TurnFinished` are lossless and authoritative until shutdown begins (a send cancelled by `Cancel` is re-emitted during settlement), after which undelivered events are abandoned.
 
 `TurnOutcome` is `Completed`, `Cancelled`, `Failed`, `ToolBudgetExceeded`, `ContextExhausted` or `UnsupportedContent`. After `UnsupportedContent` the runtime emits `NewSessionRequired` and refuses submissions until `NewSession`. `ContextExhausted` discards nothing: history is unchanged and no model call is made.
 
@@ -45,3 +45,11 @@ TextDelta "All " / "done." -> AssistantMessage "All done." -> TurnFinished Compl
 ```
 
 Set `TURBO_RIG_TRACE_OUT=<file>` when running that test to capture the full trace.
+
+## Inspecting a pending approval
+
+`ApprovalRequested` carries only a call ID. `RuntimeHandle::proposal(&CallId)` returns the exact pending `ToolProposal` (arguments, cwd, preview) from the current gate, or `None` once the call is resolved, cancelled or unknown. It is transient and never part of event history.
+
+## Session window during a turn
+
+Buffered assistant text counts against the session window as it streams. Crossing the window ends the turn as `ContextExhausted`, discards the unretained partial text, and keeps already accepted history.

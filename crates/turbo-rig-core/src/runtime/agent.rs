@@ -177,6 +177,7 @@ impl ToolCtx {
                 Finished {
                     status,
                     content: content.clone(),
+                    emitted: false,
                 },
             );
         }
@@ -188,6 +189,12 @@ impl ToolCtx {
                 content,
             })
             .await;
+        // Only after the send completed: a cancelled send leaves it for settlement to emit.
+        if let Ok(mut map) = self.finished.lock()
+            && let Some(f) = map.get_mut(call)
+        {
+            f.emitted = true;
+        }
     }
 
     fn cwd(&self, name: &str, args: &Value) -> Option<PathBuf> {

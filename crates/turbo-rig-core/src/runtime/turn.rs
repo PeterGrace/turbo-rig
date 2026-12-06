@@ -59,7 +59,7 @@ fn settle(ctx: &ToolCtx, rec: &TurnRecorder<'_>, cancelled: bool) -> Vec<Settled
                     call,
                     status: f.status,
                     content: f.content,
-                    already_emitted: true,
+                    already_emitted: f.emitted,
                     cleanup: false,
                 }
             } else if !started || announced {
@@ -163,7 +163,16 @@ pub(super) async fn run_turn(
         });
         for event in observed {
             match event {
-                Observed::Text(delta) => coalescer.push(&ctx, &delta),
+                Observed::Text(delta) => {
+                    if history_bytes + rec.bytes() > limits.session_window_bytes {
+                        // Stop before the oversized reply is retained; accepted history stays.
+                        rec.discard_text();
+                        coalescer.pending.clear();
+                        outcome = TurnOutcome::ContextExhausted;
+                        break 'turn;
+                    }
+                    coalescer.push(&ctx, &delta);
+                }
                 Observed::AssistantText(text) => {
                     coalescer.pending.clear();
                     ctx.hub
@@ -245,6 +254,7 @@ pub(super) async fn run_turn(
             Finished {
                 status: s.status,
                 content,
+                emitted: true,
             },
         );
     }
@@ -252,6 +262,7 @@ pub(super) async fn run_turn(
         answers.remove(call).unwrap_or(Finished {
             status: ToolStatus::NotExecuted,
             content: "not run".into(),
+            emitted: true,
         })
     });
     let (records, flushed) = rec.into_records();

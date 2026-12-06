@@ -180,6 +180,8 @@ impl History {
 pub(super) struct Finished {
     pub status: ToolStatus,
     pub content: String,
+    /// True once the `ToolFinished` event was accepted by the event queue.
+    pub emitted: bool,
 }
 
 struct Pending {
@@ -237,8 +239,14 @@ impl<'a> TurnRecorder<'a> {
         }
     }
 
+    /// Retained bytes, including assistant text not yet flushed to a record.
     pub(super) fn bytes(&self) -> usize {
-        self.bytes
+        self.bytes + self.text.len()
+    }
+
+    /// Drop buffered assistant text (it crossed the session window and is not retained).
+    pub(super) fn discard_text(&mut self) {
+        self.text.clear();
     }
 
     fn push(&mut self, record: Record) {

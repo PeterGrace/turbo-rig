@@ -382,3 +382,52 @@ async fn provider_failure_after_dispatch_does_not_rerun_the_tool() {
     );
     h.handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn text_only_reply_larger_than_the_window_is_not_retained() {
+    let service = FakeService::scripted([Step::chunks(&[&"a".repeat(3000), &"b".repeat(3000)])]);
+    let mut setup = Setup::new(&service);
+    setup.limits.session_window_bytes = Some(4096);
+    let mut h = Harness::start(setup);
+    h.submit("hi").await;
+    h.until(|e| {
+        matches!(
+            e,
+            RuntimeEvent::TurnFinished {
+                outcome: TurnOutcome::ContextExhausted,
+                ..
+            }
+        )
+    })
+    .await;
+    let history = h.handle.history().await.unwrap();
+    assert!(history.bytes() <= 4096, "{}", history.bytes());
+    assert_eq!(
+        history.records().len(),
+        1,
+        "only the accepted user record remains"
+    );
+    h.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn partial_stream_crossing_the_window_stops_the_turn_midway() {
+    let service = FakeService::scripted([Step::partial_then_hang(&"a".repeat(5000))]);
+    let mut setup = Setup::new(&service);
+    setup.limits.session_window_bytes = Some(4096);
+    let mut h = Harness::start(setup);
+    h.submit("hi").await;
+    // The stream never finishes; only the window check can end this turn.
+    h.until(|e| {
+        matches!(
+            e,
+            RuntimeEvent::TurnFinished {
+                outcome: TurnOutcome::ContextExhausted,
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(h.handle.history().await.unwrap().bytes() <= 4096);
+    h.handle.shutdown().await.unwrap();
+}

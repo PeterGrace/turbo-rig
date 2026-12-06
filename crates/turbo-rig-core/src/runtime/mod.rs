@@ -26,8 +26,8 @@ use self::{
     turn::TurnReport,
 };
 use crate::{
-    AppError, AppFuture, ModelSelection, RuntimeCommand, RuntimeEvent, TurnId, TurnOutcome,
-    approval::Decision,
+    AppError, AppFuture, CallId, ModelSelection, RuntimeCommand, RuntimeEvent, TurnId, TurnOutcome,
+    approval::{Decision, ToolProposal},
     config::{CliOverrides, ConfigLoader, ConfigPaths, ConfigSnapshot, ConfigStore, EnvOverrides},
     providers::ProviderRegistry,
 };
@@ -113,6 +113,7 @@ impl Hub {
 enum Message {
     Command(RuntimeCommand),
     History(tokio::sync::oneshot::Sender<History>),
+    Proposal(CallId, tokio::sync::oneshot::Sender<Option<ToolProposal>>),
 }
 
 /// Entry point for the headless runtime.
@@ -269,6 +270,20 @@ impl RuntimeHandle {
         })
     }
 
+    /// The exact pending proposal (arguments, cwd, preview) for an approval being shown.
+    /// Transient: `None` once the call is resolved, cancelled, or unknown.
+    pub fn proposal(&self, call: &CallId) -> AppFuture<'_, Option<ToolProposal>> {
+        let call = call.clone();
+        Box::pin(async move {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.post(Message::Proposal(call, tx)).await?;
+            tokio::time::timeout(self.send_timeout, rx)
+                .await
+                .map_err(|_| AppError::RuntimeUnavailable)?
+                .map_err(|_| AppError::RuntimeUnavailable)
+        })
+    }
+
     /// Cancel the work in flight, clean up owned processes, and stop. Idempotent.
     pub fn shutdown(&self) -> AppFuture<'_, ()> {
         Box::pin(async move {
@@ -338,6 +353,9 @@ impl Actor {
                     None | Some(Message::Command(RuntimeCommand::Shutdown)) => break,
                     Some(Message::Command(command)) => self.command(command).await,
                     Some(Message::History(reply)) => { let _ = reply.send(self.history.clone()); }
+                    Some(Message::Proposal(call, reply)) => {
+                        let _ = reply.send(self.host.broker.proposal(&call).ok().flatten());
+                    }
                 },
                 result = turn_done => self.finish_turn(result).await,
             }
