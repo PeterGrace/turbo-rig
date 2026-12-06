@@ -119,7 +119,6 @@ pub(super) struct Launched {
     pub service: RunningService<RoleClient, Handler>,
     pub changed: Arc<Notify>,
     pub child: Option<OwnedChild>,
-    pub diagnostics: Arc<Diagnostics>,
 }
 
 fn client_config() -> ClientConfig {
@@ -158,13 +157,13 @@ pub(super) async fn launch(
     token: Option<SecretString>,
     deadline: Duration,
     cancel: &tokio_util::sync::CancellationToken,
+    diagnostics: Arc<Diagnostics>,
 ) -> Result<Launched, McpError> {
     let changed = Arc::new(Notify::new());
     let handler = Handler {
         config: client_config(),
         changed: changed.clone(),
     };
-    let diagnostics = Arc::new(Diagnostics::default());
     match &spec.endpoint {
         Endpoint::Stdio { command, args } => {
             let mut cmd = tokio::process::Command::new(command);
@@ -198,8 +197,27 @@ pub(super) async fn launch(
             let pid = child.id().and_then(|id| Pid::from_raw(id.try_into().ok()?));
             let sink = diagnostics.clone();
             let stderr_task = tokio::spawn(async move {
-                let mut lines = tokio::io::BufReader::new(stderr).split(b'\n');
-                while let Ok(Some(line)) = lines.next_segment().await {
+                // Keep at most one line's worth of bytes; the rest of a long line is dropped
+                // as it is read, so memory stays bounded whatever the child writes.
+                let mut reader = tokio::io::BufReader::new(stderr);
+                let mut line: Vec<u8> = Vec::new();
+                while let Ok(chunk) = reader.fill_buf().await {
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    let (used, ended) = match chunk.iter().position(|b| *b == b'\n') {
+                        Some(at) => (at + 1, true),
+                        None => (chunk.len(), false),
+                    };
+                    let room = MAX_DIAGNOSTIC_BYTES.saturating_sub(line.len());
+                    line.extend_from_slice(&chunk[..room.min(used - usize::from(ended))]);
+                    reader.consume(used);
+                    if ended {
+                        sink.push(&line);
+                        line.clear();
+                    }
+                }
+                if !line.is_empty() {
                     sink.push(&line);
                 }
             });
@@ -213,7 +231,6 @@ pub(super) async fn launch(
                     service,
                     changed,
                     child: Some(owned),
-                    diagnostics,
                 }),
                 Err(error) => {
                     owned.stop(Duration::from_millis(200)).await;
@@ -232,7 +249,6 @@ pub(super) async fn launch(
                 service,
                 changed,
                 child: None,
-                diagnostics,
             })
         }
     }

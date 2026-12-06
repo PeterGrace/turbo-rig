@@ -432,10 +432,10 @@ async fn establish(
             token
         }
     };
-    let mut launched = transport::launch(spec, token, deadline, attempt).await?;
-    inner.update(&spec.id, |l| {
-        l.diagnostics = Some(launched.diagnostics.clone())
-    });
+    // Installed before launching so a failed start still shows what the child said.
+    let diagnostics = Arc::new(Diagnostics::default());
+    inner.update(&spec.id, |l| l.diagnostics = Some(diagnostics.clone()));
+    let mut launched = transport::launch(spec, token, deadline, attempt, diagnostics).await?;
     let connection = McpConnection::new(launched.service);
     let peer = connection.peer().clone();
     let listed = tokio::select! { biased;

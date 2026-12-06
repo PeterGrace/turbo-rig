@@ -113,3 +113,21 @@ async fn a_child_that_is_not_an_mcp_server_times_out_visibly() {
     assert_eq!(status.state, McpState::Failed);
     assert_eq!(status.error.unwrap().kind(), McpErrorKind::Timeout);
 }
+
+#[tokio::test]
+async fn an_endless_stderr_line_stays_bounded() {
+    let sh = r#"head -c 2000000 /dev/zero | tr '\0' x >&2; echo >&2; echo after >&2; sleep 30"#;
+    let limits = turbo_rig_core::config::LimitsPatch {
+        mcp_request_seconds: Some(1),
+        shutdown_grace_seconds: Some(1),
+        ..Default::default()
+    };
+    let rig = Rig::new(
+        json!({"local": {"transport":"stdio","command":"sh","args":["-c", sh]}}),
+        limits,
+    );
+    assert!(rig.connect("local").await.is_err());
+    let lines = rig.manager.diagnostics(&Rig::id("local"));
+    assert!(lines.iter().any(|l| l == "after"), "{}", lines.len());
+    assert!(lines.iter().all(|l| l.len() <= 512));
+}

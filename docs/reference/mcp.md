@@ -26,7 +26,7 @@ There are no automatic retries: connect and listing are bounded by `mcp_request_
 
 `model_name(server, tool)` is `mcp__<server>__<tool>`, at most 64 characters, with tool characters `A-Za-z0-9_-`. A tool whose name does not fit is refused and counted in `rejected_tools`; names are never truncated. The mapping is injective, and `parse_model_name` reverses it. The same tool name on two servers stays two tools.
 
-Listing is bounded (64 pages, 512 tools, 128 KiB per schema) and fails closed: a repeated cursor, duplicate names, too many tools or a timeout leaves the server `Failed` with no tools registered. `tools/list_changed` re-lists; new or changed tools register again (which invalidates their pending approvals), removed tools unregister, unchanged tools are untouched.
+Listing is bounded (64 pages, 512 tools) and fails closed: a repeated cursor, duplicate names, too many tools or a timeout leaves the server `Failed` with no tools registered. A tool whose schema exceeds 128 KiB is refused alone (counted in `rejected_tools`). `tools/list_changed` re-lists; new or changed tools register again (which invalidates their pending approvals), removed tools unregister, unchanged tools are untouched.
 
 ## Guarded execution
 
@@ -36,7 +36,7 @@ After dispatch, a request is never replayed. A JSON-RPC error or `isError` resul
 
 ## Processes and diagnostics
 
-A stdio child starts with a cleared environment (only `PATH`, `HOME`, `LANG`, `TMPDIR`, `SYSTEMROOT` and the credential variable), in its own process group. Stdout carries the protocol (lines that are not JSON are skipped); stderr is kept as a bounded ring of 32 sanitized lines of at most 512 bytes (`McpManager::diagnostics`), never sent as events. Disconnect and shutdown wait one grace for a voluntary exit, then terminate and kill the group.
+A stdio child starts with a cleared environment (only `PATH`, `HOME`, `LANG`, `TMPDIR`, `SYSTEMROOT` and the credential variable), in its own process group. Stdout carries the protocol (lines that are not JSON are skipped); stderr is kept as a bounded ring of 32 lines of at most 512 bytes (longer lines are cut as they are read), with control characters removed but no other redaction (`McpManager::diagnostics`), never sent as events. Disconnect and shutdown wait one grace for a voluntary exit, then terminate and kill the group.
 
 ## Runtime commands
 
