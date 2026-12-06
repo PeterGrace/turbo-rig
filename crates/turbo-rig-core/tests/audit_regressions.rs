@@ -1,3 +1,5 @@
+#[path = "support/concurrent_provider.rs"]
+mod concurrent_provider;
 #[path = "support/providers.rs"]
 mod support;
 
@@ -299,48 +301,78 @@ async fn streaming_error_envelope_does_not_expose_credential() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn simultaneous_refresh_for_same_alias_is_serialized() {
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let count = calls.clone();
-    let server = support::FakeServer::new(move |_| {
-        let n = count.fetch_add(1, Ordering::SeqCst);
-        if n == 0 {
-            entered_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(2));
-        }
-        (200, format!("{{\"data\":[{{\"id\":\"model-{n}\"}}]}}"))
-    });
+    let mut server = concurrent_provider::ConcurrentServer::new();
+    let other_server =
+        support::FakeServer::new(|_| (200, r#"{"data":[{"id":"independent"}]}"#.into()));
     let mut config = support::snapshot();
     let name = ProviderName("local".into());
     config
         .settings
         .providers
         .insert(name.clone(), configured("llamacpp", &server.url(), false));
+    let other = ProviderName("other".into());
+    config.settings.providers.insert(
+        other.clone(),
+        configured("llamacpp", &other_server.url(), false),
+    );
     let registry = ProviderRegistry::from_config(&config).unwrap();
     let first = registry.list(&name, CancellationToken::new());
-    let second = async {
-        tokio::task::spawn_blocking(move || {
-            entered_rx.recv_timeout(Duration::from_secs(1)).unwrap()
-        })
-        .await
-        .unwrap();
+    let scenario = async {
+        let arrivals = server.arrivals.clone();
+        assert_eq!(
+            tokio::task::spawn_blocking(move || arrivals
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap())
+            .await
+            .unwrap(),
+            0
+        );
         let second = registry.list(&name, CancellationToken::new());
         tokio::pin!(second);
+        // Poll the second request before waiting for the independently served alias.
+        assert!(futures::poll!(&mut second).is_pending());
+        let independent = tokio::time::timeout(
+            Duration::from_secs(2),
+            registry.list(&other, CancellationToken::new()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(independent.entries[0].id, "independent");
+        let observe = tokio::task::spawn_blocking(move || {
+            let reached = server
+                .arrivals
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_millis(250));
+            server.release();
+            (reached, server)
+        });
+        let (observation, second) = tokio::join!(observe, second);
+        let (arrivals, returned) = observation.unwrap();
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut second)
-                .await
-                .is_err()
+            matches!(arrivals, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            "second same-alias request reached server before release"
         );
-        release_tx.send(()).unwrap();
-        second.await.unwrap()
+        let second = second.unwrap();
+        assert_eq!(
+            returned
+                .arrivals
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap(),
+            1
+        );
+        second
     };
-    let (first, second) = tokio::join!(first, second);
+    let (first, second) = tokio::join!(first, scenario);
     assert_eq!(first.unwrap().entries[0].id, "model-0");
     assert_eq!(second.entries[0].id, "model-1");
     let cancelled = CancellationToken::new();
     cancelled.cancel();
     let cached = registry.list(&name, cancelled).await.unwrap();
     assert_eq!(cached.entries[0].id, "model-1");
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

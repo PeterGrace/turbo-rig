@@ -60,7 +60,13 @@ status; missing credentials and 401/403 are failures, not manual fallback.
 Responses and provider errors are not copied into inventory diagnostics. Completion
 error bodies and response headers are discarded; recognized in-band errors are
 blocked before Rig can log their contents. Streaming completion frames are
-bounded to 2 MiB, and provider request IDs are not retained.
+bounded to 2 MiB, and provider request IDs are not retained. For NDJSON,
+the bound counts each line's wire bytes excluding its LF or CRLF terminator.
+For SSE, Rig bounds bytes held while parsing an event: unfinished line bytes,
+decoded data and its joining newline, event type, and retained event IDs. For a
+single ASCII `data: ` line without event or ID fields split before its line
+terminator, the largest accepted line is 2 MiB including `data: ` and the JSON,
+excluding CR/LF separators; larger accumulated lines are rejected.
 
 Known non-completion types from listings or exact Rig catalog matches are filtered;
 other model types remain unknown. A single-page listing is not an allowlist:
