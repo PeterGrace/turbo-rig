@@ -25,7 +25,7 @@ model = "example-model"
 
 `mcp.json` has a `mcpServers` object. Each entry has `transport: "stdio"` with `command`, optional `args`, `enabled`, `auth` and `credential`; or `transport: "http"` with `url`, optional `enabled`, `auth`, `credential`, `client_id`, `redirect_uri`, and `scopes`. Credentials are environment-variable names, not secrets. `auth` is `none` (default), `bearer` (token read from the `credential` variable) or `oauth` (HTTP only). Configuration only describes servers; connecting them is covered in [the MCP reference](mcp.md).
 
-`permissions.toml` contains `dangerous` and an optional `[[grants]]` list. Grants carry `source_kind`, `source_id`, optional `tool`, `source_fingerprint`, and optional `schema_fingerprint`. Policy enforcement is implemented separately. `prompts/auto-approval.md` holds an optional evaluator prompt.
+`permissions.toml` contains `dangerous` and an optional `[[grants]]` list. Grants carry `source_kind`, `source_id`, optional `tool`, `source_fingerprint`, and optional `schema_fingerprint`. Policy enforcement is implemented separately. `prompts/auto-approval.md` holds an optional evaluator prompt; see [auto-approval.md](auto-approval.md).
 
 ## Trust and saving
 
