@@ -422,3 +422,78 @@ async fn a_command_prepared_before_a_save_is_stale_after_it() {
     let (_, outcome) = save(&mut h, Scope::Global, choose("m2"), 1).await;
     assert_eq!(outcome, Err(SettingsError::Conflict));
 }
+
+/// Why the dialog refuses to start leaving dangerous mode when both settings are the
+/// project's: the first project write suspends trust, the second is refused, and approving
+/// the project again re-arms what is left.
+#[tokio::test]
+async fn two_dangerous_project_settings_cannot_be_cleared_in_one_chain() {
+    let service = FakeService::scripted([]);
+    let mut s = setup(&service);
+    s.env_mode = false;
+    let mut h = Harness::start(s);
+    let mut generation = 0;
+    // Build the situation through the commands themselves, approving after each project write.
+    async fn approve(h: &mut Harness) -> u64 {
+        let digest = h.handle.settings().await.unwrap().project_digest;
+        h.send(RuntimeCommand::ApproveProject { digest }).await;
+        result(h).await.1.unwrap()
+    }
+    generation = approve(&mut h).await.max(generation);
+    h.send(RuntimeCommand::SetMode {
+        mode: ApprovalMode::Dangerous,
+        scope: Scope::Project,
+        expected_generation: generation,
+    })
+    .await;
+    generation = result(&mut h).await.1.unwrap();
+    generation = approve(&mut h).await.max(generation);
+    let (_, outcome) = save(
+        &mut h,
+        Scope::Project,
+        SettingsPatch {
+            permissions: Some(Permissions {
+                dangerous: true,
+                grants: vec![],
+            }),
+            ..Default::default()
+        },
+        generation,
+    )
+    .await;
+    generation = outcome.unwrap();
+    generation = approve(&mut h).await.max(generation);
+    let snapshot = h.handle.settings().await.unwrap();
+    assert!(snapshot.project_trusted && snapshot.settings.permissions.dangerous);
+    assert_eq!(snapshot.settings.approval_mode, ApprovalMode::Dangerous);
+
+    // Step one succeeds and suspends the project, so nothing dangerous is in effect...
+    h.send(RuntimeCommand::SetMode {
+        mode: ApprovalMode::Ask,
+        scope: Scope::Project,
+        expected_generation: generation,
+    })
+    .await;
+    generation = result(&mut h).await.1.unwrap();
+    let snapshot = h.handle.settings().await.unwrap();
+    assert!(!snapshot.project_trusted && !snapshot.settings.permissions.dangerous);
+    // ...step two cannot be saved...
+    h.send(RuntimeCommand::RevokeGrant {
+        target: RevokeTarget::Dangerous,
+        scope: Scope::Project,
+        expected_generation: generation,
+    })
+    .await;
+    assert_eq!(result(&mut h).await.1, Err(SettingsError::ProjectUntrusted));
+    // ...and approving the project brings the flag back.
+    approve(&mut h).await;
+    assert!(
+        h.handle
+            .settings()
+            .await
+            .unwrap()
+            .settings
+            .permissions
+            .dangerous
+    );
+}

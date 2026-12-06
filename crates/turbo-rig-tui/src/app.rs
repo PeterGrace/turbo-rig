@@ -1332,6 +1332,10 @@ impl TuiApp {
 
     /// Adopt the runtime's current settings (after a save, approval or reload).
     pub fn set_snapshot(&mut self, snapshot: ConfigSnapshot) {
+        // Fetches run independently, so an older reply can arrive after a newer result.
+        if snapshot.generation < self.generation {
+            return;
+        }
         self.generation = snapshot.generation;
         self.snapshot = snapshot;
     }
@@ -1604,6 +1608,13 @@ impl TuiApp {
                         }
                         _ => {}
                     },
+                    Top::Manage if matches!(self.modals.last(), Some(Modal::Permissions(_))) => {
+                        // The wheel moves the cursor, which the sheet keeps in view.
+                        let code = if up { KeyCode::Up } else { KeyCode::Down };
+                        for _ in 0..WHEEL_LINES {
+                            self.manage_key(KeyEvent::new(code, KeyModifiers::NONE));
+                        }
+                    }
                     _ => {}
                 }
             }

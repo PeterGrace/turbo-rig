@@ -323,3 +323,39 @@ fn an_undelivered_change_releases_the_dialog_and_drops_the_chain() {
     let retry = app.handle(ctrl('s'));
     assert_eq!(retry.len(), 1, "{retry:?}");
 }
+
+#[test]
+fn a_delayed_older_snapshot_does_not_roll_back_state_or_generation() {
+    let mut app = TuiApp::new(snapshot_with(CONFIG, &[]));
+    result(&mut app, Scope::Global, Ok(2));
+    let mut old = snapshot_with(CONFIG, &[]);
+    old.generation = 1;
+    app.set_snapshot(old);
+    open(&mut app);
+    set(&mut app, "local/beta");
+    let (_, _, generation) = saved(&app.handle(key(KeyCode::Enter)));
+    assert_eq!(generation, 2, "the newer generation was kept");
+    // A snapshot of the same or a newer generation is adopted.
+    let mut newer = snapshot_selecting("beta");
+    newer.generation = 3;
+    app.set_snapshot(newer);
+    assert_eq!(
+        app.snapshot().settings.selected_model,
+        Some(sel("local", "beta"))
+    );
+}
+
+#[test]
+fn clearing_the_theme_is_refused_because_the_save_cannot_remove_it() {
+    let config = format!("{CONFIG}\n[ui]\ntheme = \"dark\"\n");
+    let mut app = TuiApp::new(snapshot_with(&config, &[]));
+    open(&mut app);
+    // Theme is the fifth row: Save to, Coding, Auto model, Auto prompt, Theme.
+    for _ in 0..3 {
+        app.handle(key(KeyCode::Tab));
+    }
+    set(&mut app, "");
+    assert!(app.handle(key(KeyCode::Enter)).is_empty());
+    let s = screen(&mut app, 120, 30);
+    assert!(s.contains("Theme cannot be cleared"), "{s}");
+}

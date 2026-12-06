@@ -163,8 +163,15 @@ impl SettingsDialog {
                     if value.len() > 64 || value.chars().any(char::is_control) {
                         return Err("Theme name is not valid.".into());
                     }
+                    if value.is_empty() {
+                        // The save contract can only set a theme, not remove one.
+                        return Err(
+                            "Theme cannot be cleared here; choose a theme name (or edit the file)."
+                                .into(),
+                        );
+                    }
                     patch.ui = Some(UiSettings {
-                        theme: (!value.is_empty()).then(|| value.to_owned()),
+                        theme: Some(value.to_owned()),
                     });
                 }
                 label => {

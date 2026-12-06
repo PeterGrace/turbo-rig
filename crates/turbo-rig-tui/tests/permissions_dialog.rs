@@ -315,3 +315,84 @@ fn a_decision_that_is_not_from_auto_adds_no_reason() {
     let s = screen(&mut app, 120, 40);
     assert!(!s.contains("Auto passed this to you"), "{s}");
 }
+
+fn wheel(down: bool) -> Event {
+    Event::Mouse(crossterm::event::MouseEvent {
+        kind: if down {
+            crossterm::event::MouseEventKind::ScrollDown
+        } else {
+            crossterm::event::MouseEventKind::ScrollUp
+        },
+        column: 30,
+        row: 10,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    })
+}
+
+#[test]
+fn a_long_project_preview_can_be_read_to_the_end_before_approving() {
+    let servers: Vec<String> = (0..14)
+        .map(|i| format!(r#""s{i:02}":{{"transport":"stdio","command":"./prog{i:02}"}}"#))
+        .collect();
+    let mcp = format!(r#"{{"mcpServers":{{{}}}}}"#, servers.join(","));
+    let snapshot = snapshot_with(CONFIG, &[("mcp.json", &mcp)]);
+    assert!(snapshot.settings.permissions.grants.is_empty(), "no grants");
+    let mut app = TuiApp::new(snapshot);
+    screen(&mut app, 60, 20);
+    app.handle(key(KeyCode::F(4)));
+    let first = screen(&mut app, 60, 20);
+    assert!(
+        !first.contains("prog13"),
+        "starts at the top:
+{first}"
+    );
+    // Keys scroll through the preview.
+    for _ in 0..40 {
+        app.handle(key(KeyCode::Down));
+    }
+    let end = screen(&mut app, 60, 20);
+    assert!(
+        end.contains("prog13") && end.contains("Press a to approve"),
+        "the last rows are reachable:
+{end}"
+    );
+    // The wheel scrolls back up and down again.
+    for _ in 0..30 {
+        app.handle(wheel(false));
+    }
+    assert!(!screen(&mut app, 60, 20).contains("prog13"));
+    for _ in 0..30 {
+        app.handle(wheel(true));
+    }
+    assert!(screen(&mut app, 60, 20).contains("prog13"));
+    // Reading never approves anything.
+    assert!(app.take_commands().is_empty());
+}
+
+#[test]
+fn leaving_dangerous_mode_is_refused_when_both_settings_are_the_projects() {
+    let snapshot = snapshot_trusted(
+        CONFIG,
+        &[
+            ("config.toml", "approval_mode = \"dangerous\"\n"),
+            ("permissions.toml", "dangerous = true\n"),
+        ],
+    );
+    assert_eq!(
+        snapshot.origins.approval_mode,
+        turbo_rig_core::config::Origin::Project
+    );
+    assert_eq!(
+        snapshot.origins.permissions,
+        turbo_rig_core::config::Origin::Project
+    );
+    let mut app = TuiApp::new(snapshot);
+    open(&mut app);
+    // Nothing is sent: the first project write would suspend trust and strand the second.
+    assert!(app.handle(ch('l')).is_empty());
+    let s = screen(&mut app, 120, 30);
+    assert!(
+        s.contains("Both dangerous settings come from this project"),
+        "{s}"
+    );
+}

@@ -12,7 +12,7 @@ use ratatui::{Terminal, backend::TestBackend};
 use turbo_rig_core::{
     CallId, Fingerprint, RuntimeCommand, RuntimeEvent, TurnId,
     approval::{SourceKind, ToolIdentity, ToolProposal},
-    config::{CliOverrides, ConfigLoader, ConfigPaths, ConfigSnapshot, EnvOverrides},
+    config::{CliOverrides, ConfigLoader, ConfigPaths, ConfigSnapshot, EnvOverrides, TrustStore},
 };
 use turbo_rig_tui::TuiApp;
 
@@ -64,6 +64,26 @@ pub fn snapshot_all(
     }
     let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
     ConfigLoader::load(&paths, &env, &CliOverrides::default()).unwrap()
+}
+
+/// A snapshot whose project files are approved, so they are in effect.
+pub fn snapshot_trusted(config: &str, project_files: &[(&str, &str)]) -> ConfigSnapshot {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let global = dir.path().join("global");
+    std::fs::create_dir_all(project.join(".turbo-rig")).unwrap();
+    std::fs::create_dir_all(&global).unwrap();
+    std::fs::write(global.join("config.toml"), config).unwrap();
+    for (name, text) in project_files {
+        std::fs::write(project.join(".turbo-rig").join(name), text).unwrap();
+    }
+    let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
+    let (env, cli) = (EnvOverrides::default(), CliOverrides::default());
+    let first = ConfigLoader::load(&paths, &env, &cli).unwrap();
+    TrustStore::new(&paths)
+        .approve(&paths.project_id, &first.project_digest)
+        .unwrap();
+    ConfigLoader::load(&paths, &env, &cli).unwrap()
 }
 
 pub const TWO_PROVIDERS: &str = r#"

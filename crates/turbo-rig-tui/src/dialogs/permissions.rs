@@ -22,6 +22,9 @@ enum Mode {
 pub struct PermissionsDialog {
     mode: Mode,
     selected: usize,
+    /// Highest selectable slot (mode, grants, then the project preview's lines, so a long
+    /// preview can be scrolled to); kept by the last draw.
+    last_slot: usize,
     status: Option<(String, bool)>,
     /// First visible line, kept by the renderer.
     pub scroll: usize,
@@ -63,6 +66,7 @@ impl PermissionsDialog {
         Self {
             mode: Mode::List,
             selected: 0,
+            last_slot: 0,
             status: None,
             scroll: 0,
         }
@@ -114,11 +118,12 @@ impl PermissionsDialog {
             }
             Mode::List => {}
         }
-        self.selected = self.selected.min(grants.len());
+        let last = self.last_slot.max(grants.len());
+        self.selected = self.selected.min(last);
         match key.code {
             KeyCode::Esc => return Act::close(),
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Down => self.selected = (self.selected + 1).min(grants.len()),
+            KeyCode::Down => self.selected = (self.selected + 1).min(last),
             KeyCode::Char('m') | KeyCode::Enter
                 if self.selected == 0 || key.code == KeyCode::Char('m') =>
             {
@@ -189,6 +194,20 @@ impl PermissionsDialog {
             ));
             return Act::none();
         }
+        if mode_dangerous
+            && s.permissions.dangerous
+            && origin == Origin::Project
+            && permission_scope(env) == Scope::Project
+        {
+            // Each project write suspends trust, so the second could never be saved, and
+            // approving the first alone would arm the flag that is left. Do not start it.
+            self.status = Some((
+                "Both dangerous settings come from this project's files. Saving either here would leave the other armed once the project is approved again. Remove the dangerous mode and the permissions flag from the project's config.toml and permissions.toml, then approve the project here."
+                    .into(),
+                false,
+            ));
+            return Act::none();
+        }
         let mut commands = Vec::new();
         if mode_dangerous {
             commands.push(RuntimeCommand::SetMode {
@@ -239,7 +258,6 @@ impl PermissionsDialog {
     pub fn sheet(&mut self, env: &Env<'_>) -> Sheet<'static> {
         let s = &env.snapshot.settings;
         let grants = &s.permissions.grants;
-        self.selected = self.selected.min(grants.len());
         let mut rows = vec![DRow::item(
             format!(
                 "Approval mode: {:?} ({})   [m] changes Ask/Auto",
@@ -281,6 +299,7 @@ impl PermissionsDialog {
                 slot: Some(i + 1),
             });
         }
+        let preview_start = rows.len();
         if let Some(project) = &env.snapshot.unapplied_project {
             rows.push(DRow::plain(String::new(), LineKind::Normal));
             rows.push(DRow::plain(
@@ -378,6 +397,15 @@ impl PermissionsDialog {
                 LineKind::Dim,
             ));
         }
+        // The preview's lines are selectable too, so the cursor (and the view) can reach all
+        // of them before the user approves.
+        let mut slot = grants.len();
+        for row in &mut rows[preview_start..] {
+            slot += 1;
+            row.slot = Some(slot);
+        }
+        self.last_slot = slot;
+        self.selected = self.selected.min(slot);
         let mut footer = Vec::new();
         match &self.mode {
             Mode::ConfirmApprove => footer.push(DRow::plain(
