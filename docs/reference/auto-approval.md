@@ -29,13 +29,25 @@ If `[auto_model]` is not set, or the model cannot be built, Auto asks the human.
 - The document is JSON, so no value can contain a raw newline or quote, and `<`, `>` and `&`
   are escaped, so no value can close the tag or forge structure. The instruction to reply with
   one verdict object comes after the data.
-- The task excerpt, working directory, preview and arguments are scrubbed alike. Values that look like secrets (keys such as `password`, `token`, `api_key`, `authorization`;
-  `Bearer ...`, `key=value` credentials, `sk-` keys, private key headers) are replaced with
-  `[REDACTED]`. A verdict from a redacted view cannot vouch for the call: an `allow` becomes
-  `ask`.
+- The task excerpt, working directory, preview and arguments are scrubbed alike, keys as well
+  as values. Values under keys that name secrets (`password`, `passphrase`, `token`, `secret`,
+  `api_key`, `access_key`, `private_key`, `authorization`, `cookie`, `credential`, `*auth`)
+  and text that looks like a secret (`key=value`, `"key":"value"` and `--flag value`
+  credentials including JSON-escaped forms, `Bearer`/`Basic` credentials, passwords in URLs,
+  common token prefixes such as `sk-`, `ghp_`, `github_pat_`, `glpat-`, `xox?-`, `AKIA`,
+  `AIza`, JWTs, and long base64-like runs mixing upper case, lower case and digits) are
+  replaced with `[REDACTED]`. A verdict from a redacted view cannot vouch for the call: an
+  `allow` becomes `ask`.
+- A call holding private key material (a PEM `BEGIN ... PRIVATE KEY` header of any kind, or a
+  PuTTY key) is not sent to the evaluator at all, since its body may sit in other values; the
+  human is asked.
+- Redaction is a denylist. It limits accidental disclosure of common secret forms to the
+  evaluator's provider; it cannot recognise every secret, and an unusual or deliberately
+  disguised one can still be sent. Choose an evaluator provider you would trust with the
+  call's arguments, or leave `[auto_model]` unset.
 - A document larger than `evaluator_input_bytes` is never truncated; the human is asked.
 - The reply must be exactly one JSON object `{"decision":"allow"|"ask"|"deny","reason":"..."}`
-  with no other keys, no code fence, no surrounding prose, a non-empty reason of at most 160
+  (not an array or any other JSON form), each key once with a string value, no other keys, no code fence, no surrounding prose, a non-empty reason of at most 160
   characters with no control characters, and a total size of at most 2 KiB. Anything else is
   `ask`, as is a refusal, a content-filtered or truncated reply, a tool call, a provider error,
   a timeout (`auto_request_seconds`), cancellation, an unavailable model, and an unloadable
