@@ -4,7 +4,7 @@ Conversations are saved after each turn so a restart can resume the context. Res
 
 ## Where and what
 
-Files live under `$XDG_STATE_HOME/turbo-rig/` (default `~/.local/state/turbo-rig/`), in `projects/<project id>/<session>.session`, one directory per canonical project. Directories are 0700 and files 0600, owned by the current user. A file that is group or world accessible, owned by someone else, a symlink, a FIFO, or has more than one hard link is refused (`Insecure`), as is a directory with loose permissions. If the state directory would be inside the project, persistence is switched off (a repository must never hold conversations).
+Files live under `$XDG_STATE_HOME/turbo-rig/` (default `~/.local/state/turbo-rig/`), in `projects/<project id>/<session>.session`, one directory per canonical project. Directories are 0700 and files 0600, owned by the current user. A file that is group or world accessible, owned by someone else, a symlink, a FIFO, or has more than one hard link is refused (`Insecure`), as is a directory with loose permissions. If the state directory, after resolving symlinks (through its longest existing ancestor), would be inside the project, persistence is switched off, and the store re-checks before every operation so a link made later is refused too (a repository must never hold conversations).
 
 A file is a one-line header (magic, schema version, project, session, payload length and SHA-256) followed by a JSON payload: normalized history (user text, assistant text, tool calls, tool results with their status), the transcript events shown to the user, the selected model, a save sequence number and per-turn markers (`Completed`, `Interrupted`). Unknown fields are rejected, so approvals, grants, tokens or any other payload cannot ride along.
 
@@ -22,6 +22,8 @@ Saves are atomic: a temp file in the same directory, `fsync`, rename, directory 
 
 Resume is explicit: `turbo-rig --resume <id>` or Session > Resume in the menu. `turbo-rig --list-sessions` prints id, turn count and title for the current project.
 
+- Loading takes the claim first and reads the snapshot under it, so a save by another process that finished just before cannot be resumed over.
+- The history is checked against the window of the settings that will be in force after resume (a window shrunk since startup counts).
 - A file for another project is `NotFound` or `ProjectMismatch`; a damaged or oversized file is `Corrupt` or `TooLarge`; a newer schema is `UnsupportedVersion`. The running session is unchanged and the user is told to start a new one.
 - Every tool call with no recorded result becomes a result with status `Uncertain`, and the model is told it may or may not have run and must not be assumed to have. If the last record was a user message with no reply, a note says the turn was cut off. Nothing is re-executed.
 - Approvals come from configuration and policy as in a fresh start; a call that was approved before is asked again.
