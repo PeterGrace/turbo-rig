@@ -1,17 +1,21 @@
+use std::io::IsTerminal;
+
 use clap::Parser;
-use turbo_rig::cli::Cli;
+use turbo_rig::{cli::Cli, logging, terminal};
+use turbo_rig_core::{
+    AppError,
+    config::{CliOverrides, ConfigLoader, ConfigPaths, EnvOverrides},
+    runtime::{Runtime, RuntimeConfig},
+};
 
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     if cli.check_config {
-        let result = turbo_rig_core::config::ConfigPaths::discover(
-            cli.project.as_deref(),
-            cli.config_dir.as_deref(),
-        )
-        .and_then(|paths| {
-            let env = turbo_rig_core::config::EnvOverrides::from_process()?;
-            turbo_rig_core::config::ConfigLoader::load(&paths, &env, &Default::default())
-        });
+        let result = ConfigPaths::discover(cli.project.as_deref(), cli.config_dir.as_deref())
+            .and_then(|paths| {
+                let env = EnvOverrides::from_process()?;
+                ConfigLoader::load(&paths, &env, &Default::default())
+            });
         return match result {
             Ok(snapshot) if snapshot.unapplied_project.is_some() => {
                 eprintln!(
@@ -29,5 +33,44 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
-    std::process::ExitCode::SUCCESS
+    match run(&cli) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("turbo-rig: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// Load settings, start the runtime and run the interface until the user exits.
+fn run(cli: &Cli) -> Result<(), AppError> {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(AppError::Terminal("an interactive terminal is required"));
+    }
+    let paths = ConfigPaths::discover(cli.project.as_deref(), cli.config_dir.as_deref())?;
+    let env = EnvOverrides::from_process()?;
+    let cli_overrides = CliOverrides::default();
+    let snapshot = ConfigLoader::load(&paths, &env, &cli_overrides)?;
+    logging::init_private_log(&paths.global)?;
+    tracing::info!("starting turbo-rig");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| AppError::Terminal("starting the async runtime"))?;
+    runtime.block_on(async {
+        let (events, receiver) =
+            tokio::sync::mpsc::channel(snapshot.settings.limits.control_events);
+        let handle = Runtime::start(
+            RuntimeConfig {
+                paths,
+                env,
+                cli: cli_overrides,
+                snapshot: snapshot.clone(),
+            },
+            events,
+        )?;
+        let result = terminal::run_tui(snapshot, handle.clone(), receiver).await;
+        let _ = handle.shutdown().await;
+        result
+    })
 }

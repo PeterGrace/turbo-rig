@@ -23,6 +23,11 @@ Apply only when the project uses the relevant mechanism. These examples generali
 - Test a visible message's visibility, not merely hidden text content. Wait for stable page state before layout-sensitive clicks. Browser fixtures own profile directories and child processes through shutdown.
 - Keep secrets out of URLs and logs. Authentication failures should not disclose account existence; genuine internal errors must not be disguised as user errors.
 
+## Terminal and screen layout
+
+- Navigation and drawing must use one geometry. Derive wrap widths, row counts and visible windows from a single function that both the key handler and the renderer call; separately computed offsets drift by a border or cursor cell. Regress at the exact boundary (a line one cell wider than the drawn row, and double-width text) and assert the drawn cursor.
+- Clipping a list is not scrolling it. Any selectable list that can be cut short by the screen keeps an offset that holds the selection in view, and maps hits back to original indices. Test with more items than the smallest supported screen and assert the selected item is drawn and is the one activated.
+
 ## Build and observability
 
 - Test the shipping profile, pinned compiler/runtime and embedded language assets; development compilation is not equivalent.
