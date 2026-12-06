@@ -537,6 +537,27 @@ fn exited(pid: Pid) -> rustix::io::Result<bool> {
     .map(|status| status.is_some())
 }
 
+#[cfg(test)]
+type OwnershipProbe = Box<dyn FnMut(Pid, bool) -> rustix::io::Result<bool>>;
+
+#[cfg(test)]
+thread_local! {
+    static OWNERSHIP_PROBE: std::cell::RefCell<Option<OwnershipProbe>> = const { std::cell::RefCell::new(None) };
+}
+
+fn confirm_leader(pid: Pid, before_kill: bool) -> bool {
+    wait_for_owned_leader(REAP_GRACE, || {
+        #[cfg(test)]
+        if let Some(result) =
+            OWNERSHIP_PROBE.with_borrow_mut(|hook| hook.as_mut().map(|hook| hook(pid, before_kill)))
+        {
+            return result;
+        }
+        let _ = before_kill;
+        exited(pid)
+    })
+}
+
 fn run(
     command: &str,
     cwd: &Path,
@@ -638,8 +659,10 @@ fn run_after_validation(
         }
     }
     // Only signal after waitid confirms that the leader is still our unreaped child.
-    if !wait_for_owned_leader(REAP_GRACE, || exited(pid)) {
+    if !confirm_leader(pid, false) {
         result.status = Status::CleanupUncertain;
+        result.stdout.truncated |= stdout.is_some();
+        result.stderr.truncated |= stderr.is_some();
         result.stdout.finish();
         result.stderr.finish();
         return result;
@@ -672,7 +695,7 @@ fn run_after_validation(
             ),
         );
     }
-    cleanup_ok &= wait_for_owned_leader(REAP_GRACE, || exited(pid)) && signalled(pid, Signal::KILL);
+    cleanup_ok &= confirm_leader(pid, true) && signalled(pid, Signal::KILL);
     let reap_start = Instant::now();
     loop {
         if pipes_ready && !read_pipes(&mut stdout, &mut stderr, &mut result) {
@@ -898,6 +921,158 @@ mod tests {
         assert!(!wait_for_owned_leader(Duration::ZERO, || Err(
             rustix::io::Errno::IO
         )));
+    }
+
+    #[tokio::test]
+    async fn persistent_ownership_errors_retain_uncertainty_and_do_not_signal_unrelated() {
+        const CHILD: &str = "TURBO_RIG_OWNERSHIP_ERRORS";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tools::shell::tests::persistent_ownership_errors_retain_uncertainty_and_do_not_signal_unrelated"])
+                .env(CHILD, "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        rustix::process::set_child_subreaper(Some(rustix::process::getpid())).unwrap();
+        struct Fixture {
+            leader: Arc<Mutex<Option<Pid>>>,
+            descendant: Arc<Mutex<Option<Pid>>>,
+            unrelated: std::process::Child,
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let leader = *self.leader.lock().unwrap();
+                if let Some(pid) = leader
+                    && exited(pid).is_ok()
+                {
+                    let _ = kill_process_group(pid, Signal::KILL);
+                }
+                let _ = self.unrelated.kill();
+                let unrelated = Pid::from_raw(i32::try_from(self.unrelated.id()).unwrap());
+                for pid in [leader, *self.descendant.lock().unwrap(), unrelated]
+                    .into_iter()
+                    .flatten()
+                {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    loop {
+                        match rustix::process::waitpid(
+                            Some(pid),
+                            rustix::process::WaitOptions::NOHANG,
+                        ) {
+                            Ok(Some(_)) | Err(rustix::io::Errno::CHILD) => break,
+                            _ if Instant::now() < deadline => thread::park_timeout(TICK),
+                            result => panic!("fixture reap failed: {result:?}"),
+                        }
+                    }
+                }
+            }
+        }
+        for fail_before_kill in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let fixture = Fixture {
+                leader: Arc::new(Mutex::new(None)),
+                descendant: Arc::new(Mutex::new(None)),
+                unrelated: Command::new("sleep")
+                    .arg("30")
+                    .process_group(0)
+                    .spawn()
+                    .unwrap(),
+            };
+            let leader = fixture.leader.clone();
+            let descendant = fixture.descendant.clone();
+            let ready = dir.path().join("owned");
+            let cwd = dir.path().to_path_buf();
+            let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let probes = attempts.clone();
+            let workers = Arc::new(Workers::default());
+            let id = CallId(format!("ownership-{fail_before_kill}"));
+            assert!(workers.reserve(id.clone(), 1));
+            workers.expect_thread(&id);
+            let worker = workers.clone();
+            let worker_id = id.clone();
+            let handle = thread::spawn(move || {
+                OWNERSHIP_PROBE.with_borrow_mut(|hook| {
+                    *hook = Some(Box::new(move |pid, before_kill| {
+                        *leader.lock().unwrap() = Some(pid);
+                        let deadline = Instant::now() + Duration::from_secs(3);
+                        while !ready.exists() && Instant::now() < deadline {
+                            thread::park_timeout(TICK);
+                        }
+                        let text = std::fs::read_to_string(&ready).unwrap();
+                        let ids: Vec<i32> = text
+                            .split_whitespace()
+                            .map(|v| v.parse().unwrap())
+                            .collect();
+                        *descendant.lock().unwrap() = Pid::from_raw(ids[0]);
+                        if before_kill == fail_before_kill {
+                            probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            Err(rustix::io::Errno::IO)
+                        } else {
+                            exited(pid)
+                        }
+                    }))
+                });
+                let mut completion = CompletionGuard {
+                    workers: worker,
+                    id: worker_id.clone(),
+                    completed: false,
+                    reservation: false,
+                };
+                let result = run_after_validation(
+                    "trap '' TERM; sleep 30 & printf '%s\\n' $! > owned; printf captured; wait",
+                    &cwd,
+                    Duration::from_millis(150),
+                    &Limits {
+                        shutdown_grace: Duration::from_millis(20),
+                        ..Limits::default()
+                    },
+                    &CancellationToken::new(),
+                    (None, worker_id),
+                    || {},
+                );
+                OWNERSHIP_PROBE.with_borrow_mut(|hook| *hook = None);
+                let value = result.value();
+                let outcome = result.outcome(value.clone());
+                completion.finish(value);
+                assert!(matches!(outcome, ToolOutcome::Uncertain));
+            });
+            workers.track(&id, handle);
+            assert!(workers.drain(Duration::from_secs(8)).await);
+            let value = workers.take(&id).unwrap();
+            assert_eq!(value["status"], "cleanup_uncertain", "{value}");
+            assert_eq!(value["stdout"], "captured");
+            assert_eq!(
+                value["stdout_truncated"], true,
+                "unclosed pipe must not claim complete output"
+            );
+            assert!(attempts.load(std::sync::atomic::Ordering::Relaxed) > 1);
+            for pid in [
+                *fixture.leader.lock().unwrap(),
+                *fixture.descendant.lock().unwrap(),
+                Pid::from_raw(i32::try_from(fixture.unrelated.id()).unwrap()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_nonzero()))
+                    .unwrap();
+                let state = stat
+                    .rsplit_once(')')
+                    .unwrap()
+                    .1
+                    .trim_start()
+                    .chars()
+                    .next()
+                    .unwrap();
+                assert!(
+                    !matches!(state, 'Z' | 'X'),
+                    "expected surviving fixture process: {stat}"
+                );
+            }
+            drop(fixture);
+            assert!(workers.drain(Duration::from_millis(50)).await);
+            assert!(workers.take(&id).is_none());
+        }
     }
 
     #[test]

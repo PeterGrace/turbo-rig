@@ -17,6 +17,14 @@ fn fits(key: &str, entries: &[Value], limit: usize) -> bool {
     serde_json::to_vec(&json!({key: entries, "truncated": true})).is_ok_and(|v| v.len() <= limit)
 }
 
+#[cfg(test)]
+type CaptureHook = Box<dyn FnMut(&std::ffi::OsStr)>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_CAPTURE: std::cell::RefCell<Option<CaptureHook>> = const { std::cell::RefCell::new(None) };
+}
+
 struct InputSnapshot {
     parent: OwnedFd,
     name: std::ffi::OsString,
@@ -34,6 +42,14 @@ impl InputSnapshot {
             .map(|file| read_open_file(file, limit))
             .transpose()?;
         let digest = text.as_ref().map(|text| Sha256::digest(text.as_bytes()));
+        #[cfg(test)]
+        AFTER_CAPTURE.with_borrow_mut(|hook| {
+            if let Some(hook) = hook
+                && text.is_some()
+            {
+                hook(name);
+            }
+        });
         let parent = open_relative_directory(parent, Path::new("."))?;
         Ok((
             Self {
@@ -59,8 +75,49 @@ impl InputSnapshot {
     }
 }
 
+struct PathInput {
+    path: std::path::PathBuf,
+    snapshot: Option<InputSnapshot>,
+}
+
+impl PathInput {
+    fn capture(path: &Path, limit: usize) -> Result<(Self, Option<String>), ()> {
+        let parent = path.parent().ok_or(())?;
+        let name = path.file_name().ok_or(())?;
+        let (snapshot, text) = match open_directory_path(parent) {
+            Ok(dir) => {
+                let (snapshot, text) = InputSnapshot::capture(dir, name, limit)?;
+                (Some(snapshot), text)
+            }
+            Err(rustix::io::Errno::NOENT) => (None, None),
+            Err(_) => return Err(()),
+        };
+        Ok((
+            Self {
+                path: path.to_path_buf(),
+                snapshot,
+            },
+            text,
+        ))
+    }
+
+    fn unchanged(&self, limit: usize) -> bool {
+        let Ok((current, _)) = Self::capture(&self.path, limit) else {
+            return false;
+        };
+        match (&self.snapshot, current.snapshot) {
+            (Some(old), Some(new)) => {
+                fd_identity(&old.parent).ok() == fd_identity(&new.parent).ok()
+                    && old.text == new.text
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
 struct IgnoreRules {
-    missing_info: Vec<OwnedFd>,
+    info_dirs: Vec<(OwnedFd, Option<FileIdentity>)>,
     inputs: Vec<InputSnapshot>,
     ignores: Vec<ignore::gitignore::Gitignore>,
     gitignores: Vec<ignore::gitignore::Gitignore>,
@@ -284,16 +341,18 @@ impl IgnoreRules {
             self.gitignores.push(parse_ignore_text(&text, path)?);
         }
         if let Some(git) = git {
-            if let Some(info) = optional_directory(&git.common, "info")? {
+            let info = optional_directory(&git.common, "info")?;
+            self.info_dirs.push((
+                git.common.try_clone().map_err(|_| ())?,
+                info.as_ref().map(fd_identity).transpose()?,
+            ));
+            if let Some(info) = info {
                 let (snapshot, text) =
                     InputSnapshot::capture(&info, std::ffi::OsStr::new("exclude"), limit)?;
                 self.inputs.push(snapshot);
                 if let Some(text) = text {
                     self.excludes.push(parse_ignore_text(&text, path)?);
                 }
-            } else {
-                self.missing_info
-                    .push(git.common.try_clone().map_err(|_| ())?);
             }
         }
         Ok(())
@@ -432,26 +491,14 @@ fn read_config(
     cwd: &Path,
     limit: usize,
     value: &mut Option<String>,
-    snapshots: &mut Vec<InputSnapshot>,
+    snapshots: &mut Vec<PathInput>,
 ) -> Result<(), ()> {
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {
         cwd.join(path)
     };
-    let parent = path.parent().ok_or(())?;
-    let name = path.file_name().ok_or(())?;
-    let dir = match open_directory_path(parent) {
-        Ok(dir) => dir,
-        Err(rustix::io::Errno::NOENT)
-            if std::fs::symlink_metadata(&path)
-                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            return Ok(());
-        }
-        Err(_) => return Err(()),
-    };
-    let (snapshot, text) = InputSnapshot::capture(&dir, name, limit)?;
+    let (snapshot, text) = PathInput::capture(&path, limit)?;
     snapshots.push(snapshot);
     if let Some(text) = text {
         config_excludes(&text, value)?;
@@ -876,38 +923,23 @@ fn execute_with_hooks(
         } else {
             global_root.join(path)
         };
-        let Some(parent) = path.parent() else {
-            return files::bounded(json!({"error":"path_changed"}), limit);
-        };
-        let Some(name) = path.file_name() else {
-            return files::bounded(json!({"error":"path_changed"}), limit);
-        };
-        match open_directory_path(parent) {
-            Ok(parent) => match InputSnapshot::capture(&parent, name, limits.file_read_bytes) {
-                Ok((snapshot, text)) => {
-                    global_inputs.push(snapshot);
-                    match text.map(|text| parse_ignore_text(&text, root)).transpose() {
-                        Ok(Some(rule)) => rule,
-                        Ok(None) => ignore::gitignore::Gitignore::empty(),
-                        Err(()) => return files::bounded(json!({"error":"path_changed"}), limit),
-                    }
+        match PathInput::capture(&path, limits.file_read_bytes) {
+            Ok((snapshot, text)) => {
+                global_inputs.push(snapshot);
+                match text.map(|text| parse_ignore_text(&text, root)).transpose() {
+                    Ok(Some(rule)) => rule,
+                    Ok(None) => ignore::gitignore::Gitignore::empty(),
+                    Err(()) => return files::bounded(json!({"error":"path_changed"}), limit),
                 }
-                Err(()) => return files::bounded(json!({"error":"path_changed"}), limit),
-            },
-            Err(rustix::io::Errno::NOENT)
-                if std::fs::symlink_metadata(&path)
-                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                ignore::gitignore::Gitignore::empty()
             }
-            Err(_) => return files::bounded(json!({"error":"path_changed"}), limit),
+            Err(()) => return files::bounded(json!({"error":"path_changed"}), limit),
         }
     } else {
         ignore::gitignore::Gitignore::empty()
     };
     let mut rules = IgnoreRules {
-        missing_info: Vec::new(),
-        inputs: global_inputs,
+        info_dirs: Vec::new(),
+        inputs: Vec::new(),
         ignores: Vec::new(),
         gitignores: Vec::new(),
         excludes: Vec::new(),
@@ -982,10 +1014,14 @@ fn execute_with_hooks(
         truncated: false,
     };
     if state.walk(&bound_root, Path::new(""), &mut rules).is_err()
-        || rules
-            .missing_info
+        || rules.info_dirs.iter().any(|(common, expected)| {
+            !optional_directory(common, "info")
+                .and_then(|dir| dir.as_ref().map(fd_identity).transpose())
+                .is_ok_and(|current| current == *expected)
+        })
+        || global_inputs
             .iter()
-            .any(|common| !matches!(optional_directory(common, "info"), Ok(None)))
+            .any(|input| !input.unchanged(limits.file_read_bytes))
         || rules
             .inputs
             .iter()
@@ -1020,6 +1056,165 @@ fn execute_with_hooks(
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn captured_ignore_bytes_are_used_even_if_file_changes_before_parse() {
+        for name in ["search", "glob"] {
+            for filename in [".gitignore", ".ignore"] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                std::fs::write(root.join("private.txt"), "needle").unwrap();
+                let target = root.join(filename);
+                std::fs::write(&target, "private.txt\n").unwrap();
+                let change = target.clone();
+                AFTER_CAPTURE.with_borrow_mut(|hook| {
+                    *hook = Some(Box::new(move |captured| {
+                        if captured == filename {
+                            std::fs::write(&change, "").unwrap();
+                        }
+                    }))
+                });
+                let mut restore = |relative: &Path| {
+                    if relative == Path::new("") {
+                        AFTER_CAPTURE.with_borrow_mut(|hook| *hook = None);
+                        std::fs::write(&target, "private.txt\n").unwrap();
+                    }
+                };
+                let result = execute_with_hooks(
+                    root,
+                    name,
+                    &json!({"pattern":if name == "search" {"needle"} else {"*"}}),
+                    &Limits::default(),
+                    &CancellationToken::new(),
+                    "",
+                    || {},
+                    &mut restore,
+                );
+                AFTER_CAPTURE.with_borrow_mut(|hook| *hook = None);
+                let key = if name == "search" { "matches" } else { "paths" };
+                assert_eq!(result[key], json!([]), "{name} {filename}: {result}");
+            }
+        }
+    }
+
+    #[test]
+    fn external_input_changes_are_revalidated() {
+        const CHILD: &str = "TURBO_RIG_INPUT_RACE";
+        if std::env::var_os(CHILD).is_none() {
+            for override_global in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args([
+                        "--exact",
+                        "tools::search::tests::external_input_changes_are_revalidated",
+                    ])
+                    .env(CHILD, dir.path())
+                    .env("HOME", dir.path().join("home"))
+                    .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
+                    .env("GIT_CONFIG_SYSTEM", dir.path().join("system/config"))
+                    .env_remove("GIT_CONFIG_NOSYSTEM");
+                if override_global {
+                    child.env("GIT_CONFIG_GLOBAL", dir.path().join("global/config"));
+                } else {
+                    child.env_remove("GIT_CONFIG_GLOBAL");
+                }
+                assert!(child.status().unwrap().success());
+            }
+            return;
+        }
+        let base = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let mut inputs = vec!["system/config", "xdg/git/ignore", "root/.git/info/exclude"];
+        if std::env::var_os("GIT_CONFIG_GLOBAL").is_some() {
+            inputs.push("global/config");
+        } else {
+            inputs.extend(["xdg/git/config", "home/.gitconfig"]);
+        }
+        for name in ["search", "glob"] {
+            for input in &inputs {
+                for present in [false, true] {
+                    let root = base.join("root");
+                    std::fs::create_dir_all(root.join(".git")).unwrap();
+                    std::fs::write(root.join("visible.txt"), "needle").unwrap();
+                    let target = base.join(input);
+                    if present {
+                        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                        std::fs::write(&target, "").unwrap();
+                    }
+                    let mut changed = false;
+                    let mut hook = |relative: &Path| {
+                        if relative == Path::new("") && !changed {
+                            if present {
+                                std::fs::rename(target.parent().unwrap(), base.join("old-parent"))
+                                    .unwrap();
+                            }
+                            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                            std::fs::write(
+                                &target,
+                                if input.ends_with("config") {
+                                    "[include]\n path = hidden\n"
+                                } else {
+                                    "visible.txt\n"
+                                },
+                            )
+                            .unwrap();
+                            changed = true;
+                        }
+                    };
+                    let result = execute_with_hooks(
+                        &root,
+                        name,
+                        &json!({"pattern":if name == "search" {"needle"} else {"*"}}),
+                        &Limits::default(),
+                        &CancellationToken::new(),
+                        "",
+                        || {},
+                        &mut hook,
+                    );
+                    assert!(changed);
+                    assert_eq!(
+                        result["error"], "path_changed",
+                        "{name} {input} present={present}: {result}"
+                    );
+                    std::fs::remove_dir_all(target.parent().unwrap()).unwrap();
+                    if present {
+                        std::fs::remove_dir_all(base.join("old-parent")).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_repository_inputs_are_revalidated() {
+        for name in ["search", "glob"] {
+            for input in ["config", "config.worktree", "info/exclude"] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                std::fs::create_dir_all(root.join(".git/info")).unwrap();
+                std::fs::write(root.join("visible.txt"), "needle").unwrap();
+                let mut created = false;
+                let mut hook = |relative: &Path| {
+                    if relative == Path::new("") && !created {
+                        std::fs::write(root.join(".git").join(input), "new input\n").unwrap();
+                        created = true;
+                    }
+                };
+                let result = execute_with_hooks(
+                    root,
+                    name,
+                    &json!({"pattern": if name == "search" { "needle" } else { "*" }}),
+                    &Limits::default(),
+                    &CancellationToken::new(),
+                    "",
+                    || {},
+                    &mut hook,
+                );
+                assert!(created);
+                assert_eq!(result["error"], "path_changed", "{name} {input}: {result}");
+            }
+        }
+    }
 
     #[test]
     fn repository_created_in_ancestor_during_walk_fails_closed() {
