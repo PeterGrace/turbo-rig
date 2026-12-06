@@ -211,6 +211,10 @@ pub struct Setup {
     pub env_mode: bool,
     /// Listings the fake provider source returns, by provider.
     pub inventories: Vec<turbo_rig_core::providers::ModelInventory>,
+    /// Where sessions are saved, if the test persists them.
+    pub sessions: Option<turbo_rig_core::sessions::SessionStore>,
+    /// Reuse these project and global directories (a restart) instead of fresh ones.
+    pub reuse: Option<(PathBuf, PathBuf)>,
 }
 
 impl Setup {
@@ -232,6 +236,8 @@ impl Setup {
             oauth: None,
             env_mode: true,
             inventories: Vec::new(),
+            sessions: None,
+            reuse: None,
         }
     }
 }
@@ -250,12 +256,16 @@ pub const WAIT: Duration = Duration::from_secs(10);
 impl Harness {
     pub fn start(setup: Setup) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("project");
-        let global = dir.path().join("global");
+        let (project, global) = setup
+            .reuse
+            .clone()
+            .unwrap_or_else(|| (dir.path().join("project"), dir.path().join("global")));
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(&global).unwrap();
-        for (name, content) in &setup.files {
-            std::fs::write(project.join(name), content).unwrap();
+        if setup.reuse.is_none() {
+            for (name, content) in &setup.files {
+                std::fs::write(project.join(name), content).unwrap();
+            }
         }
         if let Some(mcp) = &setup.mcp {
             std::fs::write(global.join("mcp.json"), mcp).unwrap();
@@ -290,6 +300,7 @@ impl Harness {
                 approval_deadline: Duration::from_secs(30),
                 on_backpressure: setup.probe,
                 oauth: setup.oauth,
+                sessions: setup.sessions,
                 ..RuntimeOptions::default()
             },
         )
@@ -371,6 +382,11 @@ impl Harness {
         while let Ok(e) = self.events.try_recv() {
             self.trace.push(e);
         }
+    }
+
+    /// The directories to hand to `Setup::reuse` for a restart of this harness.
+    pub fn dirs(&self) -> (PathBuf, PathBuf) {
+        (self.paths.project_root.clone(), self.paths.global.clone())
     }
 
     pub fn file(&self, name: &str) -> Vec<u8> {

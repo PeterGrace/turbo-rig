@@ -15,4 +15,10 @@ pub struct Cli {
     /// Validate configuration without network access.
     #[arg(long)]
     pub check_config: bool,
+    /// Resume a saved session of this project by its id (see `--list-sessions`).
+    #[arg(long, value_name = "ID", conflicts_with = "list_sessions")]
+    pub resume: Option<String>,
+    /// List this project's saved sessions and exit.
+    #[arg(long)]
+    pub list_sessions: bool,
 }

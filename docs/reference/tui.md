@@ -38,7 +38,7 @@ At least 100 columns: conversation (3/5) and inspector (2/5) side by side. Narro
 | Tab, Shift+Tab | Move focus |
 | PageUp/PageDown, wheel | Scroll the focused pane |
 
-Menus: Project (Reload settings), Session (New session, Cancel turn, Exit), Model (configured models), Help (Keys). MCP lists, for each server configured for OAuth, `Sign in: <server>` when no credentials are stored (or the stored ones were rejected) and `Sign out: <server>` when they are, from configuration and stored state rather than failures seen this run (otherwise a disabled "No server needs sign-in"); `Manage servers...` (F3) is always its last entry. Model ends with `Browse models...` (F2 again opens it too). Settings has `Edit settings...` and `Permissions...` (F4). Only actions with working commands are bound.
+Menus: Project (Reload settings), Session (New session, Cancel turn, then Resume and Delete entries for up to six other saved sessions of this project, titled by their first message, then Exit), Model (configured models), Help (Keys). MCP lists, for each server configured for OAuth, `Sign in: <server>` when no credentials are stored (or the stored ones were rejected) and `Sign out: <server>` when they are, from configuration and stored state rather than failures seen this run (otherwise a disabled "No server needs sign-in"); `Manage servers...` (F3) is always its last entry. Model ends with `Browse models...` (F2 again opens it too). Settings has `Edit settings...` and `Permissions...` (F4). Only actions with working commands are bound.
 
 ## Management dialogs
 
@@ -61,6 +61,10 @@ A change that cannot be handed to the runtime (full queue, stopped runtime) rele
 
 MCP forms accept a credential only as the NAME of an environment variable (`A-Z`, digits, `_`); anything else is refused and wiped from the screen. Names, URLs and commands are checked before anything is sent. Editing keeps fields the form does not show (OAuth client id, redirect URI, scopes). Sign-in and sign-out reuse `BeginSignIn`, `SignOut` and the existing sign-in dialog; no auth-only value passes through these dialogs or `RuntimeEvent`.
 
+## Resumed sessions
+
+Resume clears the view and rebuilds it from the saved transcript (display only: restored tool entries have no approval or output stream). Interrupted calls are shown as uncertain with a warning that they were not run again. A failed resume says why and keeps the current conversation. See [sessions](sessions.md).
+
 ## Approval dialog
 
 Shows the exact proposal: source, tool, canonical path, an outside-project warning, and the diff or command. Five actions: Allow once (`o`), Deny (`d`), Always allow tool (`t`), Always allow source (`s`), Allow everything (`e`). `p` and `g` choose Project or Global scope (default Project; a project grant suspends project trust and denies the current call, as the dialog states). Initial focus is Deny, so a stray Enter denies. Allow everything opens a second Confirm modal that defaults to Cancel; only `y` or Enter on its Confirm button sends the command, with `confirmation: true`. Key release and repeat events never act in modals. While a modal is open nothing reaches the prompt or the menu bar except exit. When Auto declined to decide, the dialog adds `Auto passed this to you. Its stated reason (model output, not verified): "..."`, sanitized and cut to 160 characters (an `Ask` record with provenance; reasons from other sources are not shown). `ApprovalAttemptRejected` and `Ask` decisions do not dismiss the dialog; the terminal `ApprovalDecision`, a finished turn, or a missing proposal does.
@@ -77,4 +81,4 @@ Shows the exact proposal: source, tool, canonical path, an outside-project warni
 
 ## Known gaps
 
-Session persistence is not wired. The settings dialog edits the common rows only (providers, other limits and the permission files are edited in the files, then Project > Reload settings). A key-hint bar shows F1-F4 and Esc/Ctrl+Q; F10 and Alt+letter open the menus.
+The settings dialog edits the common rows only (providers, other limits and the permission files are edited in the files, then Project > Reload settings). A key-hint bar shows F1-F4 and Esc/Ctrl+Q; F10 and Alt+letter open the menus.

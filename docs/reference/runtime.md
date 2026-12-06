@@ -18,6 +18,8 @@
 | `ResolveApproval` | Resolves a pending approval through the broker. |
 | `ReloadConfig` | Reloads settings and rebuilds the gate at a turn boundary (`ModelsChanged`, then `ConfigReloaded`). |
 | `NewSession` | Clears history and rebuilds the gate (`ModelsChanged`, then `SessionReset`); refused while a turn runs. |
+| `ResumeSession(id)` | Loads a saved session of this project, repairs it (unanswered calls become `Uncertain`) and replaces the current one. Refused while a turn runs. Emits `SessionResumed` or `SessionResumeFailed`; see [sessions](sessions.md). |
+| `DeleteSession(id)` | Deletes a saved session other than the active one (`SessionDeleted`, then `SessionsListed`). |
 | `ConnectMcp(server)` | Connects one enabled MCP server in the background (`McpStatus` events). Ordered lane; dropped with an `Error` when a later `DisconnectMcp` for the server overtook it. |
 | `DisconnectMcp(server)` | Disconnects one server and unregisters its tools, after the server's earlier lifecycle work, whose pending connects it cancels. Urgent lane. |
 | `ReloadMcp` | Disconnects every server and reconnects the enabled ones, at a turn boundary. Ordered lane. |
@@ -31,6 +33,10 @@
 ## Configuration changes
 
 `SaveSettings`, `RevokeGrant`, `SetMode` and `ApproveProject` each end in one `SettingsResult { action, outcome }` after any `ModelsChanged`, `ApprovalMode` and `ConfigReloaded`. `outcome` is `Ok(generation)` (the generation to name in the next change) or a fixed `SettingsError`: `Busy` (a turn runs or an approval is pending), `Conflict` (stale generation or the files changed on disk), `ProjectUntrusted`, `Invalid`, `NotFound`, `Uncertain` (the write may have happened; the runtime reloaded), `NotApplied` (written but the reload failed), `Failed`. The generation only increases while the runtime lives: every reload (after a save, an approval, `ReloadConfig` or `NewSession`) installs the previous generation plus one, so a command prepared before any of them is `Conflict`. `NotDelivered` is raised by a frontend whose command never reached the runtime. Messages never include file contents, paths or credentials. A refused write leaves the files as they were and does not reload. `RuntimeHandle::settings()` returns the current `ConfigSnapshot` (effective settings, origins, project trust and the unapplied project preview); it is transient and never put in an event. `SettingsPatch::removed_servers` deletes entries from `mcp.json` and is not read from files.
+
+## Sessions
+
+With `RuntimeOptions::sessions` set the runtime announces `SessionActive(id)` at start and after `NewSession`, and `SessionsListed(summaries)` (most recent first) whenever the saved set changes. `SessionResumed { session, model, events, total_events, uncertain_calls, interrupted_turn }` carries at most the last 500 transcript items, rebuilt from validated history. `SessionResumeFailed { session, reason }` leaves the current session untouched. Without a store, resume and delete answer with an `Error`. Files, redaction and safety rules are in [sessions](sessions.md).
 
 ## MCP
 

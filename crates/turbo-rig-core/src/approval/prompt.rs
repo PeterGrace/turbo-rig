@@ -261,6 +261,26 @@ fn scrub(value: &serde_json::Value, redacted: &mut bool) -> serde_json::Value {
     }
 }
 
+const WITHHELD: &str = "[withheld: contains private key material]";
+
+/// Text for long-term storage: the same denylist the Auto evaluator input uses. Text holding
+/// private key material is replaced whole, since its body can sit where no pattern looks.
+/// A denylist cannot recognise every secret; stored sessions stay sensitive.
+pub(crate) fn redact_text(text: &str) -> String {
+    if private_key().is_match(text) {
+        return WITHHELD.to_owned();
+    }
+    scrub_text(text, &mut false)
+}
+
+/// Tool arguments for long-term storage; see [`redact_text`]. Always a JSON object.
+pub(crate) fn redact_arguments(value: &serde_json::Value) -> serde_json::Value {
+    if has_private_key(value) {
+        return serde_json::json!({ "withheld": WITHHELD });
+    }
+    scrub(value, &mut false)
+}
+
 fn excerpt(text: &str, max: usize) -> &str {
     let mut end = text.len().min(max);
     while !text.is_char_boundary(end) {

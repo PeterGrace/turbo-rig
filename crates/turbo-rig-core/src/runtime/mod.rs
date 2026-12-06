@@ -7,6 +7,7 @@
 mod agent;
 mod history;
 mod mcp_lanes;
+mod persist;
 mod turn;
 
 use std::{
@@ -33,7 +34,7 @@ use self::{
     mcp_lanes::McpLanes,
     turn::TurnReport,
 };
-use crate::ServerId;
+use crate::sessions::{ResumeFailure, SessionStore};
 use crate::{
     AppError, AppFuture, CallId, ModelSelection, ProviderName, RuntimeCommand, RuntimeEvent,
     SettingsAction, SettingsError, TurnId, TurnOutcome,
@@ -41,6 +42,7 @@ use crate::{
     config::{CliOverrides, ConfigLoader, ConfigPaths, ConfigSnapshot, ConfigStore, EnvOverrides},
     providers::{InventoryOrigin, InventoryStatus, ModelInventory, ProviderRegistry},
 };
+use crate::{ServerId, SessionId};
 
 /// Bounded sender for runtime events. Control events are lossless; text and tool output
 /// updates are best-effort and always have an authoritative terminal event.
@@ -121,6 +123,8 @@ pub struct RuntimeOptions {
     /// OAuth sign-in for MCP servers configured with `auth = "oauth"`. Without it such
     /// servers stay unauthenticated.
     pub oauth: Option<crate::auth::OAuthService>,
+    /// Where sessions are saved after each turn. Without it nothing is saved or resumable.
+    pub sessions: Option<SessionStore>,
 }
 impl Default for RuntimeOptions {
     fn default() -> Self {
@@ -129,6 +133,7 @@ impl Default for RuntimeOptions {
             on_backpressure: None,
             auto_connect_mcp: true,
             oauth: None,
+            sessions: None,
         }
     }
 }
@@ -268,6 +273,10 @@ impl Runtime {
         let (urgent, urgent_rx) = mpsc::channel(limits.control_events);
         let (ordered, ordered_rx) = mpsc::channel(limits.control_events);
         let selected = config.snapshot.settings.selected_model.clone();
+        let persist = options
+            .sessions
+            .clone()
+            .map(|store| persist::Persist::new(store, config.paths.project_id.clone()));
         let actor = Actor {
             config,
             models,
@@ -294,6 +303,7 @@ impl Runtime {
             mcp_reload_pending: None,
             mcp: McpLanes::new(stop.clone()),
             auth: auth_tx,
+            persist,
         };
         let mut actor = actor;
         actor.auto_connect(0);
@@ -433,6 +443,8 @@ impl RuntimeHandle {
                 | RuntimeCommand::ConnectMcp(_)
                 | RuntimeCommand::ReloadMcp
                 | RuntimeCommand::NewSession
+                | RuntimeCommand::ResumeSession(_)
+                | RuntimeCommand::DeleteSession(_)
                 | RuntimeCommand::SaveSettings { .. }
                 | RuntimeCommand::RevokeGrant { .. }
                 | RuntimeCommand::SetMode { .. }
@@ -573,7 +585,12 @@ struct Actor {
     /// MCP lifecycle work running beside the actor in per-server command order; aborted
     /// at shutdown.
     mcp: McpLanes,
+    /// Session persistence, when configured.
+    persist: Option<persist::Persist>,
 }
+
+/// Transcript items sent with `SessionResumed`.
+const RESUME_EVENTS: usize = 500;
 
 /// Diagnostics (`Error`) are dropped once this many actor events await delivery.
 const DIAGNOSTIC_BACKLOG: usize = 16;
@@ -622,6 +639,7 @@ impl Actor {
         mut ordered: mpsc::Receiver<Message>,
         forwarder: JoinHandle<()>,
     ) {
+        self.announce_session().await;
         loop {
             if self.flush() {
                 if let Some(release) = self.release.take() {
@@ -721,7 +739,7 @@ impl Actor {
                 // Sent before a `Cancel` that overtook it on the urgent lane.
                 self.emit(RuntimeEvent::QueueDropped(1));
             }
-            RuntimeCommand::Submit(text) => self.submit(text),
+            RuntimeCommand::Submit(text) => self.submit(text).await,
             RuntimeCommand::Cancel => {
                 self.cancel_floor = self.cancel_floor.max(seq);
                 if let Some(active) = &self.active {
@@ -766,6 +784,8 @@ impl Actor {
                     self.new_session(seq).await;
                 }
             }
+            RuntimeCommand::ResumeSession(session) => self.resume_session(session, seq).await,
+            RuntimeCommand::DeleteSession(session) => self.delete_session(session).await,
             RuntimeCommand::ConnectMcp(server) => {
                 if self.host.mcp.status(&server).is_none() {
                     self.error("unknown mcp server");
@@ -1100,7 +1120,7 @@ impl Actor {
         self.emit(RuntimeEvent::ModelSelected(selection));
     }
 
-    fn submit(&mut self, text: String) {
+    async fn submit(&mut self, text: String) {
         if text.trim().is_empty() || text.len() > self.host.limits.session_window_bytes {
             self.error("submission is empty or too large");
         } else if self.needs_new_session {
@@ -1112,14 +1132,14 @@ impl Actor {
                 self.queue.push_back(text);
             }
         } else {
-            self.start_turn(text);
+            self.start_turn(text).await;
         }
     }
 
     /// Start a turn. Returns false when nothing was started (no model, or the prompt
     /// cannot fit the window), so the caller can move on to the next queued submission.
     /// The turn task waits for `release`, sent once `TurnStarted` is accepted.
-    fn start_turn(&mut self, text: String) -> bool {
+    async fn start_turn(&mut self, text: String) -> bool {
         let Some(selection) = self.selected.clone() else {
             self.error("no model selected");
             self.drop_queue();
@@ -1141,6 +1161,8 @@ impl Actor {
             });
             return false;
         }
+        // Saved before the model is called, so a crash leaves this turn marked interrupted.
+        self.save_session(Some((id, &text))).await;
         let cancel = self.stop.child_token();
         // Context for the Auto evaluator only; it never sees history or other turns.
         let _ = self.host.broker.set_task(&text);
@@ -1197,11 +1219,16 @@ impl Actor {
                 (vec![Record::User(active.text)], TurnOutcome::Failed)
             }
         };
+        if let Some(p) = self.persist.as_mut() {
+            p.commit(&records, active.id, outcome);
+        }
         self.history.extend(records);
         self.emit(RuntimeEvent::TurnFinished {
             turn: active.id,
             outcome,
         });
+        self.save_session(None).await;
+        self.announce_list().await;
         if outcome == TurnOutcome::UnsupportedContent {
             self.needs_new_session = true;
             self.emit(RuntimeEvent::NewSessionRequired);
@@ -1223,7 +1250,7 @@ impl Actor {
             self.boundary = false;
         } else if let Some(next) = self.queue.pop_front() {
             // A submission that cannot start (it no longer fits) must not strand the rest.
-            if self.start_turn(next) {
+            if self.start_turn(next).await {
                 self.boundary = false;
             }
         } else {
@@ -1233,9 +1260,18 @@ impl Actor {
 
     /// Load settings from disk and bind a fresh gate to them. Failure keeps the current gate.
     fn fresh_host(&self) -> Result<(ConfigSnapshot, Host, Arc<dyn ModelSource>), AppError> {
-        let mut snapshot =
-            ConfigLoader::load(&self.config.paths, &self.config.env, &self.config.cli)?;
-        // The loader starts at 0; a reload must never reuse a generation a stale command holds.
+        let snapshot = ConfigLoader::load(&self.config.paths, &self.config.env, &self.config.cli)?;
+        self.host_for(snapshot)
+    }
+
+    /// Build a host for `snapshot`. This publishes the approval mode and reconfigures the
+    /// shared OAuth service, so call it only once the result will be installed.
+    fn host_for(
+        &self,
+        mut snapshot: ConfigSnapshot,
+    ) -> Result<(ConfigSnapshot, Host, Arc<dyn ModelSource>), AppError> {
+        // The loader starts at 0; every reload (including a resume) must install a new
+        // generation, so a command prepared before it is stale.
         snapshot.generation = self.config.snapshot.generation.saturating_add(1);
         let (host, source) = build_host(
             &self.config,
@@ -1315,11 +1351,183 @@ impl Actor {
                 self.history.clear();
                 self.queue.clear();
                 self.needs_new_session = false;
+                if let Some(p) = self.persist.as_mut() {
+                    p.reset();
+                }
                 self.emit(RuntimeEvent::SessionReset);
+                self.announce_session().await;
             }
             Err(_) => {
                 self.error("new session could not be started; keeping current session");
             }
+        }
+    }
+
+    /// Report the active session and the saved ones.
+    async fn announce_session(&mut self) {
+        if let Some(p) = &self.persist {
+            let id = p.id.clone();
+            self.emit(RuntimeEvent::SessionActive(id));
+        }
+        self.announce_list().await;
+    }
+
+    async fn announce_list(&mut self) {
+        if let Some(p) = &self.persist {
+            let list = p.list().await;
+            self.emit(RuntimeEvent::SessionsListed(list));
+        }
+    }
+
+    /// Save the active session, warning (once until a save succeeds) when that fails. A failed
+    /// save leaves the previous copy in place; it is never reported as durable.
+    async fn save_session(&mut self, in_flight: Option<(TurnId, &str)>) {
+        use self::persist::Saved;
+        let Some(p) = self.persist.as_mut() else {
+            return;
+        };
+        let saved = p
+            .save(self.history.records(), self.selected.as_ref(), in_flight)
+            .await;
+        let warning = match saved {
+            Saved::Ok => None,
+            Saved::Uncertain => Some("session was saved but could not be confirmed durable"),
+            Saved::Conflict => {
+                Some("session was changed by another process; this session is no longer saved")
+            }
+            Saved::Failed => {
+                Some("session could not be saved; the previous saved copy is unchanged")
+            }
+        };
+        if let Some(text) = warning
+            && !p.warned
+        {
+            p.warned = true;
+            self.error(text);
+        }
+    }
+
+    async fn resume_session(&mut self, session: SessionId, seq: u64) {
+        if self.active.is_some() {
+            self.error("a turn is running; cancel it before resuming a session");
+            return;
+        }
+        let Some(p) = &self.persist else {
+            self.error("session saving is not enabled");
+            return;
+        };
+        if p.id == session {
+            self.error("that session is already active");
+            return;
+        }
+        let (store, project) = (p.store(), p.project().clone());
+        let mut loaded = match persist::load(store, project, session.clone()).await {
+            Ok(loaded) => loaded,
+            Err(e) => return self.resume_failed(session, e.into()),
+        };
+        let repaired = crate::sessions::repair(std::mem::take(&mut loaded.snapshot.history));
+        let history = History::from_records(repaired.history.clone());
+        // Approvals come from the policy files on disk, through a fresh gate; nothing in the
+        // saved file can grant anything. The settings are loaded, and the window checked
+        // against them (the limits that will be in force), before a host is built: building
+        // one publishes the approval mode and reconfigures the shared sign-in service, which a
+        // refused resume must not do.
+        let Ok(snapshot) =
+            ConfigLoader::load(&self.config.paths, &self.config.env, &self.config.cli)
+        else {
+            return self.resume_failed(session, ResumeFailure::Unavailable);
+        };
+        if history.bytes() > snapshot.settings.limits.session_window_bytes {
+            // Never truncated silently: the user starts a new session instead.
+            return self.resume_failed(session, ResumeFailure::ExceedsWindow);
+        }
+        let Ok((snapshot, host, source)) = self.host_for(snapshot) else {
+            return self.resume_failed(session, ResumeFailure::Unavailable);
+        };
+        self.announce_cancelled_sign_ins();
+        if let Some(model) = &loaded.snapshot.model
+            && source.model(model).is_ok()
+        {
+            self.selected = Some(model.clone());
+        }
+        self.install(seq, snapshot, host, source).await;
+        self.queue.clear();
+        // Unsupported history stays unsupported: continuing still needs a new session.
+        self.needs_new_session = loaded
+            .snapshot
+            .turns
+            .iter()
+            .any(|t| t.state == crate::sessions::TurnState::UnsupportedContent);
+        let last_turn = loaded
+            .snapshot
+            .turns
+            .iter()
+            .map(|t| t.turn.0)
+            .max()
+            .unwrap_or(0);
+        self.next_turn = self.next_turn.max(last_turn.saturating_add(1));
+        self.next_call.fetch_max(
+            crate::sessions::max_call_number(history.records()).saturating_add(1),
+            Ordering::SeqCst,
+        );
+        self.history = history;
+        if let Some(p) = self.persist.as_mut() {
+            p.adopt(loaded, self.history.records());
+        }
+        if repaired.changed() {
+            // Make the uncertain marks durable, not only this process's view of them.
+            self.save_session(None).await;
+        }
+        let all = self
+            .persist
+            .as_ref()
+            .map(|p| p.events().to_vec())
+            .unwrap_or_default();
+        let total_events = all.len();
+        let events = all[total_events.saturating_sub(RESUME_EVENTS)..].to_vec();
+        self.emit(RuntimeEvent::SessionResumed {
+            session,
+            model: self.selected.clone(),
+            events,
+            total_events,
+            uncertain_calls: repaired.uncertain,
+            interrupted_turn: repaired.interrupted,
+        });
+        if self.needs_new_session {
+            self.emit(RuntimeEvent::NewSessionRequired);
+        }
+        self.announce_list().await;
+    }
+
+    fn resume_failed(&mut self, session: SessionId, reason: ResumeFailure) {
+        self.emit(RuntimeEvent::SessionResumeFailed { session, reason });
+    }
+
+    async fn delete_session(&mut self, session: SessionId) {
+        let Some(p) = &self.persist else {
+            self.error("session saving is not enabled");
+            return;
+        };
+        if p.id == session {
+            self.error("the active session cannot be deleted; start a new session first");
+            return;
+        }
+        let (store, project, id) = (p.store(), p.project().clone(), session.clone());
+        let done = tokio::task::spawn_blocking(move || store.delete(&project, &id)).await;
+        match done {
+            Ok(Ok(())) => {
+                self.emit(RuntimeEvent::SessionDeleted(session));
+                self.announce_list().await;
+            }
+            Ok(Err(AppError::Session(e))) => {
+                use crate::sessions::SessionError;
+                self.error(match e {
+                    SessionError::NotFound | SessionError::InvalidId => "no such saved session",
+                    SessionError::Locked => "that session is open in another process",
+                    _ => "session could not be deleted",
+                });
+            }
+            _ => self.error("session could not be deleted"),
         }
     }
 }

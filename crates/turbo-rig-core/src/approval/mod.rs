@@ -17,6 +17,7 @@ pub use policy::{
     ToolOutcome, ToolProposal,
 };
 pub use prompt::{AutoPrompt, PromptSource};
+pub(crate) use prompt::{redact_arguments, redact_text};
 
 use crate::{
     AppError, AppFuture, CallId,

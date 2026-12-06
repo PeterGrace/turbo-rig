@@ -13,12 +13,13 @@ use ratatui::layout::{Position, Rect};
 use ratatui_turbovision::{HitMap, Theme};
 use turbo_rig_core::{
     AppError, CallId, ModelSelection, ProviderName, RuntimeCommand, RuntimeEvent, ServerId,
-    SettingsAction, SettingsError, ToolStatus, TurnId, TurnOutcome,
+    SessionId, SettingsAction, SettingsError, ToolStatus, TurnId, TurnOutcome,
     approval::{ApprovalAction, ApprovalMode, Decision, ToolProposal},
     auth::AuthEvent,
     config::ConfigSnapshot,
     mcp::McpState,
     providers::ModelInventory,
+    sessions::{SessionSummary, VisibleEvent},
 };
 
 use crate::{
@@ -49,6 +50,9 @@ const MAX_TOOL_OUTPUT: usize = 64 * 1024;
 const MAX_PREVIEWS: usize = 32;
 const MAX_APPROVALS: usize = 64;
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
+/// Saved sessions offered as menu entries, per action.
+const MENU_SESSIONS: usize = 6;
+const MAX_SESSIONS: usize = 100;
 const WHEEL_LINES: usize = 3;
 
 /// Which area receives keyboard input.
@@ -163,6 +167,8 @@ pub(crate) enum MenuAction {
     Permissions,
     SignIn(ServerId),
     SignOut(ServerId),
+    ResumeSession(SessionId),
+    DeleteSession(SessionId),
 }
 
 pub(crate) struct MenuEntry {
@@ -208,6 +214,9 @@ pub struct TuiApp {
     pub(crate) queued: usize,
     pub(crate) last_turn: u64,
     pub(crate) needs_new_session: bool,
+    /// The session being saved, and the saved ones of this project, from runtime events.
+    session: Option<SessionId>,
+    sessions: Vec<SessionSummary>,
     pub(crate) entries: VecDeque<Entry>,
     entry_bytes: usize,
     pub(crate) streaming: Option<Streaming>,
@@ -282,6 +291,8 @@ impl TuiApp {
             queued: 0,
             last_turn: 0,
             needs_new_session: false,
+            session: None,
+            sessions: Vec::new(),
             entries: VecDeque::new(),
             entry_bytes: 0,
             streaming: None,
@@ -591,18 +602,67 @@ impl TuiApp {
                 }
             }
             RuntimeEvent::SessionReset => {
-                self.entries.clear();
-                self.entry_bytes = 0;
-                self.streaming = None;
-                self.tools.clear();
-                self.selected_tool = None;
-                self.approvals.clear();
-                self.reconcile();
-                self.needs_new_session = false;
-                self.turn_active = false;
-                self.queued = 0;
-                self.conv_scroll = 0;
+                self.clear_view();
                 self.note("New session started.");
+            }
+            RuntimeEvent::SessionActive(id) => {
+                self.note(&format!(
+                    "Session {} is saved after each turn.",
+                    sanitize(&id.0)
+                ));
+                self.session = Some(id);
+            }
+            RuntimeEvent::SessionsListed(list) => {
+                self.sessions = list.into_iter().take(MAX_SESSIONS).collect();
+            }
+            RuntimeEvent::SessionResumed {
+                session,
+                model,
+                events,
+                total_events,
+                uncertain_calls,
+                interrupted_turn,
+            } => {
+                self.clear_view();
+                self.model = model;
+                if total_events > events.len() {
+                    self.note(&format!(
+                        "Showing the last {} of {total_events} transcript items.",
+                        events.len()
+                    ));
+                }
+                for event in events {
+                    self.replay(event);
+                }
+                self.note(&format!("Resumed session {}.", sanitize(&session.0)));
+                if uncertain_calls > 0 {
+                    self.push(
+                        EntryKind::Error,
+                        &format!(
+                            "{uncertain_calls} tool call(s) were interrupted. They are marked uncertain and were not run again; check the current state before repeating them."
+                        ),
+                    );
+                }
+                if interrupted_turn {
+                    self.note(
+                        "The last turn was cut off before it replied; nothing was run again.",
+                    );
+                }
+                self.session = Some(session);
+            }
+            RuntimeEvent::SessionResumeFailed { session, reason } => {
+                self.push(
+                    EntryKind::Error,
+                    &format!(
+                        "Could not resume session {}: {}. The current session is unchanged; Session > New session starts a clean one.",
+                        sanitize(&session.0),
+                        reason.text()
+                    ),
+                );
+            }
+            RuntimeEvent::SessionDeleted(id) => {
+                self.sessions.retain(|s| s.session != id);
+                self.note(&format!("Deleted session {}.", sanitize(&id.0)));
             }
             _ => {}
         }
@@ -624,6 +684,52 @@ impl TuiApp {
                 self.auto_reasons.pop_first();
             }
             self.auto_reasons.insert(call.clone(), clean);
+        }
+    }
+
+    /// Forget the visible conversation, as for a new or resumed session.
+    fn clear_view(&mut self) {
+        self.entries.clear();
+        self.entry_bytes = 0;
+        self.streaming = None;
+        self.tools.clear();
+        self.selected_tool = None;
+        self.approvals.clear();
+        self.reconcile();
+        self.needs_new_session = false;
+        self.turn_active = false;
+        self.queued = 0;
+        self.conv_scroll = 0;
+    }
+
+    /// Show one saved transcript item. Tool entries are display only: no approval or output
+    /// stream is attached to them.
+    fn replay(&mut self, event: VisibleEvent) {
+        match event {
+            VisibleEvent::User { text } => self.push(EntryKind::User, &text),
+            VisibleEvent::Assistant { text } => self.push(EntryKind::Assistant, &text),
+            VisibleEvent::Tool {
+                call,
+                name,
+                status,
+                content,
+            } => {
+                if self.tools.len() >= MAX_TOOLS {
+                    self.tools.remove(0);
+                    self.selected_tool = self.selected_tool.and_then(|i| i.checked_sub(1));
+                }
+                self.tools.push(ToolEntry {
+                    call: call.clone(),
+                    name: sanitize(&name),
+                    status: Some(status),
+                    started: true,
+                    decision: None,
+                    output: sanitize(truncate_bytes(&content, MAX_TOOL_OUTPUT)),
+                    truncated: content.len() > MAX_TOOL_OUTPUT,
+                    preview: None,
+                });
+                self.push(EntryKind::Tool(call), "");
+            }
         }
     }
 
@@ -946,6 +1052,10 @@ impl TuiApp {
             1 => vec![
                 entry("~New session", "", !self.busy(), MenuAction::NewSession),
                 entry("~Cancel turn", "Esc", self.busy(), MenuAction::CancelTurn),
+            ]
+            .into_iter()
+            .chain(self.session_entries())
+            .chain([
                 MenuEntry {
                     label: String::new(),
                     shortcut: "",
@@ -953,7 +1063,8 @@ impl TuiApp {
                     action: None,
                 },
                 entry("E~xit", "^Q", true, MenuAction::Exit),
-            ],
+            ])
+            .collect(),
             MODEL_MENU => {
                 let mut items = Vec::new();
                 if self.models.is_empty() {
@@ -1028,6 +1139,56 @@ impl TuiApp {
             ],
             _ => vec![entry("~Keys", "F1", true, MenuAction::Help)],
         }
+    }
+
+    /// Resume and delete entries for the saved sessions other than the active one. Titles are
+    /// the user's own first message; they are sanitised like any external text.
+    fn session_entries(&self) -> Vec<MenuEntry> {
+        let others: Vec<&SessionSummary> = self
+            .sessions
+            .iter()
+            .filter(|s| self.session.as_ref() != Some(&s.session))
+            .take(MENU_SESSIONS)
+            .collect();
+        let label = |s: &SessionSummary| {
+            let title = if s.title.is_empty() {
+                s.session.0.chars().take(8).collect()
+            } else {
+                s.title.chars().take(36).collect::<String>()
+            };
+            sanitize(&title).replace('~', "\u{223C}")
+        };
+        let separator = || MenuEntry {
+            label: String::new(),
+            shortcut: "",
+            enabled: false,
+            action: None,
+        };
+        if others.is_empty() {
+            return vec![
+                separator(),
+                MenuEntry {
+                    label: "No other saved sessions".to_string(),
+                    shortcut: "",
+                    enabled: false,
+                    action: None,
+                },
+            ];
+        }
+        let mut items = vec![separator()];
+        items.extend(others.iter().map(|s| MenuEntry {
+            label: format!("Resume: {}", label(s)),
+            shortcut: "",
+            enabled: !self.busy(),
+            action: Some(MenuAction::ResumeSession(s.session.clone())),
+        }));
+        items.extend(others.iter().map(|s| MenuEntry {
+            label: format!("Delete: {}", label(s)),
+            shortcut: "",
+            enabled: true,
+            action: Some(MenuAction::DeleteSession(s.session.clone())),
+        }));
+        items
     }
 
     fn open_menu(&mut self, menu: usize) {
@@ -1131,6 +1292,12 @@ impl TuiApp {
             }
             Some(MenuAction::SignOut(server)) => {
                 self.commands.push(RuntimeCommand::SignOut(server));
+            }
+            Some(MenuAction::ResumeSession(session)) => {
+                self.commands.push(RuntimeCommand::ResumeSession(session));
+            }
+            Some(MenuAction::DeleteSession(session)) => {
+                self.commands.push(RuntimeCommand::DeleteSession(session));
             }
             None => {}
         }
