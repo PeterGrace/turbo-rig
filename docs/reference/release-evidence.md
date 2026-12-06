@@ -75,16 +75,17 @@ reviewed (PR 37), and on the milestone head it merged into:
 | Local gate (PR 37) | `0d2c57d` | `successful_shell_cleans_owned_descendant` (#31) | Same; documentation-only head; the rerun passed |
 | CI run 47688560678 (milestone push) | `c076e5b` | `a_hang_up_after_a_remote_write_never_repeats_it_on_resume` | "the MCP manager never showed the server connected" after the full 20 s bound |
 
-The PTY test failed four times in CI in all. During PR 37 it was changed to wait for the fake MCP
-server's `tools/list` count and then for the `nnected]` tail of the drawn text. PR 37 reported 8
-passing runs in a row under local load (that log was not kept), and CI passed on its head `6e92663`. That change did not remove
-the race: the merged head `c076e5b`, whose tree is identical to `6e92663`, failed in CI.
+The PTY test failed four times in CI in all, with three different matchers on the drawn text:
+`onnected` at `85c6515` and `64fa007`, `connected` outside `disconnected` at `fe1dc30`, and the
+fake MCP server's `tools/list` count followed by the `nnected]` tail in the version PR 37 merged.
+PR 37 reported 8 passing runs of that version in a row under local load (that log was not kept),
+and CI passed on its head `6e92663`. That version did not remove the race: the merged head `c076e5b`, whose tree is identical to `6e92663`, failed in CI.
 
 Cause (issue 39): the test searched the drawn byte stream. If F3 opened the MCP manager while the
 server was still connecting (the fake server counts `tools/list` before answering, and the
 interface updates after the answer arrives), the row was drawn whole as `[connecting]`, and the
-change to connected redrew only the cells that differ, `ed] (global)`. The CI log of run
-47688560678 shows both fragments and no `nnected]`. The interface redrew correctly; the test was
+change to connected redrew only the cells that differ, `ed] (global)`, which none of the three
+matchers finds. The CI logs of all four failures show both fragments. The interface redrew correctly; the test was
 wrong. Red: with a 1.5 s pause added to the fake server's `tools/list` (a local change, not
 committed), the old test failed 5 of 5 runs with the same message; the fixed test passed 5 of 5,
 and then 20 of 20 runs of the whole PTY suite on two CPUs shared with four busy loops. Without the
