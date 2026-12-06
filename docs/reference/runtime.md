@@ -16,8 +16,8 @@
 | `Cancel` | Cancels the running turn and drops queued submissions (`QueueDropped(n)`), including a `Submit` sent earlier that backpressure still holds. |
 | `SelectModel` | Validated at once; applied immediately when idle, otherwise at the next turn boundary (`ModelSelected`). |
 | `ResolveApproval` | Resolves a pending approval through the broker. |
-| `ReloadConfig` | Reloads settings and rebuilds the gate at a turn boundary (`ConfigReloaded`). |
-| `NewSession` | Clears history and rebuilds the gate (`SessionReset`); refused while a turn runs. |
+| `ReloadConfig` | Reloads settings and rebuilds the gate at a turn boundary (`ModelsChanged`, then `ConfigReloaded`). |
+| `NewSession` | Clears history and rebuilds the gate (`ModelsChanged`, then `SessionReset`); refused while a turn runs. |
 | `ConnectMcp(server)` | Connects one enabled MCP server in the background (`McpStatus` events). Ordered lane. |
 | `DisconnectMcp(server)` | Disconnects one server and unregisters its tools. Urgent lane. |
 | `ReloadMcp` | Disconnects every server and reconnects the enabled ones, at a turn boundary. Ordered lane. |
@@ -83,3 +83,5 @@ Approval gates built by `ReloadConfig` and `NewSession` announce their mode with
 ## Queued submissions
 
 When the running turn ends, queued submissions are tried in order until one starts; a submission that no longer fits ends `ContextExhausted` and the next is tried. If no model is available the rest are dropped with `QueueDropped`.
+
+`ModelsChanged { models, selected }` is emitted whenever a reload or new session installs new settings, so a frontend refreshes its model list and the selected model (the runtime may change the selection when the old one is no longer available).

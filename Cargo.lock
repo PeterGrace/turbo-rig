@@ -585,6 +585,7 @@ dependencies = [
  "crossterm_winapi",
  "derive_more",
  "document-features",
+ "futures-core",
  "mio",
  "parking_lot",
  "rustix",
@@ -3717,7 +3718,13 @@ name = "turbo-rig"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "crossterm",
+ "futures",
+ "ratatui",
  "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
  "turbo-rig-core",
  "turbo-rig-tui",
 ]
@@ -3757,9 +3764,17 @@ name = "turbo-rig-tui"
 version = "0.1.0"
 dependencies = [
  "crossterm",
+ "futures",
  "ratatui",
  "ratatui-turbovision",
+ "rig-core",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
  "turbo-rig-core",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

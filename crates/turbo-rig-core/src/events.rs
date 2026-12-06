@@ -169,6 +169,14 @@ pub enum RuntimeEvent {
     ModelSelected(ModelSelection),
     /// Queued submissions were dropped by a cancel.
     QueueDropped(usize),
+    /// The effective model choices changed (settings reload or new session). Sent before the
+    /// `ConfigReloaded` or `SessionReset` that caused it, so a frontend can refresh its menus.
+    ModelsChanged {
+        /// Every configured model, sorted by provider then as listed.
+        models: Vec<ModelSelection>,
+        /// The model the next turn will use, if any.
+        selected: Option<ModelSelection>,
+    },
     /// Settings were reloaded at a turn boundary.
     ConfigReloaded {
         /// New generation.

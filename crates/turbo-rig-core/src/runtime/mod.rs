@@ -836,9 +836,24 @@ impl Actor {
         {
             self.selected = snapshot.settings.selected_model.clone();
         }
+        let models = snapshot
+            .settings
+            .providers
+            .iter()
+            .flat_map(|(name, provider)| {
+                provider.models.iter().map(|m| ModelSelection {
+                    provider: name.clone(),
+                    model: m.clone(),
+                })
+            })
+            .collect();
         self.config.snapshot = snapshot;
         self.host = Arc::new(host);
         self.source = source;
+        self.emit(RuntimeEvent::ModelsChanged {
+            models,
+            selected: self.selected.clone(),
+        });
         self.auto_connect();
     }
 

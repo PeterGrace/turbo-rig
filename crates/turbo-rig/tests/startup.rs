@@ -1,7 +1,7 @@
 use std::process::Command;
 
 #[cfg(target_os = "linux")]
-fn assert_no_network_calls(args: &[&str]) {
+fn assert_no_network_calls(args: &[&str], succeeds: bool) {
     let directory = tempfile::tempdir().expect("create trace directory");
     let trace = directory.path().join("network.trace");
     let output = Command::new("strace")
@@ -12,7 +12,7 @@ fn assert_no_network_calls(args: &[&str]) {
         .env_clear()
         .output()
         .expect("strace is required for the offline startup contract");
-    assert!(output.status.success());
+    assert_eq!(output.status.success(), succeeds);
     let network_calls = std::fs::read_to_string(trace).expect("read network trace");
     assert!(
         !network_calls
@@ -32,7 +32,7 @@ fn startup_help_is_offline() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("--project"));
     #[cfg(target_os = "linux")]
-    assert_no_network_calls(&["--help"]);
+    assert_no_network_calls(&["--help"], true);
 }
 
 #[test]
@@ -46,14 +46,17 @@ fn version_exits_successfully() {
 }
 
 #[test]
-fn unconfigured_launch_exits_without_a_provider() {
+fn launch_without_a_terminal_fails_offline_with_a_clear_message() {
+    // The interface needs a terminal; with none attached (and no configuration) it must say so
+    // and exit nonzero without any network access.
     let output = Command::new(env!("CARGO_BIN_EXE_turbo-rig"))
         .env_clear()
         .output()
-        .expect("run binary without configuration");
-    assert!(output.status.success());
+        .expect("run binary without a terminal");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("interactive terminal is required"));
     #[cfg(target_os = "linux")]
-    assert_no_network_calls(&[]);
+    assert_no_network_calls(&[], false);
 }
 
 #[test]

@@ -9,7 +9,19 @@ license.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
 ratatui-turbovision.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 turbo-rig-core.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+rig-core = { workspace = true, features = ["test-utils"] }
+ratatui = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
