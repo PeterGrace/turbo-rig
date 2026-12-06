@@ -1230,17 +1230,18 @@ impl Actor {
         };
         let repaired = crate::sessions::repair(std::mem::take(&mut loaded.snapshot.history));
         let history = History::from_records(repaired.history.clone());
-        if history.bytes() > self.host.limits.session_window_bytes {
-            // Never truncated silently: the user starts a new session instead.
-            return self.resume_failed(session, ResumeFailure::ExceedsWindow);
-        }
         // Approvals come from the policy files on disk, through a fresh gate; nothing in the
-        // saved file can grant anything.
+        // saved file can grant anything. The window is checked against that fresh host, the
+        // limits that will actually be in force, before anything is replaced.
         let fresh = self.fresh_host();
-        self.announce_cancelled_sign_ins();
         let Ok((snapshot, host, source)) = fresh else {
             return self.resume_failed(session, ResumeFailure::Unavailable);
         };
+        if history.bytes() > host.limits.session_window_bytes {
+            // Never truncated silently: the user starts a new session instead.
+            return self.resume_failed(session, ResumeFailure::ExceedsWindow);
+        }
+        self.announce_cancelled_sign_ins();
         if let Some(model) = &loaded.snapshot.model
             && source.model(model).is_ok()
         {

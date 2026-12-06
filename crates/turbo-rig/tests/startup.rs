@@ -181,3 +181,49 @@ fn listing_sessions_prints_nothing_for_a_project_without_any_and_stays_offline()
     assert!(output.status.success(), "{output:?}");
     assert!(output.stdout.is_empty());
 }
+
+/// A state directory that is a symlink into the project is inside it, however it is spelled.
+#[test]
+fn a_state_directory_linked_into_the_project_disables_persistence() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(project.join("private-state")).unwrap();
+    let alias = dir.path().join("state-alias");
+    std::os::unix::fs::symlink(project.join("private-state"), &alias).unwrap();
+    assert!(turbo_rig::sessions::store_outside(&alias, &project).is_none());
+    assert!(turbo_rig::sessions::store_outside(&alias.join("new"), &project).is_none());
+    assert!(turbo_rig::sessions::store_outside(&project.join("state"), &project).is_none());
+    assert!(turbo_rig::sessions::store_outside(&dir.path().join("elsewhere"), &project).is_some());
+}
+
+/// Even a store handed out earlier refuses to write once its root resolves into the project,
+/// and nothing is created there.
+#[test]
+fn a_link_made_after_startup_is_refused_by_the_store() {
+    use turbo_rig_core::{
+        ProjectId, SessionId,
+        sessions::{SessionError, SessionSnapshot},
+    };
+    let dir = tempfile::tempdir().expect("temp dir");
+    let project = dir.path().join("project");
+    let target = project.join("private-state");
+    std::fs::create_dir_all(&target).unwrap();
+    let root = dir.path().join("state");
+    let store = turbo_rig::sessions::store_outside(&root, &project).expect("outside at first");
+    std::os::unix::fs::symlink(&target, &root).unwrap();
+    let snapshot = SessionSnapshot {
+        project: ProjectId("p1".into()),
+        session: SessionId("s1".into()),
+        sequence: 1,
+        model: None,
+        history: Vec::new(),
+        events: Vec::new(),
+        turns: Vec::new(),
+    };
+    let error = store.save(&snapshot).expect_err("refused");
+    assert!(matches!(
+        error,
+        turbo_rig_core::AppError::Session(SessionError::Insecure)
+    ));
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+}

@@ -190,11 +190,25 @@ pub(super) async fn load(
     project: ProjectId,
     session: SessionId,
 ) -> Result<Loaded, SessionError> {
+    load_with(store, project, session, || {}).await
+}
+
+/// `between` runs after the existence check and before the claim; tests use it to force the
+/// interleaving where another process saves in that gap.
+async fn load_with(
+    store: SessionStore,
+    project: ProjectId,
+    session: SessionId,
+    between: impl FnOnce() + Send + 'static,
+) -> Result<Loaded, SessionError> {
     let done = tokio::task::spawn_blocking(move || {
-        // Load first so a mistyped id leaves no lock file behind. A newer save by another
-        // process between the two calls is caught as a conflict by this session's first save.
-        let snapshot = store.load(&project, &session)?;
+        // The first read only keeps a mistyped id from leaving a lock file behind. The
+        // authoritative read is the one under the claim, so a save that landed in the gap is
+        // never resumed over.
+        store.load(&project, &session)?;
+        between();
         let claim = store.claim(&project, &session)?;
+        let snapshot = store.load(&project, &session)?;
         Ok(Loaded { snapshot, claim })
     })
     .await;
@@ -202,5 +216,47 @@ pub(super) async fn load(
         Ok(Ok(loaded)) => Ok(loaded),
         Ok(Err(AppError::Session(e))) => Err(e),
         _ => Err(SessionError::Io("load session")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sessions::SessionSnapshot;
+
+    fn snap(
+        project: &ProjectId,
+        session: &SessionId,
+        sequence: u64,
+        text: &str,
+    ) -> SessionSnapshot {
+        SessionSnapshot {
+            project: project.clone(),
+            session: session.clone(),
+            sequence,
+            model: None,
+            history: vec![Record::User(text.into())],
+            events: Vec::new(),
+            turns: Vec::new(),
+        }
+    }
+
+    /// Another process saves (and releases) between the existence check and the claim:
+    /// resume must restore that newer snapshot, not the one it first saw.
+    #[tokio::test]
+    async fn a_save_between_the_check_and_the_claim_is_not_resumed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("state"));
+        let (project, session) = (ProjectId("p1".into()), SessionId("s1".into()));
+        store.save(&snap(&project, &session, 1, "old")).unwrap();
+        let writer = store.clone();
+        let (p, s) = (project.clone(), session.clone());
+        let loaded = load_with(store, project.clone(), session.clone(), move || {
+            writer.save(&snap(&p, &s, 2, "newer")).unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(loaded.snapshot.sequence, 2);
+        assert!(matches!(&loaded.snapshot.history[0], Record::User(t) if t == "newer"));
     }
 }

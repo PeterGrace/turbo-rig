@@ -13,7 +13,7 @@ pub use schema::{
     events_from_records,
 };
 pub(crate) use schema::{max_call_number, repair};
-pub use store::{FaultHook, SaveStage, SessionClaim, SessionStore};
+pub use store::{FaultHook, SaveStage, SessionClaim, SessionStore, resolve_path};
 
 use crate::SessionId;
 

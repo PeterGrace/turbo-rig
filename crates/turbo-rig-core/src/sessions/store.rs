@@ -62,6 +62,7 @@ pub struct SessionStore {
     root: PathBuf,
     max_bytes: u64,
     fault: Option<FaultHook>,
+    forbidden: Option<PathBuf>,
 }
 
 fn euid() -> u32 {
@@ -173,6 +174,21 @@ fn try_lock(file: &File, wait: Duration) -> Result<(), SessionError> {
     }
 }
 
+/// `path` with symlinks resolved through its longest existing ancestor and the missing suffix
+/// appended; `None` when it cannot be resolved.
+#[must_use]
+pub fn resolve_path(path: &Path) -> Option<PathBuf> {
+    let mut ancestor = path;
+    let mut suffix = Vec::new();
+    while std::fs::symlink_metadata(ancestor).is_err() {
+        suffix.push(ancestor.file_name()?.to_owned());
+        ancestor = ancestor.parent()?;
+    }
+    let mut real = ancestor.canonicalize().ok()?;
+    real.extend(suffix.iter().rev());
+    Some(real)
+}
+
 /// Read a header line, bounded.
 fn read_header(reader: &mut impl BufRead) -> Result<Header, SessionError> {
     let mut line = Vec::new();
@@ -194,6 +210,27 @@ impl SessionStore {
             root: root.into(),
             max_bytes: DEFAULT_MAX_BYTES,
             fault: None,
+            forbidden: None,
+        }
+    }
+
+    /// Refuse to create or use a root that resolves (through symlinks) into `dir`, such as the
+    /// project: saved conversations must not land in a repository.
+    #[must_use]
+    pub fn forbidding(mut self, dir: &Path) -> Self {
+        self.forbidden = resolve_path(dir);
+        self
+    }
+
+    /// Fail unless the root resolves outside the forbidden directory. Called before anything
+    /// is created, and again by each operation, so a link made later is caught too.
+    fn check_location(&self) -> Result<(), SessionError> {
+        let Some(forbidden) = &self.forbidden else {
+            return Ok(());
+        };
+        match resolve_path(&self.root) {
+            Some(real) if !real.starts_with(forbidden) => Ok(()),
+            _ => Err(SessionError::Insecure),
         }
     }
 
@@ -254,6 +291,7 @@ impl SessionStore {
 
     /// Create the directories for `project` (private), or verify them.
     fn prepare(&self, project: &ProjectId) -> Result<PathBuf, SessionError> {
+        self.check_location()?;
         private_dir(&self.root, true, true)?;
         private_dir(&self.root.join("projects"), true, false)?;
         let dir = self.project_dir(project);
@@ -263,6 +301,7 @@ impl SessionStore {
 
     /// Verify the directories for `project` exist and are private, creating nothing.
     fn existing(&self, project: &ProjectId) -> Result<PathBuf, SessionError> {
+        self.check_location()?;
         private_dir(&self.root, false, true)?;
         private_dir(&self.root.join("projects"), false, false)?;
         let dir = self.project_dir(project);

@@ -63,13 +63,11 @@ fn session_store(project_root: &std::path::Path) -> Option<SessionStore> {
             return None;
         }
     };
-    let inside = std::fs::canonicalize(project_root)
-        .is_ok_and(|project| root.starts_with(&project) || root.starts_with(project_root));
-    if inside {
+    let store = turbo_rig::sessions::store_outside(&root, project_root);
+    if store.is_none() {
         tracing::warn!("sessions are not saved: the state directory is inside the project");
-        return None;
     }
-    Some(SessionStore::new(root))
+    store
 }
 
 /// Print this project's saved sessions, one per line: id, turns, title.
