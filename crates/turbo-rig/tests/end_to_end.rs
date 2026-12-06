@@ -415,9 +415,63 @@ async fn complete_coding_mcp_oauth_resume_workflow() {
         std::fs::read_to_string(dirs.global.join("permissions.toml")).unwrap_or_default();
     assert!(!permissions.contains("dangerous = true"), "{permissions}");
 
-    // ---- cancel while a granted-nothing write is in flight, then a cut-off turn ----
-    // Leaving dangerous mode left Auto on; this call is not granted and Auto passes it on.
-    ollama.script(AUTO, [verdict("ask", "a write to a remote service")]);
+    // ---- source grant: one keyboard decision covers the source's other tools, not others ----
+    ollama.script(
+        AUTO,
+        [
+            verdict("ask", "a write to a remote service"),
+            verdict("ask", "reads a file; a person should decide"),
+        ],
+    );
+    ollama.script(
+        CODER,
+        [
+            Reply::Tools(vec![(
+                "mcp__docs__hold_write".into(),
+                json!({"value": "s1"}),
+            )]),
+            Reply::Tools(vec![("mcp__docs__write".into(), json!({"value": "s2"}))]),
+            Reply::Tools(vec![("read_file".into(), json!({"path": "README.md"}))]),
+            Reply::Text("Source grant used.".into()),
+        ],
+    );
+    h.submit("update the docs through the source").await;
+    h.answer_approval(9, "gs").await;
+    h.until("the held write to reach the server", |_| {
+        oauth.mcp.writes() == 1
+    })
+    .await;
+    oauth.mcp.release.notify_one();
+    // The saved source grant lets a different tool of the same source run unasked; an
+    // unrelated source (the built-in file tools) is still asked.
+    h.answer_approval(10, "d").await;
+    h.turns_finished(5).await;
+    assert_eq!(
+        oauth.mcp.writes(),
+        2,
+        "the second tool of the granted source ran"
+    );
+    assert_eq!(approvals(&h), 10, "the second write was not asked");
+    assert!(
+        h.events().iter().any(|e| matches!(
+            e,
+            RuntimeEvent::ApprovalDecision { id, record }
+                if id.0 == "t5-c14" && record.decision == Decision::Allow
+                    && record.reason().contains("explicit permission")
+        )),
+        "the second write was allowed by the saved source grant"
+    );
+    assert!(
+        h.events().iter().any(|e| matches!(
+            e,
+            RuntimeEvent::ApprovalDecision { id, record }
+                if id.0 == "t5-c15" && record.decision == Decision::Deny
+        )),
+        "the unrelated source was asked and denied"
+    );
+    assert_eq!(ollama.chats(AUTO).len(), 6, "only the two asked calls were evaluated");
+
+    // ---- cancel while a remote write is in flight, then a cut-off turn ----
     ollama.script(
         CODER,
         [Reply::Tools(vec![(
@@ -426,16 +480,16 @@ async fn complete_coding_mcp_oauth_resume_workflow() {
         )])],
     );
     h.submit("update the docs").await;
-    h.answer_approval(9, "o").await;
-    h.until("the write to reach the server", |_| oauth.mcp.writes() == 1)
+    // The saved source grant covers this call too, so there is no dialog.
+    h.until("the write to reach the server", |_| oauth.mcp.writes() == 3)
         .await;
     h.press(KeyCode::Esc).await;
-    h.turns_finished(5).await;
+    h.turns_finished(6).await;
     let statuses: Vec<_> = h
         .events()
         .into_iter()
         .filter_map(|e| match e {
-            RuntimeEvent::ToolFinished { call, status, .. } if call.0.starts_with("t5-") => {
+            RuntimeEvent::ToolFinished { call, status, .. } if call.0.starts_with("t6-") => {
                 Some(status)
             }
             _ => None,
@@ -446,7 +500,7 @@ async fn complete_coding_mcp_oauth_resume_workflow() {
         [ToolStatus::Uncertain],
         "a cancel after dispatch is uncertain"
     );
-    assert_eq!(oauth.mcp.writes(), 1);
+    assert_eq!(oauth.mcp.writes(), 3);
     oauth.mcp.release.notify_one();
 
     ollama.script(
@@ -554,8 +608,8 @@ async fn complete_coding_mcp_oauth_resume_workflow() {
     assert_eq!(ollama.unconsumed(CODER), 0);
     assert_eq!(
         oauth.mcp.writes(),
-        1,
-        "mcp_calls_while_denied stayed 0; the one write was the cancelled one"
+        3,
+        "the writes were the two granted ones and the cancelled one; none while denied"
     );
     assert_eq!(mcp_calls_while_denied, 0);
     drop(oauth);

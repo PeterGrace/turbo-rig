@@ -10,7 +10,7 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -29,6 +29,9 @@ pub struct Pty {
     output: Arc<Mutex<Vec<u8>>>,
     reader: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
+    /// Set when the reader saw end of file; `idle` counts polls that found nothing to read.
+    eof: Arc<AtomicBool>,
+    idle: Arc<AtomicU64>,
     child: Child,
 }
 
@@ -124,6 +127,9 @@ impl Pty {
         let sink = output.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
+        let eof = Arc::new(AtomicBool::new(false));
+        let idle = Arc::new(AtomicU64::new(0));
+        let (eof_w, idle_w) = (eof.clone(), idle.clone());
         let mut source = master.try_clone().unwrap();
         // Like a real terminal, answer the cursor-position query the interface sends.
         let mut answers = master.try_clone().unwrap();
@@ -142,10 +148,14 @@ impl Pty {
                 )
                 .map_or(true, |ready| ready == 0)
                 {
+                    idle_w.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 match source.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) | Err(_) => {
+                        eof_w.store(true, Ordering::SeqCst);
+                        break;
+                    }
                     Ok(n) => {
                         sink.lock().unwrap().extend_from_slice(&buffer[..n]);
                         if buffer[..n].windows(4).any(|w| w == b"\x1b[6n") {
@@ -160,6 +170,8 @@ impl Pty {
             output,
             reader: Some(reader),
             stop,
+            eof,
+            idle,
             child,
         }
     }
@@ -207,6 +219,24 @@ impl Pty {
         let deadline = Instant::now() + WAIT;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
+                // The output copied by the reader lags the reap. Wait until it has seen end
+                // of file, or has polled twice with nothing pending after the reap (a
+                // surviving descendant can keep the terminal open), so the program's
+                // final restoration bytes are all in `output`.
+                // (After a hang-up the reader was already stopped and joined.)
+                if self.reader.is_none() {
+                    return status;
+                }
+                let seen = self.idle.load(Ordering::SeqCst);
+                while !self.eof.load(Ordering::SeqCst)
+                    && self.idle.load(Ordering::SeqCst) < seen + 2
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the output reader did not drain within the bound"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
                 return status;
             }
             if Instant::now() >= deadline {

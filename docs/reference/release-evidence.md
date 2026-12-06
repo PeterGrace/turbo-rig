@@ -112,7 +112,7 @@ forbids them without explicit approval:
    failed ("process ... is still running"). Fix: the executable shuts the runtime down on SIGHUP and
    SIGTERM while the interface still drains events. Green: that test passes.
 
-Observed and **not** changed: a shell call without a `timeout_ms` reaches the same deadline as the
+Observed and **not** changed (tracked in #38): a shell call without a `timeout_ms` reaches the same deadline as the
 outer `shell_seconds` limit and is reported as an uncertain cancelled outcome rather than
 `timed_out`; cleanup still runs. Setting `timeout_ms` below the limit gives `timed_out`.
 
