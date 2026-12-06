@@ -1,8 +1,9 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use tokio::sync::mpsc as async_mpsc;
 
 struct Release(Arc<(Mutex<bool>, Condvar)>);
 
@@ -16,7 +17,7 @@ impl Drop for Release {
 
 pub struct ConcurrentServer {
     address: SocketAddr,
-    pub arrivals: Arc<Mutex<mpsc::Receiver<usize>>>,
+    pub arrivals: async_mpsc::UnboundedReceiver<usize>,
     release: Option<Release>,
     acceptor: Option<JoinHandle<()>>,
     stopped: Arc<std::sync::atomic::AtomicBool>,
@@ -31,7 +32,7 @@ impl ConcurrentServer {
         let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_on_drop = stopped.clone();
         let release = Some(Release(barrier.clone()));
-        let (sent, arrivals) = mpsc::channel();
+        let (sent, arrivals) = async_mpsc::unbounded_channel();
         let acceptor = thread::spawn(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(4);
             let mut workers: Vec<JoinHandle<()>> = Vec::new();
@@ -58,7 +59,7 @@ impl ConcurrentServer {
                 workers.push(thread::spawn(move || {
                     socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                     let mut buf = [0; 4096];
-                    let _ = socket.read(&mut buf);
+                    if !matches!(socket.read(&mut buf), Ok(n) if n > 0) { return; }
                     let _ = sent.send(id);
                     if id == 0 {
                         let (lock, changed) = &*barrier;
@@ -75,7 +76,7 @@ impl ConcurrentServer {
         });
         Self {
             address,
-            arrivals: Arc::new(Mutex::new(arrivals)),
+            arrivals,
             release,
             acceptor: Some(acceptor),
             stopped: stop_on_drop,

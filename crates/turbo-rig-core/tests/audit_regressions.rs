@@ -318,16 +318,11 @@ async fn simultaneous_refresh_for_same_alias_is_serialized() {
     let registry = ProviderRegistry::from_config(&config).unwrap();
     let first = registry.list(&name, CancellationToken::new());
     let scenario = async {
-        let arrivals = server.arrivals.clone();
         assert_eq!(
-            tokio::task::spawn_blocking(move || arrivals
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(2))
-                .unwrap())
-            .await
-            .unwrap(),
-            0
+            tokio::time::timeout(Duration::from_secs(2), server.arrivals.recv())
+                .await
+                .unwrap(),
+            Some(0)
         );
         let second = registry.list(&name, CancellationToken::new());
         tokio::pin!(second);
@@ -341,30 +336,23 @@ async fn simultaneous_refresh_for_same_alias_is_serialized() {
         .unwrap()
         .unwrap();
         assert_eq!(independent.entries[0].id, "independent");
-        let observe = tokio::task::spawn_blocking(move || {
-            let reached = server
-                .arrivals
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_millis(250));
-            server.release();
-            (reached, server)
-        });
-        let (observation, second) = tokio::join!(observe, second);
-        let (arrivals, returned) = observation.unwrap();
+        let observed = tokio::time::timeout(Duration::from_millis(250), async {
+            tokio::select! {
+                arrival = server.arrivals.recv() => arrival,
+                result = &mut second => panic!("second request completed while first was held: {}", result.is_ok()),
+            }
+        }).await;
         assert!(
-            matches!(arrivals, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            observed.is_err(),
             "second same-alias request reached server before release"
         );
-        let second = second.unwrap();
+        server.release();
+        let second = second.await.unwrap();
         assert_eq!(
-            returned
-                .arrivals
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(2))
+            tokio::time::timeout(Duration::from_secs(2), server.arrivals.recv())
+                .await
                 .unwrap(),
-            1
+            Some(1)
         );
         second
     };

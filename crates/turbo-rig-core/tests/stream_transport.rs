@@ -8,6 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use futures::StreamExt;
+use rig_core::http_client::framing::{NdjsonFramer, SseFramer};
 use rig_core::streaming::{Item, StreamEvent};
 use turbo_rig_core::config::Provider;
 use turbo_rig_core::providers::ProviderRegistry;
@@ -186,6 +187,47 @@ async fn frame_limit_accepts_exact_and_rejects_one_over_for_both_protocols() {
             let wire = format!("{prefix}{}{suffix}{end}", "x".repeat(payload_len));
             assert_eq!(prefix.len() + payload_len + suffix.len(), LIMIT + excess);
             let first_len = prefix.len() + payload_len + suffix.len();
+            // Control the framer input boundaries directly as HTTP clients may coalesce chunks.
+            if backend == "llamacpp" {
+                let mut framer = SseFramer::with_limit(LIMIT);
+                let mut accepted = 0;
+                let mut rejected = 0;
+                for piece in chunks(wire.as_bytes(), 8191) {
+                    for result in framer.push(&piece) {
+                        if result.is_ok() {
+                            accepted += 1;
+                        } else {
+                            rejected += 1;
+                        }
+                    }
+                }
+                if excess == 0 {
+                    assert_eq!(accepted, 3);
+                    assert_eq!(rejected, 0);
+                } else {
+                    assert!(rejected > 0);
+                }
+            } else {
+                let mut framer = NdjsonFramer::with_limit(LIMIT);
+                let mut accepted = 0;
+                let mut rejected = 0;
+                for piece in chunks(wire.as_bytes(), 8191) {
+                    for result in framer.push(&piece) {
+                        if result.is_ok() {
+                            accepted += 1;
+                        } else {
+                            rejected += 1;
+                        }
+                    }
+                }
+                if excess == 0 {
+                    assert_eq!(accepted, 1);
+                    assert_eq!(rejected, 0);
+                    assert!(framer.finish().is_some());
+                } else {
+                    assert!(rejected > 0);
+                }
+            }
             let mut pieces = chunks(&wire.as_bytes()[..first_len], 8191);
             pieces.extend(chunks(&wire.as_bytes()[first_len..], 8191));
             let server = ChunkServer::new(pieces, mime);
@@ -201,7 +243,11 @@ async fn frame_limit_accepts_exact_and_rejects_one_over_for_both_protocols() {
                 let Err(error) = outcome else {
                     panic!("oversized {backend} frame unexpectedly succeeded");
                 };
-                assert!(error.contains("provider frame exceeds limit"), "{error}");
+                assert!(
+                    error.contains("provider frame exceeds limit"),
+                    "oversized frame returned an unexpected error"
+                );
+                assert!(error.len() < 1024, "oversized frame error was not bounded");
                 assert!(!error.contains("xxxx"));
             }
         }
