@@ -23,7 +23,7 @@ commands when T04 registers shell; it is not a read-only permission or sandbox.
 settings nor pending approval. Dangerous mode state is emitted at broker construction, before
 policy events, and after persistent saves. A configured `Dangerous` mode or effective
 `permissions.dangerous` enables bypass. Bypass never skips correctness or cancellation checks.
-The later UI must retain that mode state as a banner and expose revocation.
+The interface retains that mode state as a banner and exposes revocation in Permissions (F4): `RevokeGrant` removes one grant or the dangerous flag from one scope's file, and leaving dangerous mode is `SetMode` (to Ask) then `RevokeGrant { Dangerous }`, each reported by `SettingsResult`. The dialog lists grants with breadth warnings and previews waiting project settings before `ApproveProject`; neither path calls `TrustStore::approve` implicitly (an always-allow in Project scope still suspends trust and denies the current call).
 
 ## Scope and project trust
 

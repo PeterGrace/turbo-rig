@@ -171,8 +171,19 @@ pub fn selection(provider: &str, model: &str) -> ModelSelection {
     }
 }
 
-struct Fake(Vec<(ModelSelection, FakeService)>);
+struct Fake(
+    Vec<(ModelSelection, FakeService)>,
+    Vec<turbo_rig_core::providers::ModelInventory>,
+);
 impl ModelSource for Fake {
+    fn list<'a>(
+        &'a self,
+        provider: &'a ProviderName,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> turbo_rig_core::AppFuture<'a, turbo_rig_core::providers::ModelInventory> {
+        let found = self.1.iter().find(|i| &i.provider == provider).cloned();
+        Box::pin(async move { found.ok_or(AppError::ProviderUnavailable) })
+    }
     fn model(&self, s: &ModelSelection) -> Result<DynModel<Completion>, AppError> {
         self.0
             .iter()
@@ -195,6 +206,11 @@ pub struct Setup {
     pub mcp: Option<String>,
     /// OAuth sign-in service for MCP servers, if the test uses one.
     pub oauth: Option<turbo_rig_core::auth::OAuthService>,
+    /// Pass `mode` as an environment override (the default). Without it the approval mode
+    /// comes from the files, so a saved mode can take effect.
+    pub env_mode: bool,
+    /// Listings the fake provider source returns, by provider.
+    pub inventories: Vec<turbo_rig_core::providers::ModelInventory>,
 }
 
 impl Setup {
@@ -214,6 +230,8 @@ impl Setup {
             probe: None,
             mcp: None,
             oauth: None,
+            env_mode: true,
+            inventories: Vec::new(),
         }
     }
 }
@@ -245,7 +263,7 @@ impl Harness {
         let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
         let env = EnvOverrides {
             patch: SettingsPatch {
-                approval_mode: Some(setup.mode),
+                approval_mode: setup.env_mode.then_some(setup.mode),
                 selected_model: setup.selected.clone(),
                 auto_model: setup.auto_model.clone(),
                 limits: Some(setup.limits.clone()),
@@ -256,7 +274,9 @@ impl Harness {
         let snapshot = ConfigLoader::load(&paths, &env, &cli).unwrap();
         let (tx, events) = mpsc::channel(setup.events);
         let table = setup.models;
-        let factory: ModelFactory = Arc::new(move |_| Ok(Arc::new(Fake(table.clone())) as _));
+        let inventories = setup.inventories;
+        let factory: ModelFactory =
+            Arc::new(move |_| Ok(Arc::new(Fake(table.clone(), inventories.clone())) as _));
         let handle = Runtime::start_with(
             RuntimeConfig {
                 paths: paths.clone(),

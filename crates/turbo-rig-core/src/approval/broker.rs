@@ -381,6 +381,69 @@ impl ApprovalBroker {
         }
         Ok(result)
     }
+    /// Save one settings file through this gate's own store, so the gate's generation stays
+    /// the store's. The caller reloads afterwards: a project save suspends trust and every
+    /// save changes the files this gate was built from. Refused while a call awaits approval.
+    ///
+    /// # Errors
+    /// Stale generation, untrusted project, invalid patch or a failed write.
+    pub fn save_settings(
+        &self,
+        scope: Scope,
+        patch: crate::config::SettingsPatch,
+        expected_generation: u64,
+    ) -> Result<ConfigSnapshot, AppError> {
+        let mut state = self.inner.lock()?;
+        if !state.pending.is_empty() {
+            return Err(AppError::ApprovalUnavailable);
+        }
+        let next = self.inner.store.save(scope, patch, expected_generation)?;
+        state.snapshot = next.clone();
+        Ok(next)
+    }
+
+    /// Remove one persistent grant, or the dangerous flag, from `scope`'s permission file.
+    ///
+    /// # Errors
+    /// `NotFound` when nothing matched; otherwise as [`ApprovalBroker::save_settings`].
+    pub fn revoke(
+        &self,
+        scope: Scope,
+        target: &crate::RevokeTarget,
+        expected_generation: u64,
+    ) -> Result<ConfigSnapshot, AppError> {
+        let mut state = self.inner.lock()?;
+        if !state.pending.is_empty() {
+            return Err(AppError::ApprovalUnavailable);
+        }
+        let mut permissions = self.inner.store.permissions(scope, expected_generation)?;
+        match target {
+            crate::RevokeTarget::Grant(grant) => {
+                let before = permissions.grants.len();
+                permissions.grants.retain(|g| g != grant);
+                if permissions.grants.len() == before {
+                    return Err(AppError::NotFound);
+                }
+            }
+            crate::RevokeTarget::Dangerous => {
+                if !permissions.dangerous {
+                    return Err(AppError::NotFound);
+                }
+                permissions.dangerous = false;
+            }
+        }
+        let next = self.inner.store.save(
+            scope,
+            crate::config::SettingsPatch {
+                permissions: Some(permissions),
+                ..Default::default()
+            },
+            expected_generation,
+        )?;
+        state.snapshot = next.clone();
+        Ok(next)
+    }
+
     /// Resolve only the immutable pending proposal. False dangerous confirmation does not
     /// mutate state. Project saves suspend trust and deny this call pending separate review.
     /// # Errors

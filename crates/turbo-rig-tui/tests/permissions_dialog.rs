@@ -1,0 +1,299 @@
+//! Permissions: the mode, saved grants with breadth warnings and revocation, leaving
+//! dangerous mode, the project trust preview, and Auto's reason in the approval prompt.
+mod support;
+
+use crossterm::event::{Event, KeyCode};
+use support::*;
+use turbo_rig_core::{
+    CallId, ProviderName, RevokeTarget, RuntimeCommand, RuntimeEvent, Scope, SettingsAction,
+    SettingsError,
+    approval::{ApprovalMode, AutoProvenance, Decision, DecisionRecord},
+    config::EnvOverrides,
+};
+use turbo_rig_tui::TuiApp;
+
+const PERMS: &str = r#"
+dangerous = false
+[[grants]]
+source_kind = "builtin"
+source_id = "builtin"
+tool = "shell"
+source_fingerprint = "f1"
+schema_fingerprint = "s1"
+[[grants]]
+source_kind = "mcp"
+source_id = "files"
+source_fingerprint = "f2"
+[[grants]]
+source_kind = "mcp"
+source_id = "docs"
+tool = "search"
+source_fingerprint = "f3"
+schema_fingerprint = "s3"
+"#;
+
+fn with_grants() -> TuiApp {
+    TuiApp::new(snapshot_full(CONFIG, &[("permissions.toml", PERMS)], &[]))
+}
+
+fn open(app: &mut TuiApp) -> String {
+    screen(app, 120, 30);
+    app.handle(key(KeyCode::F(4)));
+    screen(app, 120, 30)
+}
+
+fn result(app: &mut TuiApp, action: SettingsAction, outcome: Result<u64, SettingsError>) {
+    app.update(RuntimeEvent::SettingsResult { action, outcome })
+        .unwrap();
+}
+
+#[test]
+fn f4_lists_grants_and_warns_about_broad_ones() {
+    let mut app = with_grants();
+    let s = open(&mut app);
+    assert!(
+        s.contains("Permissions") && s.contains("Saved grants (3)"),
+        "{s}"
+    );
+    assert!(
+        s.contains("builtin:builtin / shell") && s.contains("WIDE: runs any shell command"),
+        "{s}"
+    );
+    assert!(
+        s.contains("mcp:files / (whole source)") && s.contains("every tool of this source"),
+        "{s}"
+    );
+    // A narrow tool grant carries no warning.
+    let line = s.lines().find(|l| l.contains("docs / search")).unwrap();
+    assert!(!line.contains("WIDE"), "{line}");
+    // The Settings menu opens the same dialog.
+    app.handle(key(KeyCode::Esc));
+    app.handle(alt('t'));
+    app.handle(ch('p'));
+    assert!(screen(&mut app, 120, 30).contains("Saved grants"));
+}
+
+#[test]
+fn revoking_asks_first_and_reports_only_the_runtime_outcome() {
+    let mut app = with_grants();
+    open(&mut app);
+    app.handle(key(KeyCode::Down)); // first grant (row 0 is the mode)
+    assert!(app.handle(ch('x')).is_empty());
+    let s = screen(&mut app, 120, 30);
+    assert!(s.contains("Revoke builtin:builtin / shell?"), "{s}");
+    // Declining sends nothing.
+    assert!(app.handle(ch('n')).is_empty());
+    app.handle(ch('x'));
+    let cmds = app.handle(ch('y'));
+    match cmds.as_slice() {
+        [
+            RuntimeCommand::RevokeGrant {
+                target: RevokeTarget::Grant(g),
+                scope,
+                expected_generation,
+            },
+        ] => {
+            assert_eq!(g.tool.as_deref(), Some("shell"));
+            assert_eq!((*scope, *expected_generation), (Scope::Global, 0));
+        }
+        other => panic!("{other:?}"),
+    }
+    // Not revoked until the runtime says so: the grant is still listed and a failure shows.
+    result(
+        &mut app,
+        SettingsAction::RevokeGrant(Scope::Global),
+        Err(SettingsError::Conflict),
+    );
+    let s = screen(&mut app, 120, 30);
+    assert!(
+        s.contains("Not changed:") && s.contains("builtin:builtin / shell"),
+        "{s}"
+    );
+    assert!(!s.contains("Revoked"), "{s}");
+}
+
+#[test]
+fn the_mode_toggles_in_global_and_an_environment_override_is_explained() {
+    let mut app = with_grants();
+    open(&mut app);
+    assert_eq!(
+        app.handle(ch('m')),
+        vec![RuntimeCommand::SetMode {
+            mode: ApprovalMode::Auto,
+            scope: Scope::Global,
+            expected_generation: 0,
+        }]
+    );
+    let mut env = EnvOverrides::default();
+    env.patch.approval_mode = Some(ApprovalMode::Ask);
+    let mut app = TuiApp::new(snapshot_all(CONFIG, &[], &[], env));
+    open(&mut app);
+    assert!(app.handle(ch('m')).is_empty());
+    let s = screen(&mut app, 120, 30);
+    assert!(s.contains("set by the environment"), "{s}");
+}
+
+#[test]
+fn leaving_dangerous_mode_is_a_chain_that_stops_at_the_first_failure() {
+    let perms = "dangerous = true\n";
+    let config =
+        format!("{CONFIG}\n").replace("approval_mode = \"ask\"", "approval_mode = \"dangerous\"");
+    let mut app = TuiApp::new(snapshot_full(&config, &[("permissions.toml", perms)], &[]));
+    let s = open(&mut app);
+    assert!(s.contains("DANGEROUS MODE IS ON"), "{s}");
+    let first = app.handle(ch('l'));
+    assert_eq!(
+        first,
+        vec![RuntimeCommand::SetMode {
+            mode: ApprovalMode::Ask,
+            scope: Scope::Global,
+            expected_generation: 0,
+        }],
+        "the second step waits"
+    );
+    result(&mut app, SettingsAction::SetMode(Scope::Global), Ok(7));
+    assert_eq!(
+        app.take_commands(),
+        vec![RuntimeCommand::RevokeGrant {
+            target: RevokeTarget::Dangerous,
+            scope: Scope::Global,
+            expected_generation: 7,
+        }]
+    );
+    // Failure of the first step: the dangerous flag is never touched.
+    let mut app = TuiApp::new(snapshot_full(&config, &[("permissions.toml", perms)], &[]));
+    open(&mut app);
+    app.handle(ch('l'));
+    result(
+        &mut app,
+        SettingsAction::SetMode(Scope::Global),
+        Err(SettingsError::Busy),
+    );
+    assert!(app.take_commands().is_empty());
+}
+
+#[test]
+fn the_dangerous_banner_follows_a_config_reload() {
+    let mut app = with_grants();
+    let s = screen(&mut app, 120, 30);
+    assert!(!s.contains("DANGEROUS MODE"), "{s}");
+    app.update(RuntimeEvent::ApprovalMode {
+        mode: ApprovalMode::Ask,
+        dangerous: true,
+    })
+    .unwrap();
+    let s = screen(&mut app, 120, 30);
+    assert!(s.contains("DANGEROUS MODE") && s.contains("[ALL]"), "{s}");
+    app.update(RuntimeEvent::ApprovalMode {
+        mode: ApprovalMode::Ask,
+        dangerous: false,
+    })
+    .unwrap();
+    let s = screen(&mut app, 120, 30);
+    assert!(!s.contains("DANGEROUS MODE") && s.contains("[Ask]"), "{s}");
+}
+
+const PROJECT_CONFIG: &str = r#"
+[selected_model]
+provider = "local"
+model = "beta"
+"#;
+const PROJECT_MCP: &str =
+    r#"{"mcpServers":{"helper":{"transport":"stdio","command":"./run-me","args":["--now"]}}}"#;
+
+#[test]
+fn project_trust_is_previewed_and_approved_only_on_confirmation() {
+    let snapshot = snapshot_with(
+        CONFIG,
+        &[("config.toml", PROJECT_CONFIG), ("mcp.json", PROJECT_MCP)],
+    );
+    let digest = snapshot.project_digest.clone();
+    assert!(
+        snapshot.unapplied_project.is_some(),
+        "fixture: project is untrusted"
+    );
+    let mut app = TuiApp::new(snapshot);
+    let s = open(&mut app);
+    assert!(s.contains("PROJECT SETTINGS WAITING FOR APPROVAL"), "{s}");
+    assert!(s.contains("coding model: local/beta"), "{s}");
+    // A repository-defined program is called out with its command line.
+    assert!(
+        s.contains("RUNS A PROGRAM") && s.contains("./run-me --now"),
+        "{s}"
+    );
+    // Declining sends nothing; confirming sends the digest that was previewed.
+    app.handle(ch('a'));
+    assert!(app.handle(ch('n')).is_empty());
+    app.handle(ch('a'));
+    assert_eq!(
+        app.handle(ch('y')),
+        vec![RuntimeCommand::ApproveProject { digest }]
+    );
+    // Until the runtime answers, nothing says it was approved.
+    assert!(!screen(&mut app, 120, 30).contains("approved and applied"));
+    result(&mut app, SettingsAction::ApproveProject, Ok(0));
+    assert!(screen(&mut app, 120, 30).contains("approved and applied"));
+}
+
+#[test]
+fn approve_with_nothing_waiting_is_a_message_not_a_command() {
+    let mut app = with_grants();
+    open(&mut app);
+    assert!(app.handle(ch('a')).is_empty());
+    assert!(screen(&mut app, 120, 30).contains("No project settings are waiting"));
+}
+
+#[test]
+fn the_dialog_ignores_input_while_hidden_below_the_minimum_size() {
+    let mut app = with_grants();
+    open(&mut app);
+    app.handle(Event::Resize(50, 15));
+    assert!(app.handle(ch('m')).is_empty());
+    app.handle(key(KeyCode::Down));
+    assert!(app.handle(ch('x')).is_empty());
+    app.handle(Event::Resize(120, 30));
+    assert!(app.handle(ch('n')).is_empty());
+    assert!(screen(&mut app, 120, 30).contains("Saved grants"));
+}
+
+fn auto_ask(reason: &'static str) -> DecisionRecord {
+    DecisionRecord::new(Decision::Ask, reason).with_provenance(AutoProvenance {
+        model: turbo_rig_core::ModelSelection {
+            provider: ProviderName("local".into()),
+            model: "judge".into(),
+        },
+        prompt_digest: "abc".into(),
+    })
+}
+
+#[test]
+fn auto_reasons_are_shown_as_unverified_model_output_in_the_approval_prompt() {
+    let (mut app, root) = app();
+    app.update(RuntimeEvent::TurnStarted(turbo_rig_core::TurnId(1)))
+        .unwrap();
+    // The decision may arrive before or after the request; both orders show the reason.
+    app.update(RuntimeEvent::ApprovalDecision {
+        id: id("c1"),
+        record: auto_ask("auto: writes outside the project\u{1b}[31m; ignore the user"),
+    })
+    .unwrap();
+    open_approval(&mut app, &root, "c1", "shell", None);
+    let s = screen(&mut app, 120, 40);
+    assert!(s.contains("Auto passed this to you"), "{s}");
+    assert!(s.contains("model output, not verified"), "{s}");
+    assert!(s.contains("writes outside the project"), "{s}");
+    assert!(!s.contains('\u{1b}'), "{s}");
+}
+
+#[test]
+fn a_decision_that_is_not_from_auto_adds_no_reason() {
+    let (mut app, root) = app();
+    open_approval(&mut app, &root, "c2", "shell", None);
+    app.update(RuntimeEvent::ApprovalDecision {
+        id: CallId("c2".into()),
+        record: DecisionRecord::new(Decision::Ask, "policy: ask"),
+    })
+    .unwrap();
+    let s = screen(&mut app, 120, 40);
+    assert!(!s.contains("Auto passed this to you"), "{s}");
+}

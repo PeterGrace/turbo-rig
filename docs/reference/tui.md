@@ -14,6 +14,7 @@ Opened by an auth-only event (`TuiApp::auth_event`, fed from `RuntimeHandle::tak
 | Pure layout (`compute`) | `layout.rs` |
 | Drawing with `ratatui-turbovision` windows, menus, buttons and status bar | `render.rs` |
 | Approval dialog and dangerous-mode confirmation | `dialogs/approval.rs` |
+| Management dialogs: model picker, MCP manager, settings, permissions, and their shared sheet and field form | `dialogs/{models,mcp,settings,permissions,form}.rs`, `dialogs/mod.rs` |
 | Prompt editor (grapheme aware, bounded) | `input.rs` |
 | Text sanitising, width, wrapping | `text.rs` |
 | Async loop over a `RuntimePort` (`RuntimeHandle` implements it) | `runner.rs` |
@@ -33,20 +34,38 @@ At least 100 columns: conversation (3/5) and inspector (2/5) side by side. Narro
 | Enter / Alt+Enter, Ctrl+J | Send / new line |
 | Esc | Cancel the running turn (never exits) |
 | Ctrl+Q, Ctrl+C | Exit (shuts the runtime down) |
-| F1, F2, F10, Alt+P/S/M/C/H | Help, Model menu, menu bar, menus |
+| F1, F2, F3, F4, F10, Alt+P/S/M/C/T/H | Help, Model menu (F2 again: model picker), MCP manager, Permissions, menu bar, menus |
 | Tab, Shift+Tab | Move focus |
 | PageUp/PageDown, wheel | Scroll the focused pane |
 
-Menus: Project (Reload settings), Session (New session, Cancel turn, Exit), Model (configured models), Help (Keys). MCP lists, for each server configured for OAuth, `Sign in: <server>` when no credentials are stored (or the stored ones were rejected) and `Sign out: <server>` when they are, from configuration and stored state rather than failures seen this run (otherwise a disabled "No server needs sign-in"); Settings is a disabled entry that says it is not available yet; only actions with working commands are bound.
+Menus: Project (Reload settings), Session (New session, Cancel turn, Exit), Model (configured models), Help (Keys). MCP lists, for each server configured for OAuth, `Sign in: <server>` when no credentials are stored (or the stored ones were rejected) and `Sign out: <server>` when they are, from configuration and stored state rather than failures seen this run (otherwise a disabled "No server needs sign-in"); `Manage servers...` (F3) is always its last entry. Model ends with `Browse models...` (F2 again opens it too). Settings has `Edit settings...` and `Permissions...` (F4). Only actions with working commands are bound.
+
+## Management dialogs
+
+All four share one sheet (a window with scrolling rows, a footer, wrapped buttons and hit regions) and one rule: a dialog only builds `RuntimeCommand`s; what happened is learned from the runtime's `SettingsResult { action, outcome }`. A save shows `Saved to <scope>.` only on `Ok`; an `Err` shows `Not saved: <fixed reason>` and keeps the user's edits. While a change is outstanding the dialog accepts no second change, and a multi-step change (settings file then Auto prompt; leaving dangerous mode is `SetMode` then `RevokeGrant`) sends each next command only after the previous one succeeded, naming the generation it produced; a failure drops the rest. After each result the loop fetches the runtime's `ConfigSnapshot` (`RuntimePort::settings`, then `TuiApp::set_snapshot`) so the effective values and origins shown are the runtime's, not a guess.
+
+| Dialog | Open | Keys |
+| --- | --- | --- |
+| Models | F2 then F2, or Model > Browse models | type filters (provider/model), Up/Down, Enter uses the model for this session (`SelectModel`), Ctrl+R refreshes every provider (`RefreshModels`), Esc |
+| MCP servers | F3, MCP > Manage servers | a add, e or Enter edit, t enable/disable, x delete (asks, `y` confirms; disconnects first), c connect, d disconnect, r reconnect, i sign in, o sign out |
+| Settings | Settings > Edit settings | form: coding model, Auto model, Auto prompt (Ctrl+J newline), theme, four timeouts, and "Save to" Global or Project; Enter or Ctrl+S saves; Esc asks before discarding edits |
+| Permissions | F4, Settings > Permissions | m toggles Ask/Auto (Global), Up/Down + x revoke a grant (asks), l leaves dangerous mode, a approves the project's waiting settings (asks) |
+
+The picker lists each provider as its own group with its listing status (`live, N models`, or `FAILED: <reason>`, `showing the cached list`, `listing not supported`), labels entries `[live]`, `[cached]` or `[manual]`, warns `tools: unknown` or `NO tool support`, and hides models that cannot complete. A provider whose listing failed never hides another's models, and a configured model the provider did not list stays selectable as manual.
+
+Settings rows show the effective value and its origin (`default`, `global file`, `project file`, `environment`, `command line`). Only rows changed from the shown value are sent. Project scope refuses to combine the Auto prompt with other rows in one save (each project save suspends trust). A save to Project of an untrusted project is refused by the runtime; approval is a separate action in Permissions, which previews the waiting project settings (model choices, providers, repository-defined stdio commands with their command line, permissions, prompt replacement) and sends `ApproveProject` with the digest it previewed. Grants are listed with breadth warnings (`WIDE`) for source-wide grants and for built-in shell and file-changing tools. The mode is always saved to Global. If the mode comes from the environment, the dialog says so and does not send a command.
+
+MCP forms accept a credential only as the NAME of an environment variable (`A-Z`, digits, `_`); anything else is refused and wiped from the screen. Names, URLs and commands are checked before anything is sent. Editing keeps fields the form does not show (OAuth client id, redirect URI, scopes). Sign-in and sign-out reuse `BeginSignIn`, `SignOut` and the existing sign-in dialog; no auth-only value passes through these dialogs or `RuntimeEvent`.
 
 ## Approval dialog
 
-Shows the exact proposal: source, tool, canonical path, an outside-project warning, and the diff or command. Five actions: Allow once (`o`), Deny (`d`), Always allow tool (`t`), Always allow source (`s`), Allow everything (`e`). `p` and `g` choose Project or Global scope (default Project; a project grant suspends project trust and denies the current call, as the dialog states). Initial focus is Deny, so a stray Enter denies. Allow everything opens a second Confirm modal that defaults to Cancel; only `y` or Enter on its Confirm button sends the command, with `confirmation: true`. Key release and repeat events never act in modals. While a modal is open nothing reaches the prompt or the menu bar except exit. `ApprovalAttemptRejected` and `Ask` decisions do not dismiss the dialog; the terminal `ApprovalDecision`, a finished turn, or a missing proposal does.
+Shows the exact proposal: source, tool, canonical path, an outside-project warning, and the diff or command. Five actions: Allow once (`o`), Deny (`d`), Always allow tool (`t`), Always allow source (`s`), Allow everything (`e`). `p` and `g` choose Project or Global scope (default Project; a project grant suspends project trust and denies the current call, as the dialog states). Initial focus is Deny, so a stray Enter denies. Allow everything opens a second Confirm modal that defaults to Cancel; only `y` or Enter on its Confirm button sends the command, with `confirmation: true`. Key release and repeat events never act in modals. While a modal is open nothing reaches the prompt or the menu bar except exit. When Auto declined to decide, the dialog adds `Auto passed this to you. Its stated reason (model output, not verified): "..."`, sanitized and cut to 160 characters (an `Ask` record with provenance; reasons from other sources are not shown). `ApprovalAttemptRejected` and `Ask` decisions do not dismiss the dialog; the terminal `ApprovalDecision`, a finished turn, or a missing proposal does.
 
 ## Safety properties
 
 - All external text (model output, tool output, paths, diffs) is sanitised: C0, C1, DEL, bidi and invisible format characters are removed, tabs expanded. Joiners emoji need are kept. Text never passes through the widget crate's `~` mnemonic markup.
 - Retention is bounded: 2000 entries, 1 MiB total, 64 KiB per entry, 512 tools, 64 KiB output per tool, 64 pending approvals (more are denied), 64 KiB prompt.
+- The management dialogs, like every dialog, are hidden below the minimum size and ignore keys, paste and mouse then.
 - Below the minimum size every dialog is hidden, so none accepts input (keys, paste, mouse); only exit (Ctrl+Q/Ctrl+C) and Esc (cancel the turn) work, and the dialogs are untouched when the terminal grows again.
 - A Cancel invalidates `Submit`s still buffered in the frontend before it (the runtime numbers a command when its `send` is first polled, so a buffered one would otherwise start a turn after the Cancel). Proposal fetch tasks are reaped as they finish; one that panics denies its call. Model choices come from `ModelsChanged`, so Reload settings and New session refresh the Model menu.
 - The loop never awaits a send inline: two pump tasks mirror the runtime's urgent and ordered lanes, so events keep draining and Cancel and approvals stay live when the ordered lane stalls. Drawing is throttled to about 30 frames per second.
@@ -54,4 +73,4 @@ Shows the exact proposal: source, tool, canonical path, an outside-project warni
 
 ## Known gaps
 
-No in-app way to leave dangerous mode (edit the settings, then Project > Reload settings). MCP and Settings dialogs, F3 and F4 arrive with the T11 dialogs. Session persistence is not wired.
+Session persistence is not wired. The settings dialog edits the common rows only (providers, other limits and the permission files are edited in the files, then Project > Reload settings). A key-hint bar shows F1-F4 and Esc/Ctrl+Q; F10 and Alt+letter open the menus.

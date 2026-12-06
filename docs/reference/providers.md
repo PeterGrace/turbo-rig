@@ -44,6 +44,8 @@ provider SDK is included.
 
 ## Refresh and limits
 
+The model picker (F2 then F2) sends `RefreshModels` for every configured alias and shows each alias's own result as a `ModelInventory` event; a provider the runtime cannot reach reports `RequestFailed` with no entries and never replaces another's list. See [the interface reference](tui.md).
+
 Each alias refreshes independently under its configured provider deadline and
 cancellation token. Refreshes for one alias are serialized; at most eight
 provider requests run concurrently, and admission waits share the same deadline

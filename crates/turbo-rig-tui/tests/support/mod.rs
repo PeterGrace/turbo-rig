@@ -29,6 +29,58 @@ pub fn snapshot(config: &str) -> (ConfigSnapshot, PathBuf) {
     (snap, paths.project_root)
 }
 
+/// A snapshot with extra files in the project's `.turbo-rig` directory, as `(name, text)`.
+pub fn snapshot_with(config: &str, project_files: &[(&str, &str)]) -> ConfigSnapshot {
+    snapshot_full(config, &[], project_files)
+}
+
+/// A snapshot with extra global files (such as `mcp.json`) and project files.
+pub fn snapshot_full(
+    config: &str,
+    global_files: &[(&str, &str)],
+    project_files: &[(&str, &str)],
+) -> ConfigSnapshot {
+    snapshot_all(config, global_files, project_files, EnvOverrides::default())
+}
+
+/// As [`snapshot_full`], with environment overrides.
+pub fn snapshot_all(
+    config: &str,
+    global_files: &[(&str, &str)],
+    project_files: &[(&str, &str)],
+    env: EnvOverrides,
+) -> ConfigSnapshot {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let global = dir.path().join("global");
+    std::fs::create_dir_all(project.join(".turbo-rig")).unwrap();
+    std::fs::create_dir_all(&global).unwrap();
+    std::fs::write(global.join("config.toml"), config).unwrap();
+    for (name, text) in global_files {
+        std::fs::write(global.join(name), text).unwrap();
+    }
+    for (name, text) in project_files {
+        std::fs::write(project.join(".turbo-rig").join(name), text).unwrap();
+    }
+    let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
+    ConfigLoader::load(&paths, &env, &CliOverrides::default()).unwrap()
+}
+
+pub const TWO_PROVIDERS: &str = r#"
+approval_mode = "ask"
+[providers.local]
+backend = "ollama"
+endpoint = "http://localhost:11434"
+models = ["alpha", "beta"]
+[providers.remote]
+backend = "openai"
+endpoint = "https://example.com"
+models = ["gpt-x"]
+[selected_model]
+provider = "local"
+model = "alpha"
+"#;
+
 pub const CONFIG: &str = r#"
 approval_mode = "ask"
 [providers.local]

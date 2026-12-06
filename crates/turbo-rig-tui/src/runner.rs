@@ -24,7 +24,7 @@ use tokio::{
 };
 use turbo_rig_core::{
     AppError, AppFuture, CallId, RuntimeCommand, RuntimeEvent, approval::ToolProposal,
-    auth::AuthEvent, runtime::RuntimeHandle,
+    auth::AuthEvent, config::ConfigSnapshot, runtime::RuntimeHandle,
 };
 
 use crate::app::TuiApp;
@@ -42,6 +42,10 @@ pub trait RuntimePort: Clone + Send + Sync + 'static {
     fn proposal(&self, call: &CallId) -> AppFuture<'_, Option<ToolProposal>>;
     /// Stop the runtime.
     fn shutdown(&self) -> AppFuture<'_, ()>;
+    /// The effective settings and project trust state as the runtime holds them.
+    fn settings(&self) -> AppFuture<'_, ConfigSnapshot> {
+        Box::pin(async { Err(AppError::RuntimeUnavailable) })
+    }
     /// The auth-only event channel (consent URLs and sign-in results), once; `None` when the
     /// port has none.
     fn take_auth_events(&self) -> Option<mpsc::Receiver<AuthEvent>> {
@@ -59,6 +63,9 @@ impl RuntimePort for RuntimeHandle {
     fn shutdown(&self) -> AppFuture<'_, ()> {
         RuntimeHandle::shutdown(self)
     }
+    fn settings(&self) -> AppFuture<'_, ConfigSnapshot> {
+        RuntimeHandle::settings(self)
+    }
     fn take_auth_events(&self) -> Option<mpsc::Receiver<AuthEvent>> {
         RuntimeHandle::take_auth_events(self)
     }
@@ -66,6 +73,7 @@ impl RuntimePort for RuntimeHandle {
 
 enum Internal {
     Proposal(CallId, Box<Result<Option<ToolProposal>, AppError>>),
+    Settings(Box<Result<ConfigSnapshot, AppError>>),
     SendFailed,
 }
 
@@ -119,6 +127,18 @@ impl Fetches {
         self.calls.insert(handle.id(), call);
     }
 
+    /// Fetch the runtime's settings after a change; the result arrives as `Internal::Settings`.
+    fn settings<P: RuntimePort>(&mut self, port: &P, notes: &mpsc::Sender<Internal>) {
+        if self.set.len() > 8 {
+            return;
+        }
+        let (port, notes) = (port.clone(), notes.clone());
+        self.set.spawn(async move {
+            let snapshot = port.settings().await;
+            let _ = notes.send(Internal::Settings(Box::new(snapshot))).await;
+        });
+    }
+
     /// The call whose fetch task died before reporting (a panic), if the join was such a failure.
     fn reaped(&mut self, joined: Result<(task::Id, ()), task::JoinError>) -> Option<CallId> {
         match joined {
@@ -143,6 +163,7 @@ impl Lanes {
                     &self.urgent
                 }
                 RuntimeCommand::ResolveApproval { .. }
+                | RuntimeCommand::RefreshModels(_)
                 | RuntimeCommand::BeginSignIn(_)
                 | RuntimeCommand::CompleteSignIn { .. }
                 | RuntimeCommand::CancelSignIn(_)
@@ -228,6 +249,11 @@ where
                         Ok(proposal) => app.set_proposal(&call, proposal.as_ref()),
                         Err(_) => app.proposal_unavailable(&call),
                     },
+                    Some(Internal::Settings(result)) => {
+                        if let Ok(snapshot) = *result {
+                            app.set_snapshot(snapshot);
+                        }
+                    }
                     Some(Internal::SendFailed) => {
                         let _ = app.update(RuntimeEvent::Error(
                             "A command could not be delivered; the runtime may have stopped.".into(),
@@ -307,6 +333,12 @@ fn apply_runtime<P: RuntimePort>(
 ) {
     if let RuntimeEvent::ApprovalRequested(call) = &event {
         fetches.spawn(port, notes, call.clone());
+    }
+    if matches!(
+        event,
+        RuntimeEvent::ConfigReloaded { .. } | RuntimeEvent::SettingsResult { .. }
+    ) {
+        fetches.settings(port, notes);
     }
     let _ = app.update(event);
 }

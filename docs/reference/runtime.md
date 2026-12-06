@@ -21,7 +21,16 @@
 | `ConnectMcp(server)` | Connects one enabled MCP server in the background (`McpStatus` events). Ordered lane; dropped with an `Error` when a later `DisconnectMcp` for the server overtook it. |
 | `DisconnectMcp(server)` | Disconnects one server and unregisters its tools, after the server's earlier lifecycle work, whose pending connects it cancels. Urgent lane. |
 | `ReloadMcp` | Disconnects every server and reconnects the enabled ones, at a turn boundary. Ordered lane. |
+| `SaveSettings { scope, patch, expected_generation }` | Writes one settings file through `ConfigStore::save` (via the broker, which refuses while an approval is pending), reloads, then reports `SettingsResult`. Ordered lane. Refused with `Busy` while a turn runs, so the next turn sees the result. |
+| `RevokeGrant { target, scope, expected_generation }` | Removes one grant (`RevokeTarget::Grant`) or the dangerous flag (`RevokeTarget::Dangerous`) from that scope's `permissions.toml`; `NotFound` when nothing matched. Same rules as `SaveSettings`. |
+| `SetMode { mode, scope, expected_generation }` | Saves `approval_mode`. Does not touch `permissions.dangerous`; clear that with `RevokeGrant`. An environment override still wins, and the origin reported by `settings()` says so. |
+| `ApproveProject { digest }` | Approves the project files whose digest the user previewed (`TrustStore::approve`); a stale digest is `Conflict`. Reloads. |
+| `RefreshModels(provider)` | Lists one provider's models off the actor (urgent lane) and emits `ModelInventory` (live, cached or manual entries and a redacted status); a failure is `RequestFailed` with no invented entries. |
 | `Shutdown` | Stops the runtime, including every MCP connection and child process. |
+
+## Configuration changes
+
+`SaveSettings`, `RevokeGrant`, `SetMode` and `ApproveProject` each end in one `SettingsResult { action, outcome }` after any `ModelsChanged`, `ApprovalMode` and `ConfigReloaded`. `outcome` is `Ok(generation)` (the generation to name in the next change) or a fixed `SettingsError`: `Busy` (a turn runs or an approval is pending), `Conflict` (stale generation or the files changed on disk), `ProjectUntrusted`, `Invalid`, `NotFound`, `Uncertain` (the write may have happened; the runtime reloaded), `NotApplied` (written but the reload failed), `Failed`. Messages never include file contents, paths or credentials. A refused write leaves the files as they were and does not reload. `RuntimeHandle::settings()` returns the current `ConfigSnapshot` (effective settings, origins, project trust and the unapplied project preview); it is transient and never put in an event. `SettingsPatch::removed_servers` deletes entries from `mcp.json` and is not read from files.
 
 ## MCP
 

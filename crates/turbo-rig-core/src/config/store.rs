@@ -214,7 +214,7 @@ impl ConfigStore {
             || patch.approval_mode.is_some()
             || patch.limits.is_some();
         let groups = usize::from(changes_config)
-            + usize::from(!patch.servers.is_empty())
+            + usize::from(!patch.servers.is_empty() || !patch.removed_servers.is_empty())
             + usize::from(patch.permissions.is_some())
             + usize::from(patch.auto_prompt.is_some());
         if groups != 1 {
@@ -243,8 +243,11 @@ impl ConfigStore {
                 .map_err(|_| AppError::InvalidConfig("config.toml"))?
                 .into_bytes();
             ("config.toml", bytes)
-        } else if !patch.servers.is_empty() {
+        } else if !patch.servers.is_empty() || !patch.removed_servers.is_empty() {
             existing.servers.extend(patch.servers);
+            for removed in &patch.removed_servers {
+                existing.servers.remove(removed);
+            }
             let bytes = serde_json::to_vec_pretty(&McpFile {
                 servers: existing.servers,
             })

@@ -95,24 +95,25 @@ pub fn draw_lines(
     }
 }
 
-const HINTS: [(&str, &str); 5] = [
+const HINTS: [(&str, &str); 6] = [
     ("F1", "Help"),
     ("F2", "Model"),
-    ("F10", "Menu"),
-    ("Esc", "Cancel"),
+    ("F3", "MCP"),
+    ("F4", "Perm"),
+    ("Esc", "Stop"),
     ("^Q", "Exit"),
 ];
 
 const HELP: [&str; 9] = [
-    "F1 help   F2 model menu   F10 or Alt+letter opens a menu",
+    "F1 help  F2 models  F3 MCP  F4 permissions  F10 or Alt+letter opens a menu",
     "Enter sends. Alt+Enter or Ctrl+J adds a line. Pasting is safe.",
     "Tab / Shift+Tab move focus. Alt+1/2/3 pick Conversation, Changes, Tools.",
     "PageUp / PageDown scroll. The mouse wheel scrolls the pane under it.",
     "Esc cancels the running turn. It never exits: use Ctrl+Q or Ctrl+C.",
     "Approvals: o allow once, d deny, t always tool, s always source,",
     "  e allow everything (asks a second time), p / g choose Project / Global.",
-    "Dangerous mode shows a banner. Revoke it by editing permissions in",
-    "  the settings file, then Project > Reload settings.",
+    "Dangerous mode shows a banner; leave it in Permissions (F4).",
+    "Dialogs save only when confirmed; a refusal keeps your edits.",
 ];
 
 /// The prompt's frame. Only its borders matter to [`prompt_text_width`].
@@ -234,7 +235,7 @@ impl TuiApp {
             text(
                 row,
                 frame.buffer_mut(),
-                " DANGEROUS MODE: every tool call runs without asking. No sandbox. Revoke in settings, then Project > Reload.",
+                " DANGEROUS MODE: every tool call runs without asking. No sandbox. Leave it in Permissions (F4).",
                 style,
             );
         }
@@ -644,6 +645,30 @@ impl TuiApp {
         }
         if let Some(Modal::OAuth(dialog)) = self.modals.last() {
             crate::dialogs::oauth::render(frame, theme, &mut self.hits, dialog);
+            return;
+        }
+        if matches!(
+            self.modals.last(),
+            Some(Modal::Models(_) | Modal::Mcp(_) | Modal::Settings(_) | Modal::Permissions(_))
+        ) && let Some(mut modal) = self.modals.pop()
+        {
+            let env = self.env();
+            let (sheet, mut scroll) = match &mut modal {
+                Modal::Models(d) => (d.sheet(&env), d.scroll),
+                Modal::Mcp(d) => (d.sheet(&env), d.scroll),
+                Modal::Settings(d) => (d.sheet(&env), d.scroll),
+                Modal::Permissions(d) => (d.sheet(&env), d.scroll),
+                _ => return,
+            };
+            crate::dialogs::draw_sheet(frame, theme, &mut self.hits, &sheet, &mut scroll);
+            match &mut modal {
+                Modal::Models(d) => d.scroll = scroll,
+                Modal::Mcp(d) => d.scroll = scroll,
+                Modal::Settings(d) => d.scroll = scroll,
+                Modal::Permissions(d) => d.scroll = scroll,
+                _ => {}
+            }
+            self.modals.push(modal);
             return;
         }
         match self.modals.last() {

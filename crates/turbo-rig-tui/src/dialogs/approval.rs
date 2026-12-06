@@ -135,6 +135,8 @@ pub struct Pending {
     pub submitted: bool,
     /// Details scroll offset.
     pub scroll: usize,
+    /// Why Auto declined to decide, when it did. Untrusted model text: sanitized and bounded.
+    pub auto_reason: Option<String>,
 }
 
 /// What a key or click asked the app to do.
@@ -161,6 +163,7 @@ impl Pending {
             focus: DENY,
             submitted: false,
             scroll: 0,
+            auto_reason: None,
         }
     }
 
@@ -370,7 +373,10 @@ pub fn render(
         y += 1;
     }
     // Fixed footer, measured first so the scrollable details get whatever remains.
-    let warnings = [
+    let auto_note = pending.auto_reason.as_ref().map(|r| {
+        format!("Auto passed this to you. Its stated reason (model output, not verified): \"{r}\"")
+    });
+    let warnings = auto_note.into_iter().chain([
         "Tool grant: all later calls of this tool, any arguments (shell: any command; no sandbox)."
             .to_string(),
         "Source grant: every tool of this source, including future ones.".to_string(),
@@ -380,7 +386,7 @@ pub fn render(
             }
             Scope::Global => "Global scope: applies to all your projects.".to_string(),
         },
-    ];
+    ]).collect::<Vec<String>>();
     let warn_rows: Vec<String> = warnings.iter().flat_map(|l| wrap(l, w)).collect();
     // Buttons flow onto as many two-row lines as the width needs.
     let mut slots = Vec::new();
