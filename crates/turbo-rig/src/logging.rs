@@ -35,6 +35,9 @@ pub fn init_private_log(global: &Path) -> Result<PathBuf, AppError> {
         .mode(0o600)
         .open(&path)
         .map_err(|_| AppError::ConfigIo("log file"))?;
+    // `mode` applies only at creation; tighten a pre-existing file too.
+    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .map_err(|_| AppError::ConfigIo("log file"))?;
     // A subscriber may already be installed (tests); keeping the first one is fine.
     let _ = tracing_subscriber::fmt()
         .with_writer(Mutex::new(file))

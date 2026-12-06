@@ -187,7 +187,7 @@ fn dangerous_mode_requires_second_confirmation() {
         s.contains("no sandbox") || s.contains("There is no sandbox"),
         "{s}"
     );
-    let mut enable_commands_after_confirmation = count(&keys(&mut app, "y"));
+    let enable_commands_after_confirmation = count(&keys(&mut app, "y"));
     assert_eq!(enable_commands_before_confirmation, 0);
     assert_eq!(enable_commands_after_confirmation, 1);
     // The command carries the explicit confirmation the broker requires.
@@ -202,8 +202,6 @@ fn dangerous_mode_requires_second_confirmation() {
         rendered_status.contains("DANGEROUS MODE"),
         "{rendered_status}"
     );
-    enable_commands_after_confirmation += 0;
-    let _ = enable_commands_after_confirmation;
 }
 
 #[test]
@@ -493,4 +491,31 @@ fn excess_pending_approvals_fail_closed() {
             ..
         }
     )));
+}
+
+#[test]
+fn oversized_proposals_say_what_was_not_shown() {
+    let (mut app, root) = app();
+    app.update(RuntimeEvent::TurnStarted(TurnId(1))).unwrap();
+    app.update(RuntimeEvent::ToolProposed {
+        turn: TurnId(1),
+        call: id("t1-c1"),
+        tool: "shell".into(),
+    })
+    .unwrap();
+    app.update(RuntimeEvent::ApprovalRequested(id("t1-c1")))
+        .unwrap();
+    let big = "x".repeat(40_000);
+    let p = proposal(
+        "t1-c1",
+        "shell",
+        serde_json::json!({ "command": big }),
+        root,
+        Some(&"+y\n".repeat(20_000)),
+    );
+    app.set_proposal(&id("t1-c1"), Some(&p));
+    let v = turbo_rig_tui::dialogs::approval::ProposalView::new(&p, std::path::Path::new("/"));
+    let text: Vec<&str> = v.details.iter().map(|(l, _)| l.as_str()).collect();
+    assert!(text.contains(&"[arguments truncated: the rest was NOT shown]"));
+    assert!(text.contains(&"[preview truncated: the rest was NOT shown]"));
 }

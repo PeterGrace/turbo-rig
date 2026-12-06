@@ -60,9 +60,20 @@ impl ProposalView {
     #[must_use]
     pub fn new(proposal: &ToolProposal, project_root: &Path) -> Self {
         let args = serde_json::to_string_pretty(&proposal.arguments).unwrap_or_default();
+        let args_cut = args.len() > MAX_ARGS_BYTES;
         let args = sanitize(truncate_bytes(&args, MAX_ARGS_BYTES));
         let mut details = vec![("Arguments:".to_string(), LineKind::Heading)];
         details.extend(args.lines().map(|l| (l.to_string(), LineKind::Normal)));
+        if args_cut {
+            details.push((
+                "[arguments truncated: the rest was NOT shown]".to_string(),
+                LineKind::Heading,
+            ));
+        }
+        let preview_cut = proposal
+            .preview
+            .as_deref()
+            .is_some_and(|p| p.len() > MAX_PREVIEW_BYTES);
         let preview = proposal
             .preview
             .as_deref()
@@ -70,6 +81,12 @@ impl ProposalView {
         if let Some(preview) = &preview {
             details.push(("Preview:".to_string(), LineKind::Heading));
             details.extend(preview.lines().map(|l| (l.to_string(), diff_kind(l))));
+            if preview_cut {
+                details.push((
+                    "[preview truncated: the rest was NOT shown]".to_string(),
+                    LineKind::Heading,
+                ));
+            }
         }
         Self {
             source: sanitize(&format!(
