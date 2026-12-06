@@ -136,7 +136,19 @@ pub(super) async fn run_turn(
     history_bytes: usize,
     text: String,
     next_call: Arc<AtomicU64>,
+    released: tokio::sync::oneshot::Receiver<()>,
 ) -> TurnReport {
+    // Nothing of this turn may reach the pipeline before its `TurnStarted`.
+    let released = tokio::select! { biased;
+        () = ctx.cancel.cancelled() => false,
+        result = released => result.is_ok(),
+    };
+    if !released {
+        return TurnReport {
+            records: vec![Record::User(text)],
+            outcome: TurnOutcome::Cancelled,
+        };
+    }
     let limits = ctx.host.limits.clone();
     let mut rec = TurnRecorder::new(
         text.clone(),
@@ -205,13 +217,16 @@ pub(super) async fn run_turn(
                     }
                 }
                 Observed::ToolStarting(call) => {
-                    started += 1;
-                    if started > limits.tool_calls_per_turn {
+                    // Marked started only once admitted and announced: a call refused here
+                    // never runs and settles as `NotExecuted`, never `Uncertain`.
+                    if started >= limits.tool_calls_per_turn {
                         outcome = TurnOutcome::ToolBudgetExceeded;
                         break 'turn;
                     }
                     if let Ok(mut slot) = ctx.slot.lock() {
-                        *slot = Some(call);
+                        *slot = Some(call.clone());
+                        started += 1;
+                        rec.mark_started(&call);
                     }
                 }
                 Observed::ToolAnswered {
@@ -266,6 +281,7 @@ pub(super) async fn run_turn(
     let mut answers: BTreeMap<CallId, Finished> = BTreeMap::new();
     for s in settled {
         ctx.host.builtin.release_proposal(&s.call);
+        ctx.host.close_output(&s.call);
         let mut content = s.content;
         if s.cleanup
             && let Some(detail) = ctx.host.builtin.take_result(&s.call)

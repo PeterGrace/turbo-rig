@@ -285,6 +285,13 @@ impl<'a> TurnRecorder<'a> {
         Some(text)
     }
 
+    /// Record that the runtime admitted and announced `call` for dispatch.
+    pub(super) fn mark_started(&mut self, call: &CallId) {
+        if let Some(p) = self.pending.iter_mut().find(|p| p.call == *call) {
+            p.started = true;
+        }
+    }
+
     /// Calls the model requested that no result answers yet: (call, dispatched by the runtime).
     pub(super) fn open_calls(&self) -> Vec<(CallId, bool)> {
         self.pending
@@ -402,15 +409,13 @@ impl<'a> TurnRecorder<'a> {
             }
             MultiTurnStreamItem::ToolExecutionStarted { tool_call } => {
                 let id = tool_call.id.wire();
+                // The driver marks it started only once it admits the call.
                 match self
                     .pending
-                    .iter_mut()
-                    .find(|p| p.model_id == id.as_ref() && !p.started)
+                    .iter()
+                    .find(|p| p.model_id == id.as_ref() && !p.started && !p.answered)
                 {
-                    Some(p) => {
-                        p.started = true;
-                        vec![Observed::ToolStarting(p.call.clone())]
-                    }
+                    Some(p) => vec![Observed::ToolStarting(p.call.clone())],
                     None => vec![Observed::Unmatched],
                 }
             }

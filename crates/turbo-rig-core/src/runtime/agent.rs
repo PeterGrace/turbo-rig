@@ -3,6 +3,7 @@
 //! backends stay private to `BuiltinTools`; no other dispatch path is registered.
 
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -104,6 +105,39 @@ pub(super) struct Host {
     pub builtin: BuiltinTools,
     pub project_root: PathBuf,
     pub limits: Limits,
+    /// Calls whose incremental output may still be forwarded.
+    outputs: Arc<OpenOutputs>,
+}
+
+/// Calls dispatched and not yet finished. Output is forwarded only while its call is open,
+/// and the call is closed before its `ToolFinished` is sent, so no `ToolOutput` follows
+/// the terminal event (nor, therefore, its `TurnFinished`).
+#[derive(Default)]
+pub(super) struct OpenOutputs(Mutex<BTreeSet<CallId>>);
+
+impl OpenOutputs {
+    pub(super) fn open(&self, call: &CallId) {
+        if let Ok(mut open) = self.0.lock() {
+            open.insert(call.clone());
+        }
+    }
+    pub(super) fn close(&self, call: &CallId) {
+        if let Ok(mut open) = self.0.lock() {
+            open.remove(call);
+        }
+    }
+    /// Forward one chunk best-effort; the lock makes the check and the send one step.
+    pub(super) fn forward(&self, hub: &Hub, chunk: OutputChunk) {
+        if let Ok(open) = self.0.lock()
+            && open.contains(&chunk.id)
+        {
+            hub.lossy(RuntimeEvent::ToolOutput {
+                call: chunk.id,
+                stderr: chunk.stderr,
+                text: chunk.text,
+            });
+        }
+    }
 }
 
 impl Host {
@@ -128,14 +162,12 @@ impl Host {
         let (tx, mut rx) = mpsc::channel::<OutputChunk>(limits.control_events);
         builtin.set_output_channel(tx);
         let pump = hub.clone();
+        let outputs = Arc::new(OpenOutputs::default());
+        let open = outputs.clone();
         tokio::spawn(async move {
             while let Some(chunk) = rx.recv().await {
                 // Incremental output may be dropped; the terminal result is authoritative.
-                pump.lossy(RuntimeEvent::ToolOutput {
-                    call: chunk.id,
-                    stderr: chunk.stderr,
-                    text: chunk.text,
-                });
+                open.forward(&pump, chunk);
             }
         });
         Ok(Self {
@@ -144,7 +176,13 @@ impl Host {
             builtin,
             project_root: paths.project_root.clone(),
             limits,
+            outputs,
         })
+    }
+
+    /// Stop forwarding output for `call`; call before emitting its `ToolFinished`.
+    pub(super) fn close_output(&self, call: &CallId) {
+        self.outputs.close(call);
     }
 }
 
@@ -171,6 +209,7 @@ fn kind(status: ToolStatus, content: String) -> ToolExecutionError {
 
 impl ToolCtx {
     async fn finish(&self, call: &CallId, status: ToolStatus, content: String) {
+        self.host.close_output(call);
         if let Ok(mut map) = self.finished.lock() {
             map.insert(
                 call.clone(),
@@ -236,6 +275,7 @@ impl ToolCtx {
                 tool: name.into(),
             })
             .await;
+        host.outputs.open(&call);
         let outcome = host.executor.execute(proposal, self.cancel.clone()).await;
         host.builtin.release_proposal(&call);
         let outcome = outcome.unwrap_or(ToolOutcome::Error);
@@ -302,4 +342,50 @@ pub(super) fn build_agent(model: DynModel<Completion>, ctx: &ToolCtx) -> Agent {
         .preamble(PREAMBLE)
         .dynamic_tools(tools)
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn output_is_forwarded_only_while_its_call_is_open() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let hub = Hub {
+            tx,
+            stop: CancellationToken::new(),
+            probe: None,
+        };
+        let open = OpenOutputs::default();
+        let call = CallId("t1-c1".into());
+        let chunk = |text: &str| OutputChunk {
+            id: call.clone(),
+            stderr: false,
+            text: text.into(),
+        };
+        open.forward(&hub, chunk("before dispatch"));
+        open.open(&call);
+        open.forward(&hub, chunk("live"));
+        // The order `ToolCtx::finish` uses: close, then the terminal event.
+        open.close(&call);
+        let done = RuntimeEvent::ToolFinished {
+            turn: TurnId(1),
+            call: call.clone(),
+            status: ToolStatus::Success,
+            content: String::new(),
+        };
+        hub.control(done.clone()).await;
+        open.forward(&hub, chunk("late"));
+        drop(hub);
+        let mut seen = Vec::new();
+        while let Some(e) = rx.recv().await {
+            seen.push(e);
+        }
+        let live = RuntimeEvent::ToolOutput {
+            call,
+            stderr: false,
+            text: "live".into(),
+        };
+        assert_eq!(seen, vec![live, done]);
+    }
 }

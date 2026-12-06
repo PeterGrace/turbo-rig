@@ -79,6 +79,7 @@ async fn approved_coding_turn_edits_and_tests_fixture() {
     // Streamed text reached the consumer and the final text is the authoritative message.
     assert!(h.trace.iter().any(|e| matches!(e,
         RuntimeEvent::AssistantMessage { text, .. } if text == "All done.")));
+    support::assert_turn_order(&h.trace);
 
     // Normalized history: user, then call/result pairs, then the answer; the second model
     // request carried the first tool exchange.
@@ -228,6 +229,26 @@ async fn tool_call_budget_stops_the_turn_before_excess_calls_run() {
     );
     h.drain();
     assert_eq!(h.proposed().len(), 2, "only budgeted calls reach the gate");
+    // The refused call is known not to have run: never `Uncertain`.
+    let statuses: Vec<_> = h.finished().iter().map(|f| f.1).collect();
+    assert_eq!(
+        statuses,
+        vec![
+            ToolStatus::Success,
+            ToolStatus::Success,
+            ToolStatus::NotExecuted
+        ]
+    );
+    let history = h.handle.history().await.unwrap();
+    let results: Vec<_> = history
+        .records()
+        .iter()
+        .filter_map(|r| match r {
+            Record::ToolResult { status, .. } => Some(*status),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, statuses);
     h.handle.shutdown().await.unwrap();
 }
 
@@ -267,6 +288,7 @@ async fn queued_submission_runs_after_the_current_turn() {
             .await;
     }
     assert_eq!(service.request_count(), 2);
+    support::assert_turn_order(&h.trace);
     let history = h.handle.history().await.unwrap();
     assert_eq!(history.records().len(), 4);
     h.handle.shutdown().await.unwrap();

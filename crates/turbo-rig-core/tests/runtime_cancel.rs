@@ -238,9 +238,9 @@ async fn cancel_stops_a_running_command_even_when_actor_events_cannot_be_deliver
         .trim()
         .parse()
         .unwrap();
-    // The pipeline is full and nobody reads. These commands make the actor emit events;
-    // none of that may delay the cancel that follows.
-    for _ in 0..4 {
+    // The pipeline is full and nobody reads. The first command's event cannot be
+    // delivered and the second waits for admission; neither may delay the cancel.
+    for _ in 0..2 {
         h.send(RuntimeCommand::SelectModel(support::selection(
             "fake", "nope",
         )))
@@ -299,5 +299,121 @@ async fn pending_proposal_is_inspectable_until_resolved_or_cancelled() {
         h.handle.proposal(&second).await.unwrap().is_none(),
         "gone after cancel"
     );
+    h.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn repeated_commands_against_a_stalled_consumer_get_bounded_backpressure() {
+    use turbo_rig_core::AppError;
+    let service = FakeService::scripted([]);
+    let mut setup = Setup::new(&service);
+    setup.events = 1;
+    setup.limits.control_events = Some(1);
+    let mut h = Harness::start(setup);
+    let model = support::selection("fake", "m1");
+    // Nobody reads. Each accepted command emits a lossless `ModelSelected`.
+    let mut accepted = 0;
+    let refused = loop {
+        match h
+            .handle
+            .send(RuntimeCommand::SelectModel(model.clone()))
+            .await
+        {
+            Ok(()) => accepted += 1,
+            Err(e) => break e,
+        }
+        assert!(
+            accepted < 64,
+            "commands kept being taken while their events could not be delivered"
+        );
+    };
+    assert!(matches!(refused, AppError::RuntimeUnavailable));
+    // The urgent lane stays open behind the stalled consumer.
+    h.send(RuntimeCommand::Cancel).await;
+    // Nothing accepted was lost.
+    for _ in 0..accepted {
+        h.until(|e| matches!(e, RuntimeEvent::ModelSelected(_)))
+            .await;
+    }
+    tokio::time::timeout(support::WAIT, h.handle.shutdown())
+        .await
+        .expect("shutdown must be bounded")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn submission_sent_before_cancel_never_runs_even_when_held_by_backpressure() {
+    let service = FakeService::scripted([Step::text("never")]);
+    let mut waits = support::waits();
+    let mut setup = Setup::new(&service);
+    setup.events = 1;
+    setup.limits.control_events = Some(1);
+    setup.probe = Some(waits.probe.clone());
+    let mut h = Harness::start(setup);
+    let model = support::selection("fake", "m1");
+    // Fill the pipeline until an actor event has to wait; the submission is then held.
+    for _ in 0..3 {
+        h.send(RuntimeCommand::SelectModel(model.clone())).await;
+    }
+    waits
+        .until(|e| matches!(e, RuntimeEvent::ModelSelected(_)))
+        .await;
+    h.submit("held").await;
+    h.send(RuntimeCommand::Cancel).await;
+    h.until(|e| matches!(e, RuntimeEvent::QueueDropped(_)))
+        .await;
+    assert!(
+        h.trace.contains(&RuntimeEvent::QueueDropped(1)),
+        "{:#?}",
+        h.trace
+    );
+    assert!(
+        !h.trace
+            .iter()
+            .any(|e| matches!(e, RuntimeEvent::TurnStarted(_)))
+    );
+    assert_eq!(service.request_count(), 0);
+    h.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_events_stay_between_their_lifecycle_markers_under_backpressure() {
+    let service = FakeService::scripted([Step::text("one"), Step::text("two")]);
+    let mut waits = support::waits();
+    let mut setup = Setup::new(&service);
+    setup.events = 1;
+    setup.limits.control_events = Some(1);
+    setup.probe = Some(waits.probe.clone());
+    let mut h = Harness::start(setup);
+    h.submit("1").await;
+    // Turn 1's message waits for space; the second submission queues behind it.
+    waits
+        .until(|e| matches!(e, RuntimeEvent::AssistantMessage { .. }))
+        .await;
+    h.submit("2").await;
+    // Reading one event lets turn 1's message in; its `TurnFinished` must then wait.
+    h.until(|_| true).await;
+    waits
+        .until(|e| matches!(e, RuntimeEvent::TurnFinished { .. }))
+        .await;
+    assert_eq!(
+        service.request_count(),
+        1,
+        "turn 2 must not run before turn 1's end and its own start are accepted"
+    );
+    h.until(|e| {
+        matches!(
+            e,
+            RuntimeEvent::TurnFinished {
+                turn: turbo_rig_core::TurnId(2),
+                ..
+            }
+        )
+    })
+    .await;
+    h.drain();
+    support::assert_turn_order(&h.trace);
+    assert!(h.trace.iter().any(|e| matches!(e,
+        RuntimeEvent::AssistantMessage { text, .. } if text == "two")));
     h.handle.shutdown().await.unwrap();
 }

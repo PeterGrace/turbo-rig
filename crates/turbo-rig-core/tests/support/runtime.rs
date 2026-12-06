@@ -394,3 +394,77 @@ impl Blocked {
             .expect("probe closed");
     }
 }
+
+/// Every event that had to wait for queue space, in the order it started waiting.
+pub struct Waits {
+    rx: mpsc::UnboundedReceiver<RuntimeEvent>,
+    pub probe: BackpressureProbe,
+}
+
+pub fn waits() -> Waits {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let probe = BackpressureProbe(Arc::new(move |e: &RuntimeEvent| {
+        let _ = tx.send(e.clone());
+    }));
+    Waits { rx, probe }
+}
+
+impl Waits {
+    /// Wait (bounded) until an event matching `pred` is waiting for space.
+    pub async fn until(&mut self, pred: impl Fn(&RuntimeEvent) -> bool) -> RuntimeEvent {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let e = tokio::time::timeout_at(deadline, self.rx.recv())
+                .await
+                .expect("expected a backpressured event")
+                .expect("probe closed");
+            if pred(&e) {
+                return e;
+            }
+        }
+    }
+}
+
+fn call_turn(call: &CallId) -> u64 {
+    call.0
+        .strip_prefix('t')
+        .and_then(|rest| rest.split('-').next())
+        .and_then(|n| n.parse().ok())
+        .expect("runtime call id")
+}
+
+/// Assert `TurnStarted(n) < every event of turn n < TurnFinished(n) < TurnStarted(n+1)`.
+pub fn assert_turn_order(trace: &[RuntimeEvent]) {
+    use turbo_rig_core::TurnId;
+    let mut current: Option<u64> = None;
+    for (i, e) in trace.iter().enumerate() {
+        let owner = match e {
+            RuntimeEvent::TurnStarted(TurnId(n)) => {
+                assert_eq!(current, None, "#{i} {e:?} inside a turn: {trace:#?}");
+                current = Some(*n);
+                continue;
+            }
+            RuntimeEvent::TurnFinished {
+                turn: TurnId(n), ..
+            } => {
+                assert_eq!(current, Some(*n), "#{i} {e:?} out of place: {trace:#?}");
+                current = None;
+                continue;
+            }
+            RuntimeEvent::TextDelta { turn, .. }
+            | RuntimeEvent::AssistantMessage { turn, .. }
+            | RuntimeEvent::ToolProposed { turn, .. }
+            | RuntimeEvent::ToolFinished { turn, .. } => turn.0,
+            RuntimeEvent::ToolStarted(call)
+            | RuntimeEvent::ToolOutput { call, .. }
+            | RuntimeEvent::ApprovalRequested(call)
+            | RuntimeEvent::ApprovalDecision { id: call, .. } => call_turn(call),
+            _ => continue,
+        };
+        assert_eq!(
+            current,
+            Some(owner),
+            "#{i} {e:?} outside its turn: {trace:#?}"
+        );
+    }
+}
