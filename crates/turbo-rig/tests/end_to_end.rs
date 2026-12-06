@@ -109,8 +109,10 @@ async fn complete_coding_mcp_oauth_resume_workflow() {
     // ---- the live model picker: discovered from the provider, never hardcoded ----
     h.press(KeyCode::F(2)).await;
     h.press(KeyCode::F(2)).await;
-    h.screen_has("local").await;
     h.type_text("coder").await;
+    // Enter acts on the listed rows, and with none yet it does nothing: wait for the live
+    // listing's row, not the provider heading drawn before it arrives.
+    h.screen_has(&format!("{CODER}  [live]")).await;
     h.press(KeyCode::Enter).await;
     h.event_count(
         "model selected",
@@ -128,7 +130,9 @@ async fn complete_coding_mcp_oauth_resume_workflow() {
     // ---- MCP sign-in by pasting the browser's redirect address ----
     assert_eq!(oauth.state.authorized_mcp.load(Ordering::SeqCst), 0);
     h.press(KeyCode::F(3)).await;
-    h.screen_has("docs").await;
+    // `i` starts a sign-in only once the interface knows the server needs one (the row is
+    // drawn from settings before that).
+    h.screen_has("[needs sign-in").await;
     h.type_text("i").await;
     h.until("a consent address", |h| {
         h.spy
@@ -279,8 +283,14 @@ async fn complete_coding_mcp_oauth_resume_workflow() {
     // ---- Auto: allow, deny and ask, decided by the configured evaluator model ----
     h.press(KeyCode::F(4)).await;
     h.screen_has("Approval mode: Ask").await;
+    // `m` saves against the generation the interface holds: wait until it has the settings
+    // with the grant saved above.
+    h.screen_has("Saved grants (1)").await;
     h.type_text("m").await;
     h.screen_has("Approval mode: Auto").await;
+    // The dialog ignores keys until the save's result arrives (the new mode can be drawn
+    // first), so wait for the result before Esc.
+    h.screen_has("Mode saved to").await;
     h.close_dialog("Permissions").await;
     let verdict = |d: &str, r: &str| Reply::Text(json!({"decision": d, "reason": r}).to_string());
     ollama.script(
@@ -404,13 +414,27 @@ async fn complete_coding_mcp_oauth_resume_workflow() {
     );
     // Leave dangerous mode in Permissions; the next call is asked again.
     h.press(KeyCode::F(4)).await;
-    h.screen_has("Leave dangerous").await;
+    // `l` acts on the dialog's settings: wait until they show dangerous mode on.
+    h.screen_has("Press l to leave it.").await;
     h.type_text("l").await;
     h.until("the banner to go", |h| {
         !h.screen().contains("DANGEROUS MODE")
     })
     .await;
+    h.screen_has("Revoked in").await;
     h.close_dialog("Permissions").await;
+    // The revocation reloads the settings, which reconnects MCP servers. The next turn calls
+    // a docs tool, so wait until the server is connected again (its disconnect was announced
+    // before the result shown above).
+    h.until("docs to reconnect after the reload", |h| {
+        h.events().iter().rev().find_map(|e| match e {
+            RuntimeEvent::McpStatus { server, status } if server.0 == "docs" => {
+                Some(status.state == McpState::Connected)
+            }
+            _ => None,
+        }) == Some(true)
+    })
+    .await;
     let permissions =
         std::fs::read_to_string(dirs.global.join("permissions.toml")).unwrap_or_default();
     assert!(!permissions.contains("dangerous = true"), "{permissions}");

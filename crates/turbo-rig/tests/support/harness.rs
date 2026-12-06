@@ -415,9 +415,11 @@ impl Harness {
         self.type_text(keys).await;
     }
 
-    /// Exit with Ctrl+Q and wait for the loop to end.
+    /// Exit with Ctrl+Q and wait for the loop to end. After `shutdown_runtime` the loop can
+    /// already have ended (its event stream closed) and dropped its input; that is the end
+    /// this waits for, so a refused key is not a failure.
     pub async fn quit(self) -> Result<(), AppError> {
-        self.send(ctrl('q')).await;
+        let _ = self.input.send(Ok(ctrl('q'))).await;
         tokio::time::timeout(WAIT, self.task)
             .await
             .expect("the loop ended")

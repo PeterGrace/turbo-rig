@@ -21,6 +21,8 @@ older run.
 Measured head: `186a682ce8530211109798595a746b45cf802ea6` (branch `feat-issue-16-release-acceptance`,
 based on the first-release milestone branch at `b9381b2`). The commit that adds this file changes
 documentation only; the full gate was run again on it and its result is in the pull request.
+The head, counts and timings in this section predate issue 39, which changed the PTY test and its
+harness; the gate result for that change is in its pull request.
 
 Command, run from the worktree on 2026-12-06 with the project's gate runner (exclusive gate lock,
 `--locked --jobs 4`):
@@ -41,19 +43,90 @@ tools/agentic/gate.sh gate     # just gate = fmt, lint, test, doc, deny, build-r
 Test counts (from the gate log): 70 test binaries and doc-test runs, **559 passed, 0 failed, 0
 ignored**: 542 in a narrow run on the unchanged base plus the 17 this task added (table below). Wall time for the whole gate: 152 s on a warm build
 cache (about 33 s of test execution; the rest is compilation, rustdoc, deny and the release build).
-The gate was run on this head (about 35 s, exit 0, 559 passed). The checks above ran with no retries, no failures and no flaky test. An earlier
-gate run on the tree before this head failed the lint step (duplicate `dead_code` allows on shared
-test-support modules); that was fixed and was not a flake. A later `fmt` check failed once on unformatted new test code and was fixed by `cargo fmt`; also not a flake. In CI one PTY test (`a_hang_up_after_a_remote_write_never_repeats_it_on_resume`) failed three times while waiting for the MCP manager to show the server connected. The drawn screen is a stream of diffs, so the state word can arrive split by cursor moves; the text match was unreliable on a busy machine (reproduced locally with busy loops). The test now waits on the fake server's own listing count and a diff-safe tail, and passed 8 of 8 runs under that load. Twice in this PR (once per review round, the second time on a documentation-only head), the known flake #31 (`successful_shell_cleans_owned_descendant`) failed in the local gate; the immediate rerun of the unchanged code passed each time, and both occurrences were added to #31.
+The gate was run on this head (about 35 s, exit 0, 559 passed). That run itself had no retry and no
+failure. It was not the only run, though, and the runs around it were not all clean; every failure
+seen during issue 16 and on the merged milestone head is listed under
+[Flakes and failures](#flakes-and-failures). An earlier gate run on the tree before this head failed
+the lint step (duplicate `dead_code` allows on shared test-support modules), and a later `fmt`
+check failed once on unformatted new test code; both were real errors, fixed, and not flakes.
 
 | New test file | Tests | Time |
 | --- | --- | --- |
 | `crates/turbo-rig/tests/end_to_end.rs` | 1 | 2.6 s |
-| `crates/turbo-rig/tests/pty_recovery.rs` | 9 | 1.7 s |
+| `crates/turbo-rig/tests/pty_recovery.rs` | 9 (10 since issue 39) | 1.7 s |
 | `crates/turbo-rig-tui/tests/complete_workflows.rs` | 3 | 0.02 s |
 | `crates/turbo-rig-tui/tests/runner.rs` | 9 (1 new) | 0.02 s |
 | `crates/turbo-rig-core/tests/approval_boundaries.rs` | 4 (1 new) | under 0.01 s |
 
-The known flaky shell tests (issue 31) both passed in the gate run; they were not retried.
+The known flaky shell tests (issue 31) both passed in that gate run; they failed in two other local
+gate runs of this pull request (below).
+
+## Flakes and failures
+
+A pass on a rerun does not erase a failure. Every occurrence seen while issue 16 was built and
+reviewed (PR 37), on the milestone head it merged into, and while issue 39 was fixed (PR 40):
+
+| Where | Head | Test | What happened |
+| --- | --- | --- | --- |
+| CI run 47681415989 (PR 37) | `85c6515` | `a_hang_up_after_a_remote_write_never_repeats_it_on_resume` | `timed out waiting for "onnected"` in the drawn text |
+| CI run 47682254780 (PR 37) | `64fa007` | same | `timed out waiting for "onnected"` in the drawn text |
+| CI run 47683021347 (PR 37) | `fe1dc30` | same | "the MCP manager never showed the server connected" |
+| Local gate (PR 37) | `e259a80` | `successful_shell_cleans_owned_descendant` (#31) | "owned pid ... status unknown"; the rerun of the same head passed |
+| Local gate (PR 37) | `0d2c57d` | `successful_shell_cleans_owned_descendant` (#31) | Same; documentation-only head; the rerun passed |
+| CI run 47688560678 (milestone push) | `c076e5b` | `a_hang_up_after_a_remote_write_never_repeats_it_on_resume` | "the MCP manager never showed the server connected" after the full 20 s bound |
+| CI run 47692083972 attempt 1 (PR 40) | `eaa0ba0` | `complete_coding_mcp_oauth_resume_workflow` (#41) | `timed out waiting for model selected`; attempt 2 of the same run, on the same head, passed |
+
+The PTY test failed four times in CI in all, with three different matchers on the drawn text:
+`onnected` at `85c6515` and `64fa007`, `connected` outside `disconnected` at `fe1dc30`, and the
+fake MCP server's `tools/list` count followed by the `nnected]` tail in the version PR 37 merged.
+PR 37 reported 8 passing runs of that version in a row under local load (that log was not kept),
+and CI passed on its head `6e92663`. That version did not remove the race: the merged head `c076e5b`, whose tree is identical to `6e92663`, failed in CI.
+
+Cause (issue 39): the test searched the drawn byte stream. If F3 opened the MCP manager while the
+server was still connecting (the fake server counts `tools/list` before answering, and the
+interface updates after the answer arrives), the row was drawn whole as `[connecting]`, and the
+change to connected redrew only the cells that differ, `ed] (global)`, which none of the three
+matchers finds. The CI logs of all four failures show both fragments. The interface redrew correctly; the test was
+wrong. Red: with a 1.5 s pause added to the fake server's `tools/list` (a local change, not
+committed), the old test failed 5 of 5 runs with the same message; the fixed test passed 5 of 5,
+and then 20 of 20 runs of the whole PTY suite on two CPUs shared with four busy loops. Without the
+pause it also passed 20 of 20 under that load, but so did the old test, so CPU load alone did not
+reproduce the race locally; the pause is what forces it.
+Fix: the PTY harness replays the output onto a screen grid (`Pty::screen`), and the test waits for
+the screen to show the row reading `[connected]`, and for the dialog to close after Esc instead of a
+150 ms pause. Bounds and the assertions about the write are unchanged. Evidence for the fix is in
+the pull request for issue 39.
+
+Issue 31 (shell cleanup tests) remains open; both occurrences above are recorded there.
+
+The end-to-end failure (issue 41) is the same class of bug. The test opened the model picker, waited
+only for the provider heading `local`, typed a filter and pressed Enter. The heading is drawn before
+the live listing arrives, and Enter with no listed model does nothing, so if the keypress came first
+it was lost and no model was ever selected. The CI screen shows the picker open, the listing
+arrived (`live, 2 models`) and `Current model: none`. Red: with a 1.5 s pause added to the fake
+Ollama `/api/tags` reply (a local change, not committed), the old test failed 5 of 5 runs with
+`timed out waiting for model selected`; the fixed test passed 5 of 5. Fix: every
+keypress in `end_to_end.rs` now waits for the state it acts on: the `coder-1  [live]` row before
+Enter, `[needs sign-in` before `i` (sign-in is refused until the interface knows the server needs
+it), the saved grant (`Saved grants (1)`) before `m` (the save carries the interface's settings
+generation), `Press l to leave it.` before `l`, and the save's result (`Mode saved to`,
+`Revoked in`) before Esc (the dialog ignores keys while a save is in flight, and the new mode can be
+drawn before the result). Only the model-picker race was reproduced; the other four are the same
+pattern found by reading the key handlers.
+
+Running the test 20 times on two CPUs shared with four busy loops then exposed two more races in
+the same test, neither seen in CI:
+- Without the pause, 10 of 20 runs failed in `Harness::quit`; with it, 8 of 20 did. After
+  `shutdown_runtime` the interface loop can end on its own, so sending Ctrl+Q panicked on the
+  closed input. `quit` now ignores a refused key and still waits, bounded, for the loop to end.
+- With the pause, 1 of 20 runs failed with `timed out waiting for approval request`; a run that
+  dumped the events caught it again (run 26). The events showed turn 5
+  starting while `docs` was reconnecting after the reload caused by leaving dangerous mode; the
+  model's call to a `docs` tool then failed the turn. The test now waits for `docs` to be
+  connected again before that turn.
+
+After those fixes the test passed 20 of 20 runs under the same load without the pause, and 20 of 20
+with it. No bound was lengthened and no assertion was removed.
 
 ## Skipped: live checks
 
@@ -158,5 +231,5 @@ Merged into the milestone branch: 17 (workspace), 19 (settings and trust), 21 (g
   The fix for the stale Permissions snapshot relies on that same announcement, so the interface can
   still show stale settings if it is dropped; a manual reload recovers.
 - 28: test the runtime outbox error cap and queue-dropped merging (test gap).
-- 31: flaky shell cleanup tests (not seen in this run).
+- 31: flaky shell cleanup tests (failed twice in local gate runs of PR 37; see above).
 - 32: test the MCP disconnect floor on reload and auto-connect paths (test gap).
