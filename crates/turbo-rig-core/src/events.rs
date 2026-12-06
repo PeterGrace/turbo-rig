@@ -1,17 +1,67 @@
-use crate::ModelSelection;
+use crate::{CallId, ModelSelection, TurnId, approval::ApprovalAction};
 
 /// Commands accepted by the runtime; later tasks add their own typed payloads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RuntimeCommand {
-    /// Submit user text for a turn.
+    /// Submit user text for a turn. A submission made during a turn is queued in order.
     Submit(String),
-    /// Cancel the current turn.
+    /// Cancel the current turn and drop queued submissions.
     Cancel,
-    /// Select a configured model.
+    /// Select a configured model; an active turn finishes on its model first.
     SelectModel(ModelSelection),
+    /// Resolve a pending approval by its exact call; never an agent tool.
+    ResolveApproval {
+        /// Call named by `ApprovalRequested`.
+        call: CallId,
+        /// Human decision.
+        action: ApprovalAction,
+        /// Separate confirmation required by dangerous bypass.
+        confirmation: bool,
+    },
+    /// Reload settings at the next turn boundary.
+    ReloadConfig,
+    /// Discard history and approval-ID state, the recovery for unsupported history.
+    NewSession,
     /// Stop the runtime.
     Shutdown,
+}
+
+/// Terminal state of one tool call, without arguments or backend error text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolStatus {
+    /// The tool completed.
+    Success,
+    /// The tool failed after dispatch or rejected its arguments.
+    Error,
+    /// Policy or the human refused the call.
+    Denied,
+    /// Cancelled before dispatch, or the backend confirmed cancellation.
+    Cancelled,
+    /// The backend confirmed its deadline and cleanup.
+    TimedOut,
+    /// Dispatch began but completion cannot be confirmed; never replayed automatically.
+    Uncertain,
+    /// The call never reached the gate (unknown tool, malformed call, or budget).
+    NotExecuted,
+}
+
+/// Why a turn ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnOutcome {
+    /// The model finished its answer.
+    Completed,
+    /// The user cancelled.
+    Cancelled,
+    /// The provider or its stream failed; details are deliberately omitted.
+    Failed,
+    /// The per-turn tool call budget was exceeded; remaining calls were not run.
+    ToolBudgetExceeded,
+    /// History would exceed the session window. Retained history is kept; text or a
+    /// request that did not fit is not retained, and a result may be truncated to fit.
+    ContextExhausted,
+    /// Model output cannot be represented in normalized history.
+    UnsupportedContent,
 }
 
 /// Events emitted by the runtime. Credentials must never be included.
@@ -43,4 +93,73 @@ pub enum RuntimeEvent {
     },
     /// A recoverable, sanitized error message.
     Error(String),
+    /// A turn began.
+    TurnStarted(TurnId),
+    /// Best-effort streamed assistant text; may be coalesced or dropped under backpressure.
+    /// [`RuntimeEvent::AssistantMessage`] is authoritative.
+    TextDelta {
+        /// Owning turn.
+        turn: TurnId,
+        /// New text since the last delivered delta.
+        text: String,
+    },
+    /// Complete assistant text for one model reply, delivered losslessly.
+    AssistantMessage {
+        /// Owning turn.
+        turn: TurnId,
+        /// Complete text.
+        text: String,
+    },
+    /// A tool call entered the approval gate. Arguments are available only via the broker.
+    ToolProposed {
+        /// Owning turn.
+        turn: TurnId,
+        /// Runtime-generated, session-unique call identity (never the model's).
+        call: CallId,
+        /// Registered tool name.
+        tool: String,
+    },
+    /// The gate allowed the call and dispatch was attempted. The terminal
+    /// [`RuntimeEvent::ToolFinished`] is authoritative; revalidation can still deny.
+    ToolStarted(CallId),
+    /// Best-effort sanitized incremental tool output; may be dropped.
+    ToolOutput {
+        /// Originating call.
+        call: CallId,
+        /// True for standard error.
+        stderr: bool,
+        /// Sanitized text.
+        text: String,
+    },
+    /// Authoritative terminal result, delivered losslessly even if output was dropped.
+    ToolFinished {
+        /// Owning turn.
+        turn: TurnId,
+        /// Runtime call identity.
+        call: CallId,
+        /// Terminal status.
+        status: ToolStatus,
+        /// Bounded sanitized text also given to the model.
+        content: String,
+    },
+    /// A turn ended; history is consistent and the runtime is ready for the next.
+    TurnFinished {
+        /// Ended turn.
+        turn: TurnId,
+        /// Why it ended.
+        outcome: TurnOutcome,
+    },
+    /// The active model changed at a turn boundary.
+    ModelSelected(ModelSelection),
+    /// Queued submissions were dropped by a cancel.
+    QueueDropped(usize),
+    /// Settings were reloaded at a turn boundary.
+    ConfigReloaded {
+        /// New generation.
+        generation: u64,
+    },
+    /// History cannot be continued; send `NewSession` to proceed. History is retained.
+    NewSessionRequired,
+    /// History and approval state were reset by `NewSession`.
+    SessionReset,
 }
