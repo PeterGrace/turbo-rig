@@ -175,6 +175,8 @@ pub struct CredentialVault {
     session: Mutex<BTreeMap<String, SecretString>>,
     fell_back: AtomicBool,
     announced: AtomicBool,
+    /// Woken the first time the vault falls back, wherever that happens.
+    fallback: tokio::sync::Notify,
     deadline: Duration,
     /// Serializes backend mutations, so a timed-out write that is still running finishes before
     /// a later delete runs, and a delete can never be overtaken by an earlier write.
@@ -192,6 +194,7 @@ impl CredentialVault {
             session: Mutex::new(BTreeMap::new()),
             fell_back: AtomicBool::new(false),
             announced: AtomicBool::new(false),
+            fallback: tokio::sync::Notify::new(),
             deadline,
             ops: Arc::new(Mutex::new(())),
             epochs: Arc::new(Mutex::new(BTreeMap::new())),
@@ -206,6 +209,18 @@ impl CredentialVault {
         } else {
             StoreMode::OsStore
         }
+    }
+
+    fn flag_fallback(&self) {
+        if !self.fell_back.swap(true, Ordering::SeqCst) {
+            self.fallback.notify_one();
+        }
+    }
+
+    /// Completes once the vault has fallen back to session-only (immediately if it already
+    /// has and the notice was not yet taken).
+    pub(crate) async fn fallback_signal(&self) {
+        self.fallback.notified().await;
     }
 
     /// True once, the first time the vault is read after it fell back, so the notice is shown
@@ -280,7 +295,7 @@ impl CredentialVault {
         match self.run(move |b| b.get(&owned)).await {
             Ok(found) => found,
             Err(BackendUnavailable) => {
-                self.fell_back.store(true, Ordering::SeqCst);
+                self.flag_fallback();
                 None
             }
         }
@@ -297,7 +312,7 @@ impl CredentialVault {
                 self.session().remove(key);
             }
             Err(BackendUnavailable) => {
-                self.fell_back.store(true, Ordering::SeqCst);
+                self.flag_fallback();
                 // The write may still land late if it already started; the session copy
                 // outranks it on load, and a queued write that has not started is cancelled.
                 self.bump(key);
@@ -315,7 +330,7 @@ impl CredentialVault {
         let owned = key.to_owned();
         let result = self.mutate(key, epoch, move |b| b.delete(&owned)).await;
         if result.is_err() {
-            self.fell_back.store(true, Ordering::SeqCst);
+            self.flag_fallback();
         }
         result
     }

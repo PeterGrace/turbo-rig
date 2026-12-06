@@ -219,3 +219,49 @@ async fn alternating_processes_always_refresh_from_the_latest_token() {
         "credentials were erased"
     );
 }
+
+/// Red without logout taking the cross-process lock: B's refresh is held at the issuer, A logs
+/// out, B's save must not recreate the entry afterwards.
+#[tokio::test]
+async fn logout_waits_for_a_refresh_in_flight_in_another_process() {
+    let env = Env::with(expiring, json!({}), options()).await;
+    env.sign_in().await;
+    let other = service(Arc::new(env.backend.clone()), env.locks.clone(), options());
+    other.configure(&env.rig.snapshot);
+    env.fake.cfg().hold_refresh = true;
+
+    let tokens_b = turbo_rig_core::mcp::CredentialSource::oauth(&other, &id()).unwrap();
+    let b = tokio::spawn(async move { tokens_b.access_token().await });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while env
+        .fake
+        .state
+        .refresh_entered
+        .load(std::sync::atomic::Ordering::SeqCst)
+        == 0
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "refresh never started"
+        );
+        tokio::task::yield_now().await;
+    }
+    env.fake.cfg().expires_in = 3600;
+    let svc = env.service.clone();
+    let mut logout = tokio::spawn(async move { svc.logout(&id()).await });
+    // Bounded negative check: logout must still be waiting for B's lock.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut logout)
+            .await
+            .is_err(),
+        "logout finished while a refresh held the lock"
+    );
+    env.fake.state.refresh_release.notify_waiters();
+    b.await.unwrap().unwrap();
+    logout.await.unwrap().unwrap();
+    assert!(
+        env.backend.keys().is_empty(),
+        "the late refresh save recreated the credential"
+    );
+    assert!(!env.service.is_signed_in(&id()).await.unwrap());
+}

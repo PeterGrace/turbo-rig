@@ -109,6 +109,15 @@ pub enum AuthEvent {
     },
     /// The OS credential store is unavailable: sign-ins last only until this program exits.
     SessionOnly,
+    /// A server configured for OAuth and whether credentials are stored for it. Sent at start
+    /// and after a configuration reload, so a UI need not wait for a failure to offer sign-in
+    /// or sign-out.
+    Capability {
+        /// Server configured with `auth = "oauth"`.
+        server: ServerId,
+        /// Whether credentials are stored for it.
+        signed_in: bool,
+    },
 }
 
 struct OAuthServer {
@@ -350,6 +359,18 @@ impl OAuthService {
     #[must_use]
     pub fn take_store_notice(&self) -> bool {
         self.inner.vault.take_fallback_notice()
+    }
+
+    /// Completes when the credential store first falls back to session-only, however that
+    /// happens (sign-in, a background refresh). Pair with [`Self::take_store_notice`].
+    pub async fn store_fallback(&self) {
+        self.inner.vault.fallback_signal().await;
+    }
+
+    /// Every server currently configured for OAuth.
+    #[must_use]
+    pub fn oauth_servers(&self) -> Vec<ServerId> {
+        lock(&self.inner.servers).keys().cloned().collect()
     }
 
     /// Whether credentials are stored for `server` (not whether they are still accepted).
@@ -594,11 +615,15 @@ impl OAuthService {
         Box::pin(async move {
             let config = self.server(&id).map_err(AppError::OAuth)?;
             lock(&self.inner.flows).retain(|_, f| f.server != id);
+            let store = self.store_for(&config);
+            // Hold the cross-process refresh lock, so a refresh already in flight (here or in
+            // another process) finishes and saves before the erase, never after it. If the lock
+            // cannot be had in time the erase still runs: sign-out must not be blockable.
+            let _lock = store.lock().await.ok();
             if let Some(provider) = self.provider(&id) {
                 provider.forget().await;
             }
-            let cleared = self.store_for(&config).erase().await;
-            cleared.map_err(AppError::OAuth)
+            store.erase().await.map_err(AppError::OAuth)
         })
     }
 

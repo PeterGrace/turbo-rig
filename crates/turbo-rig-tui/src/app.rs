@@ -198,7 +198,8 @@ pub struct TuiApp {
     /// Last known state of each MCP server, from runtime events.
     mcp_states: BTreeMap<ServerId, McpState>,
     /// Servers that asked for sign-in or were signed in: they offer sign-out.
-    oauth_servers: BTreeSet<ServerId>,
+    /// Servers configured for OAuth, and whether credentials are stored for each.
+    oauth_servers: BTreeMap<ServerId, bool>,
     pub(crate) focus: Focus,
     pub(crate) tab: Tab,
     pub(crate) inspector_tab: Tab,
@@ -258,7 +259,7 @@ impl TuiApp {
             approvals: VecDeque::new(),
             modals: Vec::new(),
             mcp_states: BTreeMap::new(),
-            oauth_servers: BTreeSet::new(),
+            oauth_servers: BTreeMap::new(),
             focus: Focus::Prompt,
             tab: Tab::Conversation,
             inspector_tab: Tab::Tools,
@@ -516,7 +517,7 @@ impl TuiApp {
             }
             RuntimeEvent::McpStatus { server, status } => {
                 if status.state == McpState::AuthenticationRequired {
-                    self.oauth_servers.insert(server.clone());
+                    self.set_oauth(&server, false);
                 }
                 if self.mcp_states.len() < MAX_MODELS || self.mcp_states.contains_key(&server) {
                     self.mcp_states.insert(server, status.state);
@@ -717,21 +718,28 @@ impl TuiApp {
         }
     }
 
+    fn set_oauth(&mut self, server: &ServerId, signed_in: bool) {
+        if self.oauth_servers.len() < MAX_MODELS || self.oauth_servers.contains_key(server) {
+            self.oauth_servers.insert(server.clone(), signed_in);
+        }
+    }
+
     /// Apply an auth-only event. These never pass through [`TuiApp::update`] or the entries.
     pub fn auth_event(&mut self, event: AuthEvent) {
         match event {
             AuthEvent::SignInReady { server, pending } => {
-                self.oauth_servers.insert(server.clone());
+                self.set_oauth(&server, false);
                 self.modals.retain(|m| !matches!(m, Modal::OAuth(_)));
                 self.modals
                     .push(Modal::OAuth(OAuthDialog::new(server, pending)));
             }
             AuthEvent::SignedIn(server) => {
                 self.modals.retain(|m| !matches!(m, Modal::OAuth(d) if d.server == server));
-                self.oauth_servers.insert(server.clone());
+                self.set_oauth(&server, true);
                 self.note(&format!("Signed in to {}.", sanitize(&server.0)));
             }
             AuthEvent::SignedOut(server) => {
+                self.set_oauth(&server, false);
                 self.note(&format!("Signed out of {}.", sanitize(&server.0)));
             }
             AuthEvent::Failed { server, error } => {
@@ -752,6 +760,7 @@ impl TuiApp {
                     );
                 }
             }
+            AuthEvent::Capability { server, signed_in } => self.set_oauth(&server, signed_in),
             AuthEvent::SessionOnly => self.note(
                 "The OS credential store is unavailable: sign-ins are kept in memory only and are lost when turbo-rig exits.",
             ),
@@ -874,9 +883,19 @@ impl TuiApp {
             }
             3 => {
                 let mut items = Vec::new();
-                for (server, state) in &self.mcp_states {
+                let servers: BTreeSet<&ServerId> = self
+                    .mcp_states
+                    .keys()
+                    .chain(self.oauth_servers.keys())
+                    .collect();
+                for server in servers {
+                    let Some(&signed_in) = self.oauth_servers.get(server) else {
+                        continue;
+                    };
                     let name = sanitize(&server.0).replace('~', "\u{223C}");
-                    if *state == McpState::AuthenticationRequired {
+                    let rejected =
+                        self.mcp_states.get(server) == Some(&McpState::AuthenticationRequired);
+                    if !signed_in || rejected {
                         items.push(entry(
                             &format!("Sign ~in: {name}"),
                             "",
@@ -884,7 +903,7 @@ impl TuiApp {
                             MenuAction::SignIn(server.clone()),
                         ));
                     }
-                    if self.oauth_servers.contains(server) {
+                    if signed_in {
                         items.push(entry(
                             &format!("Sign ~out: {name}"),
                             "",

@@ -214,6 +214,21 @@ impl Runtime {
         };
         let forwarder = tokio::spawn(forward(irx, events));
         let (auth_tx, auth_rx) = mpsc::channel(limits.control_events);
+        if let Some(oauth) = options.oauth.clone() {
+            // The visible session-only notice, whenever the store first fails (including in a
+            // background refresh), not only during a sign-in command.
+            let (tx, stop) = (auth_tx.clone(), stop.clone());
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = oauth.store_fallback() => {
+                        if oauth.take_store_notice() {
+                            send_auth(&tx, crate::auth::AuthEvent::SessionOnly).await;
+                        }
+                    }
+                    () = stop.cancelled() => {}
+                }
+            });
+        }
         let (host, source) = match build_host(&config, &config.snapshot, &hub, &models, &options) {
             Ok(built) => built,
             Err(e) => {
@@ -221,6 +236,10 @@ impl Runtime {
                 return Err(e);
             }
         };
+        if let Some(oauth) = options.oauth.clone() {
+            // The service is configured by now: say which servers can sign in or out.
+            tokio::spawn(announce(oauth, auth_tx.clone()));
+        }
         // Two command lanes: `urgent` is always read; `ordered` (commands that emit lossless
         // events) is admitted only once the actor's earlier events were accepted.
         let (urgent, urgent_rx) = mpsc::channel(limits.control_events);
@@ -311,6 +330,17 @@ fn auth_error(error: &AppError) -> crate::auth::OAuthError {
 }
 
 /// Deliver an auth event, bounded so a consumer that stopped reading cannot stall a lane.
+async fn announce(oauth: crate::auth::OAuthService, auth: mpsc::Sender<crate::auth::AuthEvent>) {
+    for server in oauth.oauth_servers() {
+        let signed_in = oauth.is_signed_in(&server).await.unwrap_or(false);
+        send_auth(
+            &auth,
+            crate::auth::AuthEvent::Capability { server, signed_in },
+        )
+        .await;
+    }
+}
+
 async fn send_auth(tx: &mpsc::Sender<crate::auth::AuthEvent>, event: crate::auth::AuthEvent) {
     let _ = tokio::time::timeout(Duration::from_secs(5), tx.send(event)).await;
 }
@@ -791,6 +821,15 @@ impl Actor {
         });
     }
 
+    /// Tell the auth channel which servers can sign in or out and their stored state.
+    fn announce_oauth(&self) {
+        let Some(oauth) = self.host.oauth.clone() else {
+            return;
+        };
+        let auth = self.auth.clone();
+        tokio::spawn(announce(oauth, auth));
+    }
+
     fn sign_out(&mut self, server: ServerId, seq: u64) {
         use crate::auth::AuthEvent;
         let Some(oauth) = self.oauth_for(&server) else {
@@ -815,6 +854,7 @@ impl Actor {
     /// Disconnect every server, then reconnect the enabled ones a disconnect sent after
     /// `seq` has not overtaken; each server's part runs in its lane.
     fn reload_mcp(&mut self, seq: u64) {
+        self.announce_oauth();
         let enabled = self.host.mcp.enabled();
         for entry in self.host.mcp.servers() {
             let server = entry.id;

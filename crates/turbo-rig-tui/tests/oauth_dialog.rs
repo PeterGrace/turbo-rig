@@ -111,11 +111,82 @@ fn the_mcp_menu_offers_sign_in_for_a_server_that_needs_it() {
     app.handle(alt('c'));
     let shown = screen(&mut app, 120, 30);
     assert!(
-        shown.contains("Sign in: alpha") && shown.contains("Sign out: alpha"),
+        shown.contains("Sign in: alpha") && !shown.contains("Sign out: alpha"),
         "{shown}"
     );
     assert_eq!(
         app.handle(key(KeyCode::Enter)),
         vec![RuntimeCommand::BeginSignIn(alpha)]
+    );
+}
+
+fn menu_text(app: &mut turbo_rig_tui::TuiApp) -> String {
+    app.handle(alt('c'));
+    let shown = screen(app, 120, 30);
+    app.handle(key(KeyCode::Esc));
+    shown
+}
+
+fn connected(app: &mut turbo_rig_tui::TuiApp, state: turbo_rig_core::mcp::McpState) {
+    app.update(RuntimeEvent::McpStatus {
+        server: ServerId("alpha".into()),
+        status: turbo_rig_core::mcp::ServerStatus {
+            state,
+            generation: 1,
+            error: None,
+            tools: 0,
+            rejected_tools: 0,
+        },
+    })
+    .unwrap();
+}
+
+/// Red when capability comes only from a failure event: a restart with saved credentials
+/// connects without one and must still offer Sign out.
+#[test]
+fn startup_with_saved_credentials_offers_sign_out() {
+    use turbo_rig_core::mcp::McpState;
+    let (mut app, _root) = app();
+    screen(&mut app, 120, 30);
+    app.auth_event(AuthEvent::Capability {
+        server: ServerId("alpha".into()),
+        signed_in: true,
+    });
+    connected(&mut app, McpState::Connected);
+    let shown = menu_text(&mut app);
+    assert!(
+        shown.contains("Sign out: alpha") && !shown.contains("Sign in: alpha"),
+        "{shown}"
+    );
+}
+
+/// Red when a disconnected server loses Sign in: sign in, sign out, sign in again, no restart.
+#[test]
+fn sign_in_then_out_then_in_again_without_restarting() {
+    use turbo_rig_core::mcp::McpState;
+    let (mut app, _root) = app();
+    screen(&mut app, 120, 30);
+    let alpha = ServerId("alpha".into());
+    app.auth_event(AuthEvent::Capability {
+        server: alpha.clone(),
+        signed_in: false,
+    });
+    connected(&mut app, McpState::Disconnected);
+    assert!(menu_text(&mut app).contains("Sign in: alpha"));
+
+    app.auth_event(AuthEvent::SignedIn(alpha.clone()));
+    connected(&mut app, McpState::Connected);
+    let shown = menu_text(&mut app);
+    assert!(
+        shown.contains("Sign out: alpha") && !shown.contains("Sign in: alpha"),
+        "{shown}"
+    );
+
+    app.auth_event(AuthEvent::SignedOut(alpha));
+    connected(&mut app, McpState::Disconnected);
+    let shown = menu_text(&mut app);
+    assert!(
+        shown.contains("Sign in: alpha") && !shown.contains("Sign out: alpha"),
+        "{shown}"
     );
 }
