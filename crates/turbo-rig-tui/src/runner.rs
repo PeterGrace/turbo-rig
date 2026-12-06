@@ -99,7 +99,13 @@ async fn pump<P: RuntimePort>(
         }
         let change = TuiApp::is_change(&command);
         if port.send(command).await.is_err() {
-            let _ = notes.try_send(Internal::SendFailed(change));
+            if change {
+                // The only completion signal for a change that never reached the runtime, so
+                // it is never dropped: wait for room (the loop always drains notes).
+                let _ = notes.send(Internal::SendFailed(true)).await;
+            } else {
+                let _ = notes.try_send(Internal::SendFailed(false));
+            }
         }
     }
 }
@@ -350,4 +356,69 @@ fn apply_runtime<P: RuntimePort>(
         fetches.settings(port, notes);
     }
     let _ = app.update(event);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use turbo_rig_core::{Scope, config::SettingsPatch};
+
+    /// A runtime that is gone: every send fails, and says it was tried.
+    #[derive(Clone)]
+    struct Gone(Arc<tokio::sync::Notify>);
+
+    impl RuntimePort for Gone {
+        fn send(&self, _: RuntimeCommand) -> AppFuture<'_, ()> {
+            Box::pin(async {
+                self.0.notify_one();
+                Err(AppError::RuntimeUnavailable)
+            })
+        }
+        fn proposal(&self, _: &CallId) -> AppFuture<'_, Option<ToolProposal>> {
+            Box::pin(async { Err(AppError::RuntimeUnavailable) })
+        }
+        fn shutdown(&self) -> AppFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_undelivered_change_is_reported_even_when_the_notes_queue_is_full() {
+        let (notes_tx, mut notes) = mpsc::channel::<Internal>(1);
+        // The queue is full (a proposal reply nobody has read yet).
+        notes_tx
+            .try_send(Internal::SendFailed(false))
+            .unwrap_or_else(|_| panic!("fill"));
+        let (commands, commands_rx) = mpsc::channel::<Stamped>(4);
+        let tried = Arc::new(tokio::sync::Notify::new());
+        let pump = tokio::spawn(pump(Gone(tried.clone()), commands_rx, notes_tx, None));
+        commands
+            .send((
+                0,
+                RuntimeCommand::SaveSettings {
+                    scope: Scope::Global,
+                    patch: SettingsPatch::default(),
+                    expected_generation: 0,
+                },
+            ))
+            .await
+            .unwrap_or_else(|_| panic!("send"));
+        drop(commands);
+        let bound = Duration::from_secs(10);
+        // On this single-threaded runtime the pump reports the failure in the same poll as the
+        // failed send, so by the time this resumes it has done so against the full queue.
+        tokio::time::timeout(bound, tried.notified()).await.unwrap();
+        let first = tokio::time::timeout(bound, notes.recv()).await.unwrap();
+        assert!(
+            matches!(first, Some(Internal::SendFailed(false))),
+            "the filler"
+        );
+        // Dropped with `try_send`, the pump would end and the channel close (`None`) here.
+        let second = tokio::time::timeout(bound, notes.recv()).await.unwrap();
+        assert!(
+            matches!(second, Some(Internal::SendFailed(true))),
+            "the change's failure must arrive"
+        );
+        tokio::time::timeout(bound, pump).await.unwrap().unwrap();
+    }
 }
