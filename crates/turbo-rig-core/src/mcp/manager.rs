@@ -466,6 +466,10 @@ async fn establish(
         ));
     }
     let cancel = CancellationToken::new();
+    // The task waits for `go` so it cannot finish the connection before its ownership is
+    // recorded; recording it has no await point after the spawn, so cancelling the attempt
+    // cannot strand a spawned task or its registrations.
+    let (go, started) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(run_connection(
         Arc::downgrade(inner),
         spec.clone(),
@@ -475,8 +479,23 @@ async fn establish(
         launched.child,
         cancel.clone(),
         attempt.clone(),
+        started,
     ));
     let count = registered.len();
+    let published = inner.update(&spec.id, |l| {
+        l.connecting = None;
+        l.tools = registered;
+        l.connection = Some(Connection {
+            generation,
+            cancel,
+            task,
+        });
+        l.status = ServerStatus {
+            tools: count,
+            rejected_tools: rejected,
+            ..status(McpState::Connected, generation)
+        };
+    });
     if rejected > 0 {
         inner
             .emit(RuntimeEvent::Error(format!(
@@ -485,22 +504,16 @@ async fn establish(
             )))
             .await;
     }
-    inner
-        .publish(&spec.id, |l| {
-            l.connecting = None;
-            l.tools = registered;
-            l.connection = Some(Connection {
-                generation,
-                cancel,
-                task,
-            });
-            l.status = ServerStatus {
-                tools: count,
-                rejected_tools: rejected,
-                ..status(McpState::Connected, generation)
-            };
-        })
-        .await;
+    if let Some(status) = published {
+        inner
+            .emit(RuntimeEvent::McpStatus {
+                server: spec.id.clone(),
+                status,
+            })
+            .await;
+    }
+    // Dropping `go` (the attempt was cancelled while delivering) releases the task too.
+    let _ = go.send(());
     Ok(())
 }
 
@@ -592,7 +605,9 @@ async fn run_connection(
     mut child: Option<OwnedChild>,
     cancel: CancellationToken,
     stop: CancellationToken,
+    started: tokio::sync::oneshot::Receiver<()>,
 ) {
+    let _ = started.await;
     let mut lost = None;
     loop {
         tokio::select! { biased;

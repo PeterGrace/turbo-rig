@@ -136,3 +136,33 @@ async fn reload_reconnects_enabled_servers() {
     assert_eq!((status.state, status.generation), (McpState::Connected, 2));
     rig.manager.shutdown().await;
 }
+
+/// The server closes while the connection's status delivery is blocked by a full queue:
+/// the closure must not be overwritten by the publication that follows.
+#[tokio::test]
+async fn a_close_during_publication_is_not_overwritten() {
+    let limits = turbo_rig_core::config::LimitsPatch {
+        mcp_request_seconds: Some(5),
+        shutdown_grace_seconds: Some(1),
+        ..Default::default()
+    };
+    // One rejected tool makes the establishment emit an Error event before it can finish.
+    let entry = stdio_entry_with("fake_stdio_lifecycle_server", &["die_after_list"]);
+    let mut rig = Rig::with_capacity(json!({"alpha": entry}), limits, 1);
+    // The Connecting event fills the queue; nothing reads it until the connect returns.
+    rig.connect("alpha").await.unwrap();
+    // Drain every queued event, then require the lost connection to be what remains.
+    while rig.events.try_recv().is_ok() {}
+    let status = rig.until("alpha", |s| s.state == McpState::Failed).await;
+    assert_eq!(status.error.unwrap().kind(), McpErrorKind::ConnectionLost);
+    assert!(
+        rig.names().is_empty(),
+        "tools of a dead connection stay registered"
+    );
+}
+
+/// Server fixture for the test above.
+#[tokio::test]
+async fn fake_stdio_lifecycle_server() {
+    stdio_server_main(&[&["read", "bad.name"]]).await;
+}

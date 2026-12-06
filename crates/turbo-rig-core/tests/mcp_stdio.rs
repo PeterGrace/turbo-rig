@@ -131,3 +131,56 @@ async fn an_endless_stderr_line_stays_bounded() {
     assert!(lines.iter().any(|l| l == "after"), "{}", lines.len());
     assert!(lines.iter().all(|l| l.len() <= 512));
 }
+
+/// The server exits first, leaving a descendant that ignores TERM in its process group.
+#[tokio::test]
+async fn shutdown_kills_a_descendant_that_outlives_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("descendant.pid");
+    let marker = format!("descendant={}", file.display());
+    let rig = Rig::new(
+        json!({"local": stdio_entry("fake_stdio_server", &[&marker])}),
+        fast(),
+    );
+    rig.connect("local").await.unwrap();
+    let pid = read_pid(&file).await;
+    assert!(alive(&pid));
+    rig.manager.shutdown().await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while alive(&pid) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "descendant {pid} survived"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_failed_connect_kills_the_whole_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("group.pid");
+    let script = format!(
+        "trap '' TERM; echo $$ > {f}.tmp; mv {f}.tmp {f}; exec sleep 300",
+        f = file.display()
+    );
+    let limits = turbo_rig_core::config::LimitsPatch {
+        mcp_request_seconds: Some(1),
+        shutdown_grace_seconds: Some(1),
+        ..Default::default()
+    };
+    let rig = Rig::new(
+        json!({"local": {"transport":"stdio","command":"sh","args":["-c", script]}}),
+        limits,
+    );
+    assert!(rig.connect("local").await.is_err());
+    let pid = read_pid(&file).await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while alive(&pid) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{pid} survived a failed connect"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}

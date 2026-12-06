@@ -273,3 +273,61 @@ async fn legacy_sse_is_rejected_by_configuration() {
         "legacy SSE must be an explicit configuration error"
     );
 }
+
+struct Fixed;
+impl CredentialSource for Fixed {
+    fn bearer(
+        &self,
+        _server: &turbo_rig_core::ServerId,
+        _reference: Option<&str>,
+    ) -> Option<secrecy::SecretString> {
+        Some(secrecy::SecretString::from("tok-EXAMPLE-0123456789"))
+    }
+}
+
+#[tokio::test]
+async fn bearer_credential_reaches_the_request_and_nothing_else() {
+    const TOKEN: &str = "tok-EXAMPLE-0123456789";
+    let server = HttpServer::start(Fake::new(&[&["read"]])).await;
+    let mut rig = Rig::with_credentials(
+        json!({"alpha": {"transport":"http","url":server.url,"auth":"bearer","credential":"EXAMPLE_TOKEN"}}),
+        fast(),
+        std::sync::Arc::new(Fixed),
+    );
+    rig.connect("alpha").await.unwrap();
+    rig.call("c1", "mcp__alpha__read", json!({})).await;
+    let seen = server.fake.auth.lock().unwrap().clone();
+    assert!(
+        !seen.is_empty() && seen.iter().all(|h| h == &format!("Bearer {TOKEN}")),
+        "{seen:?}"
+    );
+
+    // Nothing the application exposes carries the token.
+    let mut exposed = format!(
+        "{:?} {:?} {:?}",
+        rig.manager.servers(),
+        rig.manager.tools(),
+        rig.manager.diagnostics(&Rig::id("alpha"))
+    );
+    while let Ok(event) = rig.events.try_recv() {
+        exposed.push_str(&format!("{event:?}"));
+    }
+    assert!(
+        !exposed.contains(TOKEN) && !exposed.contains("EXAMPLE-0123"),
+        "{exposed}"
+    );
+    rig.manager.shutdown().await;
+}
+
+/// A server that rejects the credential yields a fixed message, not the token.
+#[tokio::test]
+async fn a_rejected_bearer_is_reported_without_the_token() {
+    let rig = Rig::with_credentials(
+        json!({"alpha": {"transport":"http","url":"http://127.0.0.1:9/mcp","auth":"bearer","credential":"EXAMPLE_TOKEN"}}),
+        fast(),
+        std::sync::Arc::new(Fixed),
+    );
+    let error = rig.connect("alpha").await.unwrap_err();
+    let shown = format!("{error} {error:?} {:?}", rig.manager.servers());
+    assert!(!shown.contains("tok-EXAMPLE"), "{shown}");
+}

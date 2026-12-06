@@ -18,7 +18,7 @@ use rmcp::{
         StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
     },
 };
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::{io::AsyncBufReadExt, process::Child, sync::Notify, task::JoinHandle};
 
@@ -77,22 +77,70 @@ pub(super) struct OwnedChild {
     stderr_task: Option<JoinHandle<()>>,
 }
 impl OwnedChild {
-    /// Wait up to `grace` for a voluntary exit, then TERM and finally KILL the group.
-    /// Returns whether the child was confirmed reaped.
+    /// Stop the leader and everything in its process group.
+    ///
+    /// Like the shell tool, the leader stays unreaped (its zombie reserves the group ID)
+    /// until the group has been sent TERM and then KILL, whether or not the leader exited by
+    /// itself: a descendant can outlive its parent and ignore TERM. Only then is the leader
+    /// reaped. Returns whether the leader was confirmed reaped.
     pub(super) async fn stop(&mut self, grace: Duration) -> bool {
-        let mut reaped = tokio::time::timeout(grace, self.child.wait()).await.is_ok();
-        if !reaped {
-            self.signal(Signal::TERM);
-            reaped = tokio::time::timeout(grace, self.child.wait()).await.is_ok();
+        // 1. Let the server exit on its own (observed without reaping).
+        self.wait_exited(grace).await;
+        // 2. Always TERM the group, give it one grace, then KILL it.
+        self.signal(Signal::TERM);
+        let deadline = tokio::time::Instant::now() + grace;
+        while self.group_has_live_members() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        if !reaped {
-            self.signal(Signal::KILL);
-            reaped = tokio::time::timeout(grace, self.child.wait()).await.is_ok();
-        }
+        self.signal(Signal::KILL);
+        // 3. Reap the leader last; the group is already dead or killed.
+        let reaped = tokio::time::timeout(grace, self.child.wait()).await.is_ok();
         if let Some(task) = self.stderr_task.take() {
             task.abort();
         }
         reaped
+    }
+    /// Whether any process other than the (possibly zombie) leader is still in the group.
+    /// Unreadable process information counts as alive: cleanup is never assumed.
+    fn group_has_live_members(&self) -> bool {
+        let Some(pid) = self.pid else { return false };
+        let group = pid.as_raw_nonzero().get();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return true;
+        };
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|n| n.parse::<i32>().ok()) else {
+                return false;
+            };
+            if id == group {
+                return false;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                return false;
+            };
+            // `pid (comm) state ppid pgrp ...`; comm may contain spaces and parentheses.
+            let mut fields = stat.rsplit(')').next().unwrap_or("").split_whitespace();
+            let state = fields.next();
+            let _parent = fields.next();
+            let pgrp = fields.next().and_then(|g| g.parse::<i32>().ok());
+            pgrp == Some(group) && state != Some("Z")
+        })
+    }
+    /// Poll (without reaping) until the leader has exited or `limit` elapses.
+    async fn wait_exited(&self, limit: Duration) {
+        let Some(pid) = self.pid else { return };
+        let deadline = tokio::time::Instant::now() + limit;
+        while tokio::time::Instant::now() < deadline {
+            let exited = waitid(
+                WaitId::Pid(pid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+            );
+            if !matches!(exited, Ok(None)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
     /// Signal the group only while the leader is unreaped: its zombie still holds the group
     /// ID, so a recycled PID can never be hit.

@@ -44,6 +44,10 @@ pub struct Fake {
     pub release: Notify,
     pub peers: Mutex<VecDeque<Peer<RoleServer>>>,
     pub list_calls: AtomicUsize,
+    /// `Authorization` header of every HTTP request, as received.
+    pub auth: Mutex<Vec<String>>,
+    /// Stdio fixture: exit the process shortly after answering `tools/list`.
+    pub exit_after_list: std::sync::atomic::AtomicBool,
 }
 
 impl Fake {
@@ -62,6 +66,8 @@ impl Fake {
             release: Notify::new(),
             peers: Mutex::new(VecDeque::new()),
             list_calls: AtomicUsize::new(0),
+            auth: Mutex::new(Vec::new()),
+            exit_after_list: std::sync::atomic::AtomicBool::new(false),
         })
     }
     pub fn set_pages(&self, pages: &[&[&str]]) {
@@ -139,6 +145,12 @@ impl ServerHandler for Handler {
         } else if index + 1 < pages.len() {
             result.next_cursor = Some((index + 1).to_string());
         }
+        if self.0.exit_after_list.load(Ordering::SeqCst) {
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                std::process::exit(0);
+            });
+        }
         Ok(result)
     }
 
@@ -196,7 +208,24 @@ impl HttpServer {
             Arc::new(LocalSessionManager::default()),
             StreamableHttpServerConfig::default().with_cancellation_token(stop.child_token()),
         );
-        let router = axum::Router::new().nest_service("/mcp", service);
+        let seen = fake.clone();
+        let router =
+            axum::Router::new()
+                .nest_service("/mcp", service)
+                .layer(axum::middleware::from_fn(
+                    move |request: axum::extract::Request, next: axum::middleware::Next| {
+                        let seen = seen.clone();
+                        async move {
+                            if let Some(value) = request.headers().get("authorization") {
+                                seen.auth
+                                    .lock()
+                                    .unwrap()
+                                    .push(value.to_str().unwrap_or("").to_owned());
+                            }
+                            next.run(request).await
+                        }
+                    },
+                ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let token = stop.clone();
@@ -221,7 +250,27 @@ pub async fn stdio_server_main(pages: &[&[&str]]) -> bool {
         return false;
     }
     eprintln!("fake server booting token=sk-test-secret-123456");
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(file) = args.iter().find_map(|a| a.strip_prefix("descendant=")) {
+        // A long-lived descendant that ignores TERM and outlives this server.
+        // Deliberately never waited on: it must outlive this server.
+        #[allow(clippy::zombie_processes)]
+        let _descendant = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "trap '' TERM; echo $$ > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"; exec sleep 300",
+                "sh",
+                file,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+    }
     let fake = Fake::new(pages);
+    fake.exit_after_list
+        .store(args.iter().any(|a| a == "die_after_list"), Ordering::SeqCst);
     let service = Handler(fake)
         .serve((tokio::io::stdin(), tokio::io::stdout()))
         .await
@@ -236,6 +285,11 @@ pub fn stdio_entry(test_name: &str, extra: &[&str]) -> Value {
     let mut args = vec!["--exact", test_name, "--nocapture", MARKER];
     args.extend_from_slice(extra);
     json!({"transport":"stdio","command":exe.to_str().unwrap(),"args":args})
+}
+
+/// As [`stdio_entry`], for a differently named fixture test.
+pub fn stdio_entry_with(test_name: &str, extra: &[&str]) -> Value {
+    stdio_entry(test_name, extra)
 }
 
 pub fn http_entry(url: &str) -> Value {
@@ -257,6 +311,27 @@ impl Rig {
         Self::with(servers, limits, None)
     }
     pub fn with(servers: Value, limits: LimitsPatch, project_servers: Option<Value>) -> Self {
+        Self::build(servers, limits, project_servers, 1024, None)
+    }
+    /// A rig whose manager takes bearer tokens from `credentials`.
+    pub fn with_credentials(
+        servers: Value,
+        limits: LimitsPatch,
+        credentials: std::sync::Arc<dyn CredentialSource>,
+    ) -> Self {
+        Self::build(servers, limits, None, 1024, Some(credentials))
+    }
+    /// A rig whose event queue holds `capacity` events, to force backpressure.
+    pub fn with_capacity(servers: Value, limits: LimitsPatch, capacity: usize) -> Self {
+        Self::build(servers, limits, None, capacity, None)
+    }
+    fn build(
+        servers: Value,
+        limits: LimitsPatch,
+        project_servers: Option<Value>,
+        capacity: usize,
+        credentials: Option<std::sync::Arc<dyn CredentialSource>>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
         let global = dir.path().join("global");
@@ -286,7 +361,7 @@ impl Rig {
         let cli = CliOverrides::default();
         let snapshot = ConfigLoader::load(&paths, &env, &cli).unwrap();
         let store = ConfigStore::new(paths.clone(), env, cli, snapshot.clone());
-        let (tx, events) = mpsc::channel(1024);
+        let (tx, events) = mpsc::channel(capacity);
         let broker = ApprovalBroker::new(
             paths.clone(),
             store,
@@ -296,7 +371,10 @@ impl Rig {
         )
         .unwrap();
         let executor = GuardedExecutor::new(broker.clone());
-        let manager = McpManager::new(&snapshot, tx).unwrap();
+        let manager = match credentials {
+            Some(credentials) => McpManager::with_credentials(&snapshot, tx, credentials).unwrap(),
+            None => McpManager::new(&snapshot, tx).unwrap(),
+        };
         manager.bind(executor.clone()).unwrap();
         Self {
             dir,
@@ -411,5 +489,30 @@ pub fn fast() -> LimitsPatch {
         mcp_request_seconds: Some(5),
         shutdown_grace_seconds: Some(1),
         ..Default::default()
+    }
+}
+
+/// Whether a process exists and is not a zombie.
+pub fn alive(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map(|stat| {
+            stat.rsplit(')')
+                .next()
+                .is_some_and(|rest| !rest.trim_start().starts_with('Z'))
+        })
+        .unwrap_or(false)
+}
+
+/// Wait (bounded) until the file holds a PID.
+pub async fn read_pid(path: &std::path::Path) -> String {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && !text.trim().is_empty()
+        {
+            return text.trim().to_owned();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no pid file");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
