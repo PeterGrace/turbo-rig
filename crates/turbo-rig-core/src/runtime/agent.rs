@@ -25,8 +25,9 @@ use super::{
 };
 use crate::{
     AppError, CallId, Limits, RuntimeEvent, ToolStatus, TurnId,
-    approval::{ApprovalBroker, GuardedExecutor, ToolOutcome},
+    approval::{ApprovalBroker, GuardedExecutor, ToolOutcome, ToolProposal},
     config::{ConfigPaths, ConfigSnapshot, ConfigStore},
+    mcp::{GuardedToolRegistration, McpManager},
     tools::{BuiltinTools, OutputChunk},
 };
 
@@ -103,6 +104,8 @@ pub(super) struct Host {
     pub broker: ApprovalBroker,
     pub executor: GuardedExecutor,
     pub builtin: BuiltinTools,
+    /// MCP connections; their tools exist only as registrations in `executor`.
+    pub mcp: McpManager,
     pub project_root: PathBuf,
     pub limits: Limits,
     /// Calls whose incremental output may still be forwarded.
@@ -159,6 +162,8 @@ impl Host {
         let executor = GuardedExecutor::new(broker.clone());
         let limits = snapshot.settings.limits.clone();
         let builtin = BuiltinTools::register(&executor, &paths.project_root, &limits)?;
+        let mcp = McpManager::new(&snapshot, hub.tx.clone())?;
+        mcp.bind(executor.clone())?;
         let (tx, mut rx) = mpsc::channel::<OutputChunk>(limits.control_events);
         builtin.set_output_channel(tx);
         let pump = hub.clone();
@@ -174,6 +179,7 @@ impl Host {
             broker,
             executor,
             builtin,
+            mcp,
             project_root: paths.project_root.clone(),
             limits,
             outputs,
@@ -184,6 +190,12 @@ impl Host {
     pub(super) fn close_output(&self, call: &CallId) {
         self.outputs.close(call);
     }
+}
+
+/// What a model-visible tool body proposes.
+enum Target {
+    Builtin(&'static str),
+    Mcp(GuardedToolRegistration),
 }
 
 /// Per-turn context shared by the guarded tool closures and the turn driver.
@@ -251,20 +263,53 @@ impl ToolCtx {
         path.canonicalize().ok()
     }
 
-    async fn run(&self, name: &'static str, args: Value) -> Result<ToolOutput, ToolExecutionError> {
+    /// Build the exact proposal for an MCP tool: its registered identity, the arguments the
+    /// model gave, the project directory, and a preview naming the server (the actual
+    /// arguments are shown by the approval inspector from the proposal itself).
+    fn mcp_proposal(
+        &self,
+        call: &CallId,
+        registration: &GuardedToolRegistration,
+        args: Value,
+    ) -> Option<ToolProposal> {
+        let limits = &self.host.limits;
+        if serde_json::to_vec(&args).ok()?.len() > limits.evaluator_input_bytes {
+            return None;
+        }
+        Some(ToolProposal {
+            id: call.clone(),
+            identity: registration.identity.clone(),
+            arguments: args,
+            cwd: self.host.project_root.clone(),
+            config_generation: self.host.broker.generation().ok()?,
+            preview: Some(format!(
+                "MCP server {}, tool {} (side effects are decided by the server)",
+                registration.server.0, registration.identity.name
+            )),
+        })
+    }
+
+    async fn run(&self, target: Target, args: Value) -> Result<ToolOutput, ToolExecutionError> {
         let host = &self.host;
+        let name = match &target {
+            Target::Builtin(name) => (*name).to_owned(),
+            Target::Mcp(registration) => registration.model_name.clone(),
+        };
         let Some(call) = self.slot.lock().ok().and_then(|mut s| s.take()) else {
             // The body ran without the driver announcing a call: never reach the gate.
             return Err(ToolExecutionError::refused(
                 "tool call was not announced by the runtime",
             ));
         };
-        let proposal = self.cwd(name, &args).and_then(|cwd| {
-            let generation = host.broker.generation().ok()?;
-            host.builtin
-                .proposal(name, &call.0, args, cwd, generation)
-                .ok()
-        });
+        let proposal = match &target {
+            Target::Builtin(name) => self.cwd(name, &args).and_then(|cwd| {
+                let generation = host.broker.generation().ok()?;
+                host.builtin
+                    .proposal(name, &call.0, args, cwd, generation)
+                    .ok()
+            }),
+            Target::Mcp(registration) => self.mcp_proposal(&call, registration, args),
+        };
         let Some(proposal) = proposal else {
             let content = "invalid tool arguments or proposal capacity exhausted".to_owned();
             self.finish(&call, ToolStatus::Error, content.clone()).await;
@@ -274,7 +319,7 @@ impl ToolCtx {
             .control(RuntimeEvent::ToolProposed {
                 turn: self.turn,
                 call: call.clone(),
-                tool: name.into(),
+                tool: name,
             })
             .await;
         if let Ok(mut dispatched) = self.dispatched.lock() {
@@ -326,7 +371,7 @@ pub(super) fn describe(outcome: &ToolOutcome) -> (ToolStatus, &'static str) {
 
 /// Build an agent whose only tools are the guarded closures for `ctx`.
 pub(super) fn build_agent(model: DynModel<Completion>, ctx: &ToolCtx) -> Agent {
-    let tools = SPECS
+    let mut tools = SPECS
         .iter()
         .filter_map(|spec| {
             let name = ToolName::new(spec.name).ok()?;
@@ -338,11 +383,23 @@ pub(super) fn build_agent(model: DynModel<Completion>, ctx: &ToolCtx) -> Agent {
                 (spec.schema)(),
                 move |args| {
                     let ctx = ctx.clone();
-                    Box::pin(async move { ctx.run(tool_name, args).await })
+                    Box::pin(async move { ctx.run(Target::Builtin(tool_name), args).await })
                 },
             ))
         })
-        .collect();
+        .collect::<Vec<_>>();
+    // MCP tools are listed for this turn; each body can only submit a proposal to the gate.
+    tools.extend(ctx.host.mcp.tools().into_iter().filter_map(|registration| {
+        let name = ToolName::new(registration.model_name.clone()).ok()?;
+        let ctx = ctx.clone();
+        let description = registration.description.clone();
+        let schema = registration.input_schema.clone();
+        Some(DynamicTool::new(name, description, schema, move |args| {
+            let ctx = ctx.clone();
+            let registration = registration.clone();
+            Box::pin(async move { ctx.run(Target::Mcp(registration), args).await })
+        }))
+    }));
     AgentBuilder::new(model)
         .preamble(PREAMBLE)
         .dynamic_tools(tools)

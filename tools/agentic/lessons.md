@@ -46,6 +46,8 @@ Distilled from okf_mcp's workflow incidents and reviews; implementation-specific
 - **Claims must match the final diff.** Recompute scope/file inventories after every final artifact or review fix, not before adding the last file. Update PR descriptions and handoffs from the actual final state.
 - **Cleanup must refuse before destroying.** Verify registered worktree identity, clean status, inactive resources and appropriate branch ancestry before cleanup actions. A cleanup hook must never delete shared caches or conceal dirty work. Test refusals with hooks that would leave a marker if invoked.
 
+- **Record ownership before the task that can end it starts.** A spawned task that finishes or cleans up shared state can run before its spawner stores the handles it will find; record state with no await between spawn and publication (or hold the task on a start barrier), and regress it by forcing the end event while a bounded send blocks. A leader being reaped is not evidence its process group is gone; keep the leader unreaped until the group is signalled.
+
 ## Applying lessons
 
 Inspect sibling paths when fixing a pattern, but keep changes within authorized scope; report adjacent findings rather than silently broadening the task. Preserve the underlying failure mechanism when generalizing a rule. Optional technical examples are in [lessons-technical.md](lessons-technical.md); they are not mandatory dependencies. See [README.md](README.md) for provenance.

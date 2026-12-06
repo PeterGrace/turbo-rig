@@ -191,6 +191,8 @@ pub struct Setup {
     pub events: usize,
     pub files: Vec<(&'static str, &'static str)>,
     pub probe: Option<BackpressureProbe>,
+    /// Contents of the global `mcp.json`, if any.
+    pub mcp: Option<String>,
 }
 
 impl Setup {
@@ -208,6 +210,7 @@ impl Setup {
             events: 256,
             files: vec![("target.txt", "broken\n")],
             probe: None,
+            mcp: None,
         }
     }
 }
@@ -232,6 +235,9 @@ impl Harness {
         std::fs::create_dir_all(&global).unwrap();
         for (name, content) in &setup.files {
             std::fs::write(project.join(name), content).unwrap();
+        }
+        if let Some(mcp) = &setup.mcp {
+            std::fs::write(global.join("mcp.json"), mcp).unwrap();
         }
         let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
         let env = EnvOverrides {
@@ -260,6 +266,7 @@ impl Harness {
             RuntimeOptions {
                 approval_deadline: Duration::from_secs(30),
                 on_backpressure: setup.probe,
+                ..RuntimeOptions::default()
             },
         )
         .unwrap();

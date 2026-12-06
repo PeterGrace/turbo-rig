@@ -12,6 +12,8 @@ Apply only when the project uses the relevant mechanism. These examples generali
 - A concurrency test must not assume a database wakes lock waiters FIFO. Assert all valid serial outcomes unless the fixture explicitly orders them.
 - A local buffer in front of a bounded channel escapes both its bound and its order: work keeps being admitted and other producers that send directly overtake it. Admit new work only after the buffer drains, keep cancellation on a separate always-read path, and release dependent producers only once their preceding marker is accepted. Regress repeated commands against a stalled consumer and force the overtaking interleaving (a paused clock makes "every task ran until blocked" deterministic).
 - Record that an operation started only after it is admitted. State set before a rejecting check makes settlement treat a call that never ran as possibly run. Assert the terminal status of the rejected call, not only that the excess work did not happen.
+- A status event built from a snapshot and sent after an await can follow a newer one and contradict the authoritative state. Send state events one at a time per subject, reading the state only when the send may proceed. Regress with a full queue and a state change during the blocked send, asserting the last delivered event.
+- Spawning side-effecting work from an ordered actor drops the order: a task accepted earlier can run after a later one. Queue per-subject work behind its predecessor, let a later cancel-type command cancel queued work, and drop work from commands a later cancel overtook on another lane (sequence floor). Force the overtaking interleaving in the regression.
 
 ## Network and web behavior
 

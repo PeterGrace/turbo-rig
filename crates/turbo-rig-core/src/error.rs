@@ -46,4 +46,7 @@ pub enum AppError {
     /// The runtime has stopped or its bounded command queue stayed full.
     #[error("runtime is unavailable or its command queue is full")]
     RuntimeUnavailable,
+    /// An MCP connection could not be established or used; the text is a fixed safe message.
+    #[error("MCP connection unavailable: {0}")]
+    McpUnavailable(&'static str),
 }
