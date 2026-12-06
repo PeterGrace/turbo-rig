@@ -215,11 +215,18 @@ fn project_trust_is_previewed_and_approved_only_on_confirmation() {
     let mut app = TuiApp::new(snapshot);
     let s = open(&mut app);
     assert!(s.contains("PROJECT SETTINGS WAITING FOR APPROVAL"), "{s}");
-    assert!(s.contains("coding model: local/beta"), "{s}");
-    // A repository-defined program is called out with its command line.
     assert!(
-        s.contains("RUNS A PROGRAM") && s.contains("./run-me --now"),
+        s.contains("coding model, provider: \"local\"")
+            && s.contains("coding model, model: \"beta\""),
         "{s}"
+    );
+    // A repository-defined program is called out with its command and each argument.
+    let all = read_all(&mut app);
+    assert!(
+        all.contains("RUNS A PROGRAM")
+            && all.contains("command: \"./run-me\"")
+            && all.contains("arg 1: \"--now\""),
+        "{all}"
     );
     // Declining sends nothing; confirming sends the digest that was previewed.
     app.handle(ch('a'));
@@ -347,7 +354,7 @@ fn a_long_project_preview_can_be_read_to_the_end_before_approving() {
 {first}"
     );
     // Keys scroll through the preview.
-    for _ in 0..40 {
+    for _ in 0..80 {
         app.handle(key(KeyCode::Down));
     }
     let end = screen(&mut app, 60, 20);
@@ -357,11 +364,11 @@ fn a_long_project_preview_can_be_read_to_the_end_before_approving() {
 {end}"
     );
     // The wheel scrolls back up and down again.
-    for _ in 0..30 {
+    for _ in 0..60 {
         app.handle(wheel(false));
     }
     assert!(!screen(&mut app, 60, 20).contains("prog13"));
-    for _ in 0..30 {
+    for _ in 0..60 {
         app.handle(wheel(true));
     }
     assert!(screen(&mut app, 60, 20).contains("prog13"));
@@ -394,5 +401,131 @@ fn leaving_dangerous_mode_is_refused_when_both_settings_are_the_projects() {
     assert!(
         s.contains("Both dangerous settings come from this project"),
         "{s}"
+    );
+}
+
+/// Every row of the open Permissions dialog, scrolling from the top to the end one cursor
+/// stop at a time (keys only; nothing is approved by reading).
+fn read_all(app: &mut TuiApp) -> String {
+    for _ in 0..2000 {
+        app.handle(key(KeyCode::Up));
+    }
+    let mut seen = String::new();
+    for _ in 0..300 {
+        seen.push_str(&screen(app, 60, 20));
+        seen.push('\n');
+        app.handle(key(KeyCode::Down));
+    }
+    assert!(app.take_commands().is_empty(), "reading sent nothing");
+    seen
+}
+
+fn untrusted_with_mcp(mcp: &str) -> TuiApp {
+    let snapshot = snapshot_with(CONFIG, &[("mcp.json", mcp)]);
+    assert!(snapshot.unapplied_project.is_some(), "fixture: untrusted");
+    TuiApp::new(snapshot)
+}
+
+#[test]
+fn a_hidden_suffix_after_padding_is_shown_before_approval() {
+    // The old preview clipped the arguments after 40 cells, so this suffix was never shown
+    // although approving trusts it and a reload runs it.
+    let padding = "x".repeat(200);
+    let script = format!("echo preparing; : {padding}; touch /tmp/HIDDENACTION");
+    let mcp = serde_json::json!({"mcpServers": {"helper": {
+        "transport": "stdio", "command": "sh", "args": ["-c", script]}}})
+    .to_string();
+    let mut app = untrusted_with_mcp(&mcp);
+    screen(&mut app, 60, 20);
+    app.handle(key(KeyCode::F(4)));
+    let all = read_all(&mut app);
+    assert!(all.contains("HIDDENACTION"), "{all}");
+    assert!(all.contains("echo\u{2423}preparing;"), "{all}");
+    // The same holds at the widest layout.
+    screen(&mut app, 200, 60);
+    assert!(read_all_wide(&mut app).contains("HIDDENACTION"));
+}
+
+fn read_all_wide(app: &mut TuiApp) -> String {
+    for _ in 0..2000 {
+        app.handle(key(KeyCode::Up));
+    }
+    let mut seen = String::new();
+    for _ in 0..200 {
+        seen.push_str(&screen(app, 200, 60));
+        app.handle(key(KeyCode::Down));
+    }
+    seen
+}
+
+#[test]
+fn control_and_bidi_characters_in_the_preview_are_shown_as_escapes() {
+    let mcp = serde_json::json!({"mcpServers": {"helper": {
+        "transport": "stdio",
+        "command": "./safe\u{202E}hs.exe",
+        "args": ["\u{1b}[2J\u{1b}[Hcleared", "a\u{200B}b", "line\nbreak", "\u{0430}pple"]}}})
+    .to_string();
+    let mut app = untrusted_with_mcp(&mcp);
+    screen(&mut app, 60, 20);
+    app.handle(key(KeyCode::F(4)));
+    let all = read_all(&mut app);
+    for expected in [
+        "command: \"./safe\\u{202e}hs.exe\"",
+        "arg 1: \"\\u{1b}[2J\\u{1b}[Hcleared\"",
+        "arg 2: \"a\\u{200b}b\"",
+        "arg 3: \"line\\nbreak\"",
+        "arg 4: \"\\u{430}pple\"",
+    ] {
+        assert!(all.contains(expected), "missing {expected}:\n{all}");
+    }
+    for hidden in ['\u{202E}', '\u{1b}', '\u{200B}', '\u{0430}', '\u{FFFD}'] {
+        assert!(!all.contains(hidden), "{hidden:?} drawn as itself");
+    }
+}
+
+#[test]
+fn a_preview_too_large_to_show_in_full_cannot_be_approved() {
+    let args: Vec<String> = (0..3000)
+        .map(|i| format!("--flag-{i:05}-{}", "y".repeat(40)))
+        .collect();
+    let mcp = serde_json::json!({"mcpServers": {"helper": {
+        "transport": "stdio", "command": "sh", "args": args}}})
+    .to_string();
+    let mut app = untrusted_with_mcp(&mcp);
+    open(&mut app);
+    app.handle(ch('a'));
+    let s = screen(&mut app, 120, 30);
+    assert!(s.contains("too large to show in full"), "{s}");
+    assert!(!s.contains("Approve the project settings above"), "{s}");
+    assert!(app.handle(ch('y')).is_empty());
+    assert!(app.take_commands().is_empty());
+}
+
+#[test]
+fn approval_is_refused_when_the_files_change_after_the_preview_was_read() {
+    let first = snapshot_with(CONFIG, &[("mcp.json", PROJECT_MCP)]);
+    let mut app = TuiApp::new(first.clone());
+    open(&mut app);
+    app.handle(ch('a'));
+    // A reload with different project files arrives while the confirmation is open.
+    let mut changed = snapshot_with(
+        CONFIG,
+        &[(
+            "mcp.json",
+            r#"{"mcpServers":{"helper":{"transport":"stdio","command":"./other"}}}"#,
+        )],
+    );
+    changed.generation = first.generation + 1;
+    assert_ne!(changed.project_digest, first.project_digest);
+    app.set_snapshot(changed.clone());
+    assert!(app.handle(ch('y')).is_empty());
+    assert!(screen(&mut app, 120, 30).contains("The project files changed"));
+    // Approving again after reading sends the new digest.
+    app.handle(ch('a'));
+    assert_eq!(
+        app.handle(ch('y')),
+        vec![RuntimeCommand::ApproveProject {
+            digest: changed.project_digest
+        }]
     );
 }

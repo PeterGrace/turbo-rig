@@ -17,7 +17,7 @@ use turbo_rig_core::{
 use crate::{
     app::Target,
     render::{LineKind, draw_lines},
-    text::{clip, sanitize, truncate_bytes, width, wrap},
+    text::{clip, reveal, reveal_json, truncate_bytes, width, wrap},
 };
 
 /// Buttons, in focus order.
@@ -31,14 +31,16 @@ pub const BUTTONS: [&str; 5] = [
 /// Focus slots: five buttons, then the Project and Global scope choices.
 pub const FOCUS_COUNT: usize = 7;
 const DENY: usize = 1;
-const MAX_ARGS_BYTES: usize = 16 * 1024;
+/// Arguments beyond this are not shown, and the call can then only be denied.
+pub const MAX_ARGS_BYTES: usize = 128 * 1024;
 /// Upper bound on retained preview text (a proposed diff).
 pub const MAX_PREVIEW_BYTES: usize = 32 * 1024;
 
 /// A line of proposal detail.
 pub type Detail = (String, LineKind);
 
-/// What the human is shown about one call; every string is already sanitized.
+/// What the human is shown about one call; every string is already made safe to draw, with
+/// hidden and reordering characters shown as escapes ([`reveal`]).
 #[derive(Clone, Debug)]
 pub struct ProposalView {
     /// `kind/source-id`.
@@ -53,20 +55,42 @@ pub struct ProposalView {
     pub details: Vec<Detail>,
     /// Sanitized preview text, kept for the Changes tab.
     pub preview: Option<String>,
+    /// False when the arguments were too large to show in full: only Deny is offered.
+    pub complete: bool,
 }
 
 impl ProposalView {
     /// Build the view of a proposal. Nothing here is persisted.
     #[must_use]
     pub fn new(proposal: &ToolProposal, project_root: &Path) -> Self {
-        let args = serde_json::to_string_pretty(&proposal.arguments).unwrap_or_default();
-        let args_cut = args.len() > MAX_ARGS_BYTES;
-        let args = sanitize(truncate_bytes(&args, MAX_ARGS_BYTES));
-        let mut details = vec![("Arguments:".to_string(), LineKind::Heading)];
-        details.extend(args.lines().map(|l| (l.to_string(), LineKind::Normal)));
-        if args_cut {
+        let source = reveal(&format!(
+            "{}/{}",
+            match proposal.identity.source_kind {
+                turbo_rig_core::approval::SourceKind::Builtin => "builtin",
+                turbo_rig_core::approval::SourceKind::Mcp => "mcp",
+            },
+            proposal.identity.source_id
+        ));
+        let tool = reveal(&proposal.identity.name);
+        let cwd = reveal(&proposal.cwd.to_string_lossy());
+        // What is approved is shown whole: identity first, then every argument.
+        let mut details = vec![
+            (format!("Source: {source}"), LineKind::Normal),
+            (format!("Tool: {tool}"), LineKind::Normal),
+            (format!("Cwd: {cwd}"), LineKind::Normal),
+        ];
+        let args =
+            reveal_json(&serde_json::to_string_pretty(&proposal.arguments).unwrap_or_default());
+        let complete = args.len() <= MAX_ARGS_BYTES;
+        details.push(("Arguments:".to_string(), LineKind::Heading));
+        if complete {
+            details.extend(args.lines().map(|l| (l.to_string(), LineKind::Normal)));
+        } else {
             details.push((
-                "[arguments truncated: the rest was NOT shown]".to_string(),
+                format!(
+                    "[arguments are {} bytes, too large to show in full: this call can only be denied]",
+                    args.len()
+                ),
                 LineKind::Heading,
             ));
         }
@@ -77,31 +101,26 @@ impl ProposalView {
         let preview = proposal
             .preview
             .as_deref()
-            .map(|p| sanitize(truncate_bytes(p, MAX_PREVIEW_BYTES)));
+            .map(|p| reveal(truncate_bytes(p, MAX_PREVIEW_BYTES)));
         if let Some(preview) = &preview {
             details.push(("Preview:".to_string(), LineKind::Heading));
             details.extend(preview.lines().map(|l| (l.to_string(), diff_kind(l))));
             if preview_cut {
                 details.push((
-                    "[preview truncated: the rest was NOT shown]".to_string(),
+                    "[preview truncated: the rest was NOT shown; the arguments above are complete]"
+                        .to_string(),
                     LineKind::Heading,
                 ));
             }
         }
         Self {
-            source: sanitize(&format!(
-                "{}/{}",
-                match proposal.identity.source_kind {
-                    turbo_rig_core::approval::SourceKind::Builtin => "builtin",
-                    turbo_rig_core::approval::SourceKind::Mcp => "mcp",
-                },
-                proposal.identity.source_id
-            )),
-            tool: sanitize(&proposal.identity.name),
-            cwd: sanitize(&proposal.cwd.to_string_lossy()),
+            source,
+            tool,
+            cwd,
             outside: !proposal.cwd.starts_with(project_root),
             details,
             preview,
+            complete,
         }
     }
 }
@@ -167,8 +186,13 @@ impl Pending {
         }
     }
 
-    /// Activate a focus slot (Enter, Space, or a click).
+    /// Activate a focus slot (Enter, Space, or a click). Every allowing action is refused
+    /// when the arguments could not be shown in full.
     pub fn activate(&mut self, slot: usize) -> Outcome {
+        let shown_in_full = self.view.as_ref().is_some_and(|v| v.complete);
+        if matches!(slot, 0 | 2 | 3 | 4) && !shown_in_full {
+            return Outcome::None;
+        }
         match slot {
             0 => Outcome::Resolve(ApprovalAction::AllowOnce),
             1 => Outcome::Resolve(ApprovalAction::Deny),
@@ -348,21 +372,14 @@ pub fn render(
         );
         return;
     };
-    let header = [
-        format!("Source: {}   Tool: {}", view.source, view.tool),
-        format!("Call: {}   Cwd: {}", pending.call.0, view.cwd),
-    ];
-    for line in &header {
-        for row in wrap(line, w).into_iter().take(2) {
-            text(
-                Rect::new(x, y, inner.width.saturating_sub(2), 1),
-                buf,
-                &row,
-                theme.dialog,
-            );
-            y += 1;
-        }
-    }
+    // Source, tool and cwd lead the scrolling details, so none of them is ever cut.
+    text(
+        Rect::new(x, y, inner.width.saturating_sub(2), 1),
+        buf,
+        &clip(&format!("Call: {}", reveal(&pending.call.0)), w),
+        theme.dialog,
+    );
+    y += 1;
     if view.outside {
         text(
             Rect::new(x, y, inner.width.saturating_sub(2), 1),
@@ -452,7 +469,9 @@ pub fn render(
         hits.register(r, Target::ApprovalSlot(slot));
         cx += cw + 2;
     }
-    let status = if pending.submitted {
+    let status = if !view.complete {
+        "Arguments too large: Deny only.".to_string()
+    } else if pending.submitted {
         "Sent; waiting for the decision...".to_string()
     } else if max_scroll > 0 {
         "Up/Down scrolls. Esc cancels the turn.".to_string()
