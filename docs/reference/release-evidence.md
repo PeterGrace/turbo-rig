@@ -18,7 +18,7 @@ older run.
 
 ## Measured head and commands
 
-Measured head: `22a19e930339465a9c53df975357dbcfdfb26ff1` (branch `feat-issue-16-release-acceptance`,
+Measured head: `e259a80074106a5b02c41f1b2b56834b36b0963b` (branch `feat-issue-16-release-acceptance`,
 based on the first-release milestone branch at `b9381b2`). The commit that adds this file changes
 documentation only; the full gate was run again on it and its result is in the pull request.
 
@@ -41,9 +41,9 @@ tools/agentic/gate.sh gate     # just gate = fmt, lint, test, doc, deny, build-r
 Test counts (from the gate log): 70 test binaries and doc-test runs, **557 passed, 0 failed, 0
 ignored**: 542 in a narrow run on the unchanged base plus the 15 this task added (table below). Wall time for the whole gate: 152 s on a warm build
 cache (about 33 s of test execution; the rest is compilation, rustdoc, deny and the release build).
-The gate was run on this head (35 s, exit 0, same counts: the review round extended one test and added none). The checks above ran with no retries, no failures and no flaky test. An earlier
+The gate was run on this head (about 35 s, exit 0, same counts: the review round extended one test and added none). The checks above ran with no retries, no failures and no flaky test. An earlier
 gate run on the tree before this head failed the lint step (duplicate `dead_code` allows on shared
-test-support modules); that was fixed and was not a flake. A later `fmt` check failed once on unformatted new test code and was fixed by `cargo fmt`; also not a flake. In CI one PTY test (`a_hang_up_after_a_remote_write_never_repeats_it_on_resume`) once timed out because its first F3 key arrived before the interface read input; it never failed locally in ten runs, and the test now repeats the key until the dialog is drawn.
+test-support modules); that was fixed and was not a flake. A later `fmt` check failed once on unformatted new test code and was fixed by `cargo fmt`; also not a flake. In CI one PTY test (`a_hang_up_after_a_remote_write_never_repeats_it_on_resume`) failed twice while waiting for the MCP manager: its blocking wait starved the fake MCP server that shares the test runtime, and the old needle also matched `disconnected`. It passed in every local run (the local runner connects in time). The test now waits asynchronously for a real `connected` state. Once, on this head, the known flake #31 (`successful_shell_cleans_owned_descendant`) failed in the local gate; the immediate rerun of the unchanged code passed (557 passed), and the occurrence was added to #31.
 
 | New test file | Tests | Time |
 | --- | --- | --- |
