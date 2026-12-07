@@ -164,9 +164,11 @@ Observed:
 - Any non-Linux platform.
 - Any other hosted MCP service or model provider.
 
-Not run at all, because they need a person or a platform not available to this task: a real
-terminal emulator beyond a pseudo-terminal, and the Secret Service, Keychain and Credential Manager
-stores.
+Not separately verified in the live run: terminal-emulator behaviour (the owner used a real
+terminal, but nothing about it was checked or reported) and the Secret Service, Keychain and
+Credential Manager stores (a store may have been used, but persistence and reuse were not
+checked; see the list above). The automated acceptance task for issue 16 ran none of these: it
+used only a pseudo-terminal and an in-memory credential store.
 
 ## How the new suites run the real system
 
