@@ -65,6 +65,12 @@ pub fn mouse(event: MouseEvent) -> Event {
 #[derive(Clone)]
 pub struct SharedBackend(pub Arc<Mutex<TestBackend>>);
 
+impl turbo_rig_tui::BackendOutput for SharedBackend {
+    fn write_raw(&mut self, _: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Backend for SharedBackend {
     type Error = std::convert::Infallible;
     fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>

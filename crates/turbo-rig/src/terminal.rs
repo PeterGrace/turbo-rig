@@ -19,7 +19,9 @@ use futures::Stream;
 use ratatui::{Terminal, backend::Backend, backend::CrosstermBackend};
 use tokio::sync::mpsc::Receiver;
 use turbo_rig_core::{AppError, RuntimeEvent, config::ConfigSnapshot, runtime::RuntimeHandle};
-use turbo_rig_tui::{RuntimePort, TuiApp, run_loop};
+use turbo_rig_tui::{BackendOutput, RuntimePort, TuiApp, run_loop};
+
+use crate::clipboard::NativeClipboard;
 
 /// Enters and leaves the interactive terminal mode. Leaving must be safe to call after a
 /// partial or failed enter.
@@ -121,7 +123,7 @@ pub async fn run_session<D, B, S, P>(
 ) -> Result<(), AppError>
 where
     D: TerminalDriver,
-    B: Backend,
+    B: Backend + BackendOutput,
     S: Stream<Item = io::Result<Event>> + Unpin,
     P: RuntimePort,
 {
@@ -162,7 +164,7 @@ pub async fn run_tui(
         CrosstermDriver,
         terminal,
         EventStream::new(),
-        TuiApp::new(snapshot),
+        TuiApp::new(snapshot).with_clipboard(Box::new(NativeClipboard::default())),
         handle,
         events,
     )

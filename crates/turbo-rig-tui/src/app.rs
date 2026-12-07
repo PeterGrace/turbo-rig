@@ -23,6 +23,7 @@ use turbo_rig_core::{
 };
 
 use crate::{
+    clipboard::{self, Clipboard, NoClipboard},
     dialogs::{
         Act, Env,
         approval::{Confirm, ConfirmOutcome, Outcome, Pending, ProposalView},
@@ -253,10 +254,26 @@ pub struct TuiApp {
     pub(crate) hits: HitMap<Target>,
     pub(crate) size: Rect,
     commands: Vec<RuntimeCommand>,
+    clipboard: Box<dyn Clipboard>,
+    /// Terminal escapes for the loop to write through the backend, in order.
+    terminal_output: Vec<u8>,
     quit: bool,
 }
 
 impl TuiApp {
+    /// Use this system clipboard for copy actions (the default has none).
+    #[must_use]
+    pub fn with_clipboard(mut self, clipboard: Box<dyn Clipboard>) -> Self {
+        self.clipboard = clipboard;
+        self
+    }
+
+    /// Escape sequences the interface wants written to the terminal, such as OSC 52. The loop
+    /// writes them through the backend; nothing here writes to a terminal.
+    pub fn take_terminal_output(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.terminal_output)
+    }
+
     /// A frontend for the loaded settings. Starts with a 80x24 assumption until the first
     /// resize or render.
     #[must_use]
@@ -322,6 +339,8 @@ impl TuiApp {
             hits: HitMap::new(size),
             size,
             commands: Vec::new(),
+            clipboard: Box::new(NoClipboard),
+            terminal_output: Vec::new(),
             quit: false,
         };
         app.note("turbo-rig ready. Type a request and press Enter; F1 shows the keys.");
@@ -914,6 +933,15 @@ impl TuiApp {
             oauth::Outcome::Cancel => {
                 self.modals.pop();
                 self.commands.push(RuntimeCommand::CancelSignIn(flow));
+            }
+            oauth::Outcome::Copy(address) => {
+                let native = self.clipboard.set_text(&address).is_ok();
+                let osc = clipboard::osc52(&address);
+                let sent = osc.is_some();
+                self.terminal_output.extend(osc.unwrap_or_default());
+                if let Some(Modal::OAuth(dialog)) = self.modals.last_mut() {
+                    dialog.copied(native, sent);
+                }
             }
         }
     }
