@@ -190,3 +190,44 @@ fn animation_off_keeps_text_and_seconds_but_no_glyph() {
     let line = status(&mut app);
     assert!(line.contains("| Waiting for model… 0s |"), "{line}");
 }
+
+#[test]
+fn a_sub_millisecond_phase_start_wakes_exactly_when_the_seconds_change() {
+    let config = format!("{CONFIG}\n[ui]\nanimation = false\n");
+    let (snap, _) = snapshot(&config);
+    let mut app = TuiApp::new(snap);
+    app.set_now(Duration::from_micros(100_500));
+    start_turn(&mut app);
+    // One second after the phase began, not one second after its start rounded down.
+    let wake = app.next_wakeup().unwrap();
+    assert_eq!(wake, Duration::from_micros(1_100_500));
+    assert!(!app.set_now(wake - Duration::from_micros(1)), "still 0s");
+    assert!(app.set_now(wake), "1s");
+    assert_eq!(app.next_wakeup(), Some(Duration::from_micros(2_100_500)));
+}
+
+#[test]
+fn at_80_columns_a_long_model_name_cannot_hide_the_phase_or_seconds() {
+    let config = r#"
+approval_mode = "ask"
+[providers.anthropic-gateway]
+backend = "ollama"
+endpoint = "http://localhost:11434"
+models = ["claude-sonnet-4-5-with-a-very-long-configured-name"]
+[selected_model]
+provider = "anthropic-gateway"
+model = "claude-sonnet-4-5-with-a-very-long-configured-name"
+"#;
+    let (snap, _) = snapshot(config);
+    let mut app = TuiApp::new(snap);
+    start_turn(&mut app);
+    app.set_now(Duration::from_secs(45));
+    let text = screen(&mut app, 80, 24);
+    let row = text.lines().find(|l| l.contains("Waiting")).expect("row");
+    assert!(row.contains("Waiting for model… 45s"), "{row}");
+    assert!(row.contains('…') && row.starts_with(" anthropic"), "{row}");
+    // Idle with the same long name still fits the row without a panic or overflow.
+    finish(&mut app, TurnOutcome::Completed);
+    let text = screen(&mut app, 80, 24);
+    assert!(text.lines().any(|l| l.contains("| idle")), "{text}");
+}

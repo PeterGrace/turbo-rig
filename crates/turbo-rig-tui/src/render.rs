@@ -576,15 +576,19 @@ impl TuiApp {
         );
         self.sync_activity();
         let activity = self.activity_text();
-        let line = format!(
-            " {model} | {} | MCP: n/a | turn {} | {activity} | tokens: n/a",
-            self.project_name, self.last_turn
+        let line = status_line(
+            &format!(
+                " {model} | {} | MCP: n/a | turn {}",
+                self.project_name, self.last_turn
+            ),
+            &activity,
+            usize::from(layout.status.width),
         );
         fill(layout.status, frame.buffer_mut(), " ", theme.menu);
         text(
             layout.status,
             frame.buffer_mut(),
-            &crate::text::sanitize(&clip(&line, usize::from(layout.status.width))),
+            &crate::text::sanitize(&line),
             theme.menu,
         );
         frame.render_widget(
@@ -797,4 +801,22 @@ fn wrap_entry(kind: &EntryKind, text: &str, w: usize) -> Vec<String> {
         rows.push(format!("{}{row}", if i == 0 { prefix } else { indent }));
     }
     rows
+}
+
+/// The status row: `lead | activity | tokens: n/a`. When it does not fit, the tokens field goes
+/// first, then the lead is cut, so the activity (phase and elapsed time) stays visible.
+fn status_line(lead: &str, activity: &str, max: usize) -> String {
+    let tail = format!(" | {activity}");
+    let full = format!("{lead}{tail} | tokens: n/a");
+    if crate::text::width(&full) <= max {
+        return full;
+    }
+    let room = max.saturating_sub(crate::text::width(&tail));
+    if crate::text::width(lead) <= room {
+        return format!("{lead}{tail}");
+    }
+    if room == 0 {
+        return clip(activity, max);
+    }
+    format!("{}{tail}", clip(lead, room))
 }

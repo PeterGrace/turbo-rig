@@ -88,15 +88,15 @@ impl TuiApp {
     #[must_use]
     pub fn next_wakeup(&self) -> Option<Duration> {
         self.activity.phase.as_ref()?;
-        let now = self.activity.now.as_millis();
-        let since = self.activity.since.as_millis();
-        let mut next = since + ((now - since) / 1000 + 1) * 1000;
+        let (now, since) = (self.activity.now, self.activity.since);
+        // Whole seconds of the phase, at full precision: `since` may fall between milliseconds.
+        let elapsed = now.saturating_sub(since);
+        let mut next = since + Duration::from_secs(elapsed.as_secs() + 1);
         if self.animated() {
-            next = next.min((now / FRAME_MS + 1) * FRAME_MS);
+            let step = u64::try_from(now.as_millis() / FRAME_MS + 1).unwrap_or(u64::MAX);
+            next = next.min(Duration::from_millis(step.saturating_mul(250)));
         }
-        Some(Duration::from_millis(
-            u64::try_from(next).unwrap_or(u64::MAX),
-        ))
+        Some(next)
     }
 
     /// The status-bar activity: `idle`, or glyph, phase and elapsed time.

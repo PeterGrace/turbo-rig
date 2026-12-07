@@ -41,7 +41,7 @@ The activity field says what the running turn waits on and for how long in that 
 | Tool running | `o Running shell… 12s` (the tool's model-visible name) |
 | No turn | `idle` |
 
-Seconds restart at each phase change and show as `2m05s` from one minute. `(+N queued)` follows when submissions wait behind the turn. The glyph and text vanish at `TurnFinished` (completed, failed or cancelled), so after Esc the row reads `idle` once the runtime reports the cancel.
+When the row is too narrow, the `tokens` field is dropped first and then the model and project text is cut with `…`, so the phase and seconds stay visible. Seconds restart at each phase change and show as `2m05s` from one minute. `(+N queued)` follows when submissions wait behind the turn. The glyph and text vanish at `TurnFinished` (completed, failed or cancelled), so after Esc the row reads `idle` once the runtime reports the cancel.
 
 The phase is derived from existing runtime events, so there is no activity event to drop or block on. Under event backpressure the row lags the runtime, never leads it. Time is a monotonic offset the loop feeds to `TuiApp::set_now`; `TuiApp::next_wakeup` says when the text next changes (the next glyph step or whole second). `run_loop` sleeps until then, so an idle interface has no timer and no frame tick, and a running one redraws only when the status text changed (the terminal then writes only the changed cells). Set `[ui] animation = false` to stop the glyph; the phase text and seconds remain, updating once a second. See [configuration](configuration.md).
 
