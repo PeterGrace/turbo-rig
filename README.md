@@ -5,8 +5,9 @@ the project, runs commands and calls MCP tools, and every action goes through an
 control. The interface is a retro windowed text UI drawn with `ratatui`.
 
 Status: first release candidate. Everything below is covered by automated tests that use fake
-model, MCP and OAuth services. **No live compatibility has been verified** with any hosted model
-provider, any hosted MCP service (including Telekin) or any operating-system credential store; see
+model, MCP and OAuth services. Sign-in and tool use with Telekin, through a self-hosted
+OpenAI-compatible gateway, were exercised once by hand on Linux; other services, providers,
+platforms and the operating-system credential store are not verified. See
 [the release evidence](docs/reference/release-evidence.md) for exactly what was and was not run.
 
 ## What it does

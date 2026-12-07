@@ -84,8 +84,9 @@ In `mcp.json` next to `config.toml`:
 A server that needs OAuth is signed in to by pasted address: see
 [sign in to an MCP server](mcp-oauth.md). Its saved sign-in lives in the operating-system
 credential store; if there is none, the sign-in stays in memory for that run and the interface says
-so. There is never a plaintext fallback. Whether any particular hosted MCP service works has not
-been verified.
+so. There is never a plaintext fallback. Sign-in and tool use with Telekin were exercised once by
+hand on Linux (see [release evidence](../reference/release-evidence.md)); other services are not
+verified.
 
 ## Auto approval and dangerous mode
 
