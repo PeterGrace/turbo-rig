@@ -45,6 +45,25 @@ When the row is too narrow, the `tokens` field is dropped first and then the mod
 
 The phase is derived from existing runtime events, so there is no activity event to drop or block on. Under event backpressure the row lags the runtime, never leads it. Time is a monotonic offset the loop feeds to `TuiApp::set_now`; `TuiApp::next_wakeup` says when the text next changes (the next glyph step or whole second). `run_loop` sleeps until then, so an idle interface has no timer and no frame tick, and a running one redraws only when the status text changed (the terminal then writes only the changed cells). Set `[ui] animation = false` to stop the glyph; the phase text and seconds remain, updating once a second. See [configuration](configuration.md).
 
+## Inspector and Tool details
+
+The inspector has two tabs, Changes (proposed and applied diffs) and Tool details. Each tool call is one row: `<marker> <glyph> <tool> <call id> - <status>`.
+
+| Part | Meaning |
+| --- | --- |
+| `▸` / `▾` | Collapsed / selected and expanded (approval decision and output shown below it) |
+| `✓` | ok |
+| `✗` | error, denied or timed out |
+| `?` | UNCERTAIN: may have run |
+| `-` | cancelled or not run |
+| `…` / `.` | running / waiting |
+
+Status never depends on colour alone: the glyph and the status word are always drawn. While calls exist and none is selected, a dim line reads `Click a call or use ↑/↓ to see its details`. The first call is selected on arrival and later calls keep that selection (a new call is selected only if eviction cleared it), so the hint shows only after the selection has been cleared; the `▸` markers are what show the other rows can be opened.
+
+Keyboard: Tab / Shift+Tab focus the inspector (or click it, or a row), Left/Right switch Changes and Tool details, Up/Down select a call, PageUp/PageDown/Home/End scroll. Clicking a row selects it.
+
+Text colours are chosen against the background they are drawn on (editor, panel or dialog), not a fixed pairing: the first colour of each kind's preference list with a WCAG contrast ratio of at least 4.5:1 (relative luminance from the RGB values) is used, else the highest-contrast one. On the default theme's cyan panel and grey dialogs the status colours therefore fall back to blue, or black (bold for errors); the glyph and word carry the meaning.
+
 ## Keys
 
 | Key | Action |
