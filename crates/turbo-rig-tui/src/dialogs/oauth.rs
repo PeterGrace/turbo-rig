@@ -198,64 +198,83 @@ pub fn render(
     let width = 86.min(screen.width);
     let w = usize::from(width.saturating_sub(6));
     let url = dialog.url.expose();
-    let mut rows: Vec<(String, bool)> = vec![(
-        format!(
+    // The controls, status, paste count, progress and error are laid out first and always
+    // shown; the address gets the rows that remain and is elided visibly when it does not fit.
+    let budget = usize::from(screen.height.saturating_sub(4));
+    let head = wrap(
+        &format!(
             "Sign in to {}. Open this address in a browser:",
             sanitize(&dialog.server.0)
         ),
-        false,
-    )];
-    rows.extend(wrap(&sanitize(url), w).into_iter().map(|r| (r, false)));
-    rows.push((String::new(), false));
-    rows.push((
-        "c Copy address, v Show it plain for selecting (when nothing is pasted yet).".to_owned(),
-        false,
-    ));
-    match dialog.copy {
-        Some(CopyStatus::Copied) => rows.push(("Copied to clipboard.".to_owned(), false)),
-        Some(CopyStatus::Sent) => rows.push((
-            "Sent to the terminal clipboard (OSC 52); if nothing was copied, your terminal may not support it. Press v to select it by hand.".to_owned(),
-            false,
-        )),
-        Some(CopyStatus::Failed) => rows.push((
-            "Could not copy the address. Press v to select it by hand.".to_owned(),
-            true,
-        )),
-        None => {}
-    }
-    rows.push((String::new(), false));
-    rows.push((
-        format!(
-            "After you approve, the browser is sent to {} and will probably show a connection error. Copy that page's full address and paste it here.",
-            dialog.origin
-        ),
-        false,
-    ));
-    rows.push((String::new(), false));
-    rows.push((
-        if dialog.submitting {
-            "Signing in...".to_owned()
-        } else {
-            format!(
-                "Pasted: {} characters (hidden). Enter submits, Ctrl-U clears, Esc cancels.",
-                dialog.pasted_len()
-            )
-        },
-        false,
-    ));
-    if let Some(error) = &dialog.error {
-        rows.push((format!("Problem: {error}"), true));
-    }
-    let lines: Vec<(String, bool)> = rows
-        .into_iter()
-        .flat_map(|(r, bad)| {
-            if r.is_empty() {
-                vec![(r, bad)]
-            } else {
-                wrap(&r, w).into_iter().map(|l| (l, bad)).collect()
+        w,
+    );
+    let address = wrap(&sanitize(url), w);
+    let tail = |spacious: bool| -> Vec<(String, bool)> {
+        let gap = |rows: &mut Vec<(String, bool)>| {
+            if spacious {
+                rows.push((String::new(), false));
             }
-        })
-        .collect();
+        };
+        let mut rows = vec![(String::new(), false)];
+        rows.push(("c Copy address   v Select by hand".to_owned(), false));
+        match dialog.copy {
+            Some(CopyStatus::Copied) => rows.push(("Copied to clipboard.".to_owned(), false)),
+            Some(CopyStatus::Sent) => rows.push((
+                "Sent to the terminal clipboard (OSC 52); if nothing was copied, your terminal may not support it. Press v to select it by hand.".to_owned(),
+                false,
+            )),
+            Some(CopyStatus::Failed) => rows.push((
+                "Could not copy the address. Press v to select it by hand.".to_owned(),
+                true,
+            )),
+            None => {}
+        }
+        gap(&mut rows);
+        rows.push((
+            format!(
+                "After you approve, the browser is sent to {} and will probably show a connection error. Copy that page's full address and paste it here.",
+                dialog.origin
+            ),
+            false,
+        ));
+        gap(&mut rows);
+        rows.push((
+            if dialog.submitting {
+                "Signing in...".to_owned()
+            } else {
+                format!(
+                    "Pasted: {} characters (hidden). Enter submits, Ctrl-U clears, Esc cancels.",
+                    dialog.pasted_len()
+                )
+            },
+            false,
+        ));
+        if let Some(error) = &dialog.error {
+            rows.push((format!("Problem: {error}"), true));
+        }
+        rows.into_iter()
+            .flat_map(|(r, bad)| {
+                if r.is_empty() {
+                    vec![(r, bad)]
+                } else {
+                    wrap(&r, w).into_iter().map(|l| (l, bad)).collect()
+                }
+            })
+            .collect()
+    };
+    let mut tail_rows = tail(true);
+    if head.len() + tail_rows.len() + 3 > budget {
+        tail_rows = tail(false);
+    }
+    let room = budget.saturating_sub(head.len() + tail_rows.len());
+    let mut lines: Vec<(String, bool)> = head.into_iter().map(|l| (l, false)).collect();
+    if address.len() <= room {
+        lines.extend(address.into_iter().map(|l| (l, false)));
+    } else if room > 0 {
+        lines.extend(address.into_iter().take(room - 1).map(|l| (l, false)));
+        lines.push(("... (v shows all, c copies it)".to_owned(), false));
+    }
+    lines.extend(tail_rows);
     let height = u16::try_from(lines.len() + 4)
         .unwrap_or(screen.height)
         .min(screen.height);

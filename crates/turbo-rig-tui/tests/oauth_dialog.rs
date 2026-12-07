@@ -411,3 +411,84 @@ fn an_address_taller_than_the_screen_is_fully_reachable_by_scrolling() {
     assert!(app.handle(key(KeyCode::Esc)).is_empty());
     assert!(screen(&mut app, 60, 20).contains("Sign in"));
 }
+
+fn long_dialog(len: usize, refuse: bool) -> (turbo_rig_tui::TuiApp, String) {
+    let tail = "x".repeat(len);
+    let url = format!("https://issuer.example.com/authorize?state={tail}ENDMARK7Q");
+    let (app, _root) = app();
+    let clipboard = FakeClipboard {
+        refuse,
+        ..Default::default()
+    };
+    let mut app = app.with_clipboard(Box::new(clipboard));
+    screen(&mut app, 60, 20);
+    app.auth_event(AuthEvent::SignInReady {
+        server: ServerId("alpha".into()),
+        pending: PendingSignIn {
+            id: FlowId("f1".into()),
+            authorization_url: SensitiveUrl::new(&url),
+            expires_at: std::time::SystemTime::now(),
+            redirect_origin_summary: "http://127.0.0.1:47683".into(),
+        },
+    });
+    (app, url)
+}
+
+/// Every control, status and error row stays visible however long the address is; the address
+/// is elided visibly, never silently.
+#[test]
+fn a_long_address_never_pushes_the_controls_off_a_60x20_dialog() {
+    for len in [260, 2000] {
+        // Idle.
+        let (mut app, url) = long_dialog(len, true);
+        let shown = screen(&mut app, 60, 20);
+        for want in [
+            "Sign in to alpha",
+            "c Copy address",
+            "Pasted: 0",
+            "Esc cancels",
+        ] {
+            assert!(shown.contains(want), "{len} idle: {want} missing:\n{shown}");
+        }
+        let complete = shown.replace(['\n', ' ', '║'], "").contains("ENDMARK7Q");
+        assert!(
+            complete || shown.contains("(v shows all, c copies it)"),
+            "{len}: cut without a marker:\n{shown}"
+        );
+        if len == 2000 {
+            assert!(!complete, "{shown}");
+        }
+
+        // After a copy that only reached the terminal.
+        app.handle(key(KeyCode::Char('c')));
+        let shown = screen(&mut app, 60, 20);
+        for want in ["Sent to the terminal", "OSC 52", "Pasted: 0", "Esc cancels"] {
+            assert!(shown.contains(want), "{len} sent: {want} missing:\n{shown}");
+        }
+
+        // A pending submit, then a rejection.
+        app.handle(Event::Paste(CALLBACK.into()));
+        assert_eq!(app.handle(key(KeyCode::Enter)).len(), 1);
+        let shown = screen(&mut app, 60, 20);
+        assert!(shown.contains("Signing in..."), "{len} submit:\n{shown}");
+        app.auth_event(AuthEvent::Failed {
+            server: ServerId("alpha".into()),
+            error: OAuthError::new(
+                OAuthErrorKind::StateMismatch,
+                "the redirect URL belongs to a different sign-in",
+            ),
+        });
+        let shown = screen(&mut app, 60, 20);
+        for want in ["Problem:", "different", "Pasted: 0", "Esc cancels"] {
+            assert!(
+                shown.contains(want),
+                "{len} error: {want} missing:\n{shown}"
+            );
+        }
+        // The full address is still one key away.
+        app.handle(key(KeyCode::Char('v')));
+        let shown = screen(&mut app, 60, 20);
+        assert!(shown.contains("Address:"), "{shown}");
+        assert!(url.len() > 200);
+    }
+}
