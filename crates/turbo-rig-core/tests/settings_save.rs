@@ -25,6 +25,7 @@ fn save_rejects_external_changes_and_preserves_them() {
     let patch = SettingsPatch {
         ui: Some(UiSettings {
             theme: Some("ours".into()),
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -220,6 +221,7 @@ fn save_keeps_a_private_recoverable_previous_version() {
     let patch = SettingsPatch {
         ui: Some(UiSettings {
             theme: Some("replacement".into()),
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -267,6 +269,7 @@ fn trusted_project_save_requires_explicit_reapproval() {
             SettingsPatch {
                 ui: Some(UiSettings {
                     theme: Some("new".into()),
+                    ..Default::default()
                 }),
                 ..Default::default()
             },
@@ -360,6 +363,7 @@ fn trusted_empty_project_can_create_first_settings_and_prompt() {
             SettingsPatch {
                 ui: Some(UiSettings {
                     theme: Some("first".into()),
+                    ..Default::default()
                 }),
                 ..Default::default()
             },
@@ -443,6 +447,7 @@ fn two_cooperating_stores_cannot_silently_overwrite_one_another() {
                     SettingsPatch {
                         ui: Some(UiSettings {
                             theme: Some(format!("theme-{i}")),
+                            ..Default::default()
                         }),
                         ..Default::default()
                     },
@@ -471,6 +476,7 @@ fn successful_save_increments_generation_and_rejects_stale_generation() {
     let patch = SettingsPatch {
         ui: Some(UiSettings {
             theme: Some("retro".into()),
+            ..Default::default()
         }),
         ..Default::default()
     };

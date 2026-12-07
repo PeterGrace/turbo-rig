@@ -2,6 +2,7 @@
 //! own. [`TuiApp`] consumes runtime events and terminal input and emits runtime commands;
 //! [`run_loop`] wires it to a terminal and a running runtime.
 
+mod activity;
 mod app;
 mod clipboard;
 pub mod dialogs;

@@ -594,3 +594,74 @@ async fn the_copy_key_writes_osc52_through_the_backend_writer() {
     .await;
     task.abort();
 }
+
+fn screen_text(term: &Terminal<TestBackend>) -> String {
+    let buffer = term.backend().buffer();
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Run the loop on a paused clock: a turn starts, three seconds pass, then optionally the turn
+/// finishes and ten more pass. Returns the final screen.
+async fn status_after(finish: bool) -> String {
+    let (app, _) = app();
+    let port = FakePort::default();
+    let (_input_tx, input_rx) = input();
+    let (events_tx, events_rx) = mpsc::channel(8);
+    let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    let task = tokio::spawn(async move {
+        let result = run_loop(&mut term, input_rx, app, port, events_rx).await;
+        (result, term)
+    });
+    events_tx
+        .send(RuntimeEvent::TurnStarted(TurnId(1)))
+        .await
+        .unwrap();
+    // Let the loop take the event (and arm its timer) before the clock moves.
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    if finish {
+        events_tx
+            .send(RuntimeEvent::TurnFinished {
+                turn: TurnId(1),
+                outcome: turbo_rig_core::TurnOutcome::Completed,
+            })
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(10)).await;
+    }
+    // Ending the event stream ends the loop, which draws its final state.
+    drop(events_tx);
+    let (result, term) = task.await.unwrap();
+    result.unwrap();
+    screen_text(&term)
+}
+
+/// The loop's own timer advances the elapsed seconds with no events and no input, on a paused
+/// clock (nothing sleeps).
+#[tokio::test(start_paused = true)]
+async fn the_loop_ticks_the_status_while_a_turn_runs() {
+    let text = status_after(false).await;
+    assert!(text.contains("Waiting for model… 3s"), "{text}");
+}
+
+/// After the turn ends the row is idle, and the clock moving on does not bring text back.
+#[tokio::test(start_paused = true)]
+async fn the_status_is_idle_after_the_turn_ends_even_as_time_passes() {
+    let text = status_after(true).await;
+    assert!(text.contains("| idle |"), "{text}");
+    assert!(!text.contains("Waiting for model"), "{text}");
+}

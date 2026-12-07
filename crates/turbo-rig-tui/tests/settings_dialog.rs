@@ -148,7 +148,8 @@ fn only_changed_rows_are_sent() {
         patch,
         SettingsPatch {
             ui: Some(turbo_rig_core::config::UiSettings {
-                theme: Some("dark".into())
+                theme: Some("dark".into()),
+                ..Default::default()
             }),
             ..SettingsPatch::default()
         }
