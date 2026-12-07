@@ -120,7 +120,8 @@ async fn complete_coding_mcp_oauth_resume_workflow() {
         |e| matches!(e, RuntimeEvent::ModelSelected(m) if m.model == CODER),
     )
     .await;
-    h.close_dialog("Models").await;
+    // Enter closes the picker itself; its title may already be gone, so do not wait for it.
+    h.dialog_closed("Models").await;
     assert_eq!(
         ollama.tag_requests(),
         1,
