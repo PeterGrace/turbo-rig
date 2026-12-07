@@ -374,14 +374,21 @@ impl Harness {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
-    /// Close the dialog titled `title` with Esc and wait until it is gone.
-    pub async fn close_dialog(&self, title: &str) {
-        self.screen_has(title).await;
-        self.press(KeyCode::Esc).await;
+    /// Wait until the dialog titled `title` is not on screen. For a dialog that closes itself
+    /// on the key just sent (the model picker on Enter): never wait for its title first, since
+    /// the redraw that removes it can come before the screen is sampled.
+    pub async fn dialog_closed(&self, title: &str) {
         self.until(&format!("dialog {title:?} to close"), |h| {
             !h.screen().contains(&format!(" {title} ═"))
         })
         .await;
+    }
+    /// Close the dialog titled `title` with Esc and wait until it is gone. Only for a dialog
+    /// that stays open until Esc; see [`Self::dialog_closed`] for one that closes itself.
+    pub async fn close_dialog(&self, title: &str) {
+        self.screen_has(title).await;
+        self.press(KeyCode::Esc).await;
+        self.dialog_closed(title).await;
     }
     pub async fn screen_has(&self, text: &str) {
         self.until(&format!("screen text {text:?}"), |h| {
