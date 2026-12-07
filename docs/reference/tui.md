@@ -27,6 +27,25 @@ Opened by an auth-only event (`TuiApp::auth_event`, fed from `RuntimeHandle::tak
 
 At least 100 columns: conversation (3/5) and inspector (2/5) side by side. Narrower: one pane with a tab row (`Alt+1` Conversation, `Alt+2` Changes, `Alt+3` Tools). Below 60x20 only a resize prompt is shown. Below the panes: prompt, status row (model, scope, MCP, turn, state, tokens) and a key-hint row with `[Ask]` or `[ALL]`. Dangerous mode adds a banner.
 
+## Inspector and Tool details
+
+The inspector has two tabs, Changes (proposed and applied diffs) and Tool details. Each tool call is one row: `<marker> <glyph> <tool> <call id> - <status>`.
+
+| Part | Meaning |
+| --- | --- |
+| `▸` / `▾` | Collapsed / selected and expanded (approval decision and output shown below it) |
+| `✓` | ok |
+| `✗` | error, denied or timed out |
+| `?` | UNCERTAIN: may have run |
+| `-` | cancelled or not run |
+| `…` / `.` | running / waiting |
+
+Status never depends on colour alone: the glyph and the status word are always drawn. While calls exist and none is selected, a dim line reads `Click a call or use ↑/↓ to see its details`.
+
+Keyboard: Tab / Shift+Tab focus the inspector (or click it, or a row), Left/Right switch Changes and Tool details, Up/Down select a call, PageUp/PageDown/Home/End scroll. Clicking a row selects it.
+
+Text colours are chosen against the background they are drawn on (editor, panel or dialog), not a fixed pairing: the first colour of each kind's preference list with a WCAG contrast ratio of at least 4.5:1 (relative luminance from the RGB values) is used, else the highest-contrast one. On the default theme's cyan panel and grey dialogs the status colours therefore fall back to blue or bold black; the glyph and word carry the meaning.
+
 ## Keys
 
 | Key | Action |

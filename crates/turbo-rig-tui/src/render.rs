@@ -4,11 +4,12 @@
 use ratatui::{
     Frame,
     layout::{Position, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
 };
 use ratatui_turbovision::{
     MenuBar, MenuItem, PopupMenu, StatusBar, Surface, Theme, Window, centered, ega, fill, text,
 };
+use turbo_rig_core::ToolStatus;
 
 use crate::{
     app::{EntryKind, Focus, MENUS, Modal, Tab, Target, TuiApp},
@@ -46,24 +47,91 @@ pub enum LineKind {
     Selected,
 }
 
-/// Style for a line kind drawn over `base`.
+/// Minimum WCAG 2.x contrast ratio (relative luminance, sRGB) of drawn text over its
+/// background. Ratio = (L1 + 0.05) / (L2 + 0.05), L1 the lighter, from the cells' RGB values.
+pub(crate) const MIN_CONTRAST: f64 = 4.5;
+
+/// A light red that clears [`MIN_CONTRAST`] on the editor's blue, which EGA `BRIGHT_RED` misses.
+const LIGHT_RED: Color = Color::Rgb(255, 128, 128);
+
+/// WCAG relative luminance of an RGB colour; `None` for indexed or reset colours.
+fn luminance(color: Color) -> Option<f64> {
+    let Color::Rgb(r, g, b) = color else {
+        return None;
+    };
+    let lin = |c: u8| {
+        let c = f64::from(c) / 255.0;
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    Some(0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b))
+}
+
+/// WCAG contrast ratio between two RGB colours, or `None` if either is not RGB.
+pub(crate) fn contrast(a: Color, b: Color) -> Option<f64> {
+    let (la, lb) = (luminance(a)?, luminance(b)?);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    Some((hi + 0.05) / (lo + 0.05))
+}
+
+/// First of `candidates` that reaches [`MIN_CONTRAST`] over `bg`, else the best of them.
+/// A background that is not RGB cannot be measured, so the first (preferred) one is used.
+fn readable(bg: Option<Color>, candidates: &[Color]) -> Color {
+    let Some(bg) = bg else { return candidates[0] };
+    let mut best = (candidates[0], 0.0_f64);
+    for &c in candidates {
+        let Some(ratio) = contrast(c, bg) else {
+            return candidates[0];
+        };
+        if ratio >= MIN_CONTRAST {
+            return c;
+        }
+        if ratio > best.1 {
+            best = (c, ratio);
+        }
+    }
+    best.0
+}
+
+/// Style for a line kind drawn over `base`. The colour is chosen by contrast against the
+/// background actually drawn on (`base.bg`), so it is readable on every surface.
 #[must_use]
 pub fn style_for(kind: LineKind, theme: &Theme, base: Style) -> Style {
-    let light = base.bg == theme.editor.bg;
-    let pick = |dark: ratatui::style::Color, bright: ratatui::style::Color| {
-        base.fg(if light { bright } else { dark })
+    use ega::{
+        BLACK, BLUE, BRIGHT_CYAN, BRIGHT_GREEN, BRIGHT_MAGENTA, DARK_GRAY, GRAY, GREEN, MAGENTA,
+        RED, WHITE,
     };
+    let pick = |candidates: &[Color]| base.fg(readable(base.bg, candidates));
     match kind {
         LineKind::Normal | LineKind::Assistant => base,
         LineKind::Heading => base.add_modifier(Modifier::BOLD),
-        LineKind::Add => pick(ega::GREEN, ega::BRIGHT_GREEN),
-        LineKind::Del | LineKind::Error => pick(ega::RED, ega::BRIGHT_RED),
-        LineKind::Hunk => pick(ega::BLUE, ega::BRIGHT_CYAN),
-        LineKind::Dim => pick(ega::DARK_GRAY, ega::GRAY),
-        LineKind::User => base.fg(ega::WHITE).add_modifier(Modifier::BOLD),
-        LineKind::Note => pick(ega::BLUE, ega::BRIGHT_CYAN),
-        LineKind::Tool => pick(ega::MAGENTA, ega::BRIGHT_MAGENTA),
+        LineKind::Add => pick(&[GREEN, BRIGHT_GREEN, BLUE, BLACK, WHITE]),
+        LineKind::Del => pick(&[RED, LIGHT_RED, BLACK, WHITE]),
+        LineKind::Error => pick(&[RED, LIGHT_RED, BLACK, WHITE]).add_modifier(Modifier::BOLD),
+        LineKind::Hunk | LineKind::Note => pick(&[BLUE, BRIGHT_CYAN, BLACK, WHITE]),
+        LineKind::Dim => pick(&[DARK_GRAY, GRAY, BLUE, BLACK, WHITE]),
+        LineKind::User => base.fg(WHITE).add_modifier(Modifier::BOLD),
+        LineKind::Tool => pick(&[MAGENTA, BRIGHT_MAGENTA, BLUE, BLACK, WHITE]),
         LineKind::Selected => theme.selection,
+    }
+}
+
+/// Shown above the Tools tab's rows while none is selected.
+const TOOLS_HINT: &str = "Click a call or use \u{2191}/\u{2193} to see its details";
+
+/// One-cell status mark for a tool row, so status reads without colour. The word that
+/// follows the call id says the same in full.
+fn status_glyph(status: Option<ToolStatus>, started: bool) -> char {
+    match status {
+        Some(ToolStatus::Success) => '\u{2713}',
+        Some(ToolStatus::Error | ToolStatus::Denied | ToolStatus::TimedOut) => '\u{2717}',
+        Some(ToolStatus::Uncertain) => '?',
+        Some(_) => '-',
+        None if started => '\u{2026}',
+        None => '.',
     }
 }
 
@@ -457,14 +525,18 @@ impl TuiApp {
                 ));
             }
         } else {
+            if !self.tools.is_empty() && self.selected_tool.is_none() {
+                lines.push((clip(TOOLS_HINT, w), LineKind::Dim));
+            }
             for (i, tool) in self.tools.iter().enumerate() {
                 let selected = self.selected_tool == Some(i);
                 header_rows.push(lines.len());
                 let (summary, kind) = self.tool_summary(&tool.call);
-                let marker = if selected { "> " } else { "  " };
+                let marker = if selected { '\u{25be}' } else { '\u{25b8}' };
+                let glyph = status_glyph(tool.status, tool.started);
                 lines.push((
                     clip(
-                        &format!("{marker}{}", summary.trim_start_matches("[tool] ")),
+                        &format!("{marker} {glyph} {}", summary.trim_start_matches("[tool] ")),
                         w,
                     ),
                     if selected { LineKind::Selected } else { kind },
@@ -808,4 +880,128 @@ fn wrap_entry(kind: &EntryKind, text: &str, w: usize) -> Vec<String> {
         rows.push(format!("{}{row}", if i == 0 { prefix } else { indent }));
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every theme turbo-rig ships (only the widget crate's default for now).
+    fn shipped_themes() -> Vec<(&'static str, Theme)> {
+        vec![("default", Theme::default())]
+    }
+
+    const KINDS: [LineKind; 7] = [
+        LineKind::Add,
+        LineKind::Del,
+        LineKind::Error,
+        LineKind::Hunk,
+        LineKind::Dim,
+        LineKind::Note,
+        LineKind::Tool,
+    ];
+
+    /// Measure: WCAG relative-luminance contrast >= 4.5:1, from the RGB values, of each
+    /// status kind's foreground over every background `draw_lines` is called with.
+    #[test]
+    fn status_colours_meet_wcag_contrast_on_every_surface() {
+        let mut failures = Vec::new();
+        for (name, theme) in shipped_themes() {
+            for (surface, base) in [
+                ("editor", theme.editor),
+                ("panel", theme.panel),
+                ("dialog", theme.dialog),
+            ] {
+                let bg = base.bg.unwrap();
+                let mut check = |label: String, fg: Color| {
+                    let ratio = contrast(fg, bg).unwrap();
+                    if ratio < MIN_CONTRAST {
+                        failures.push(format!("{name}/{surface}/{label}: {ratio:.2}"));
+                    }
+                };
+                check("Normal".into(), base.fg.unwrap());
+                for kind in KINDS {
+                    check(
+                        format!("{kind:?}"),
+                        style_for(kind, &theme, base).fg.unwrap(),
+                    );
+                }
+            }
+            check_user(&theme, &mut failures);
+        }
+        assert!(failures.is_empty(), "below 4.5:1: {failures:#?}");
+    }
+
+    fn check_user(theme: &Theme, failures: &mut Vec<String>) {
+        let base = theme.editor;
+        let ratio = contrast(
+            style_for(LineKind::User, theme, base).fg.unwrap(),
+            base.bg.unwrap(),
+        )
+        .unwrap();
+        if ratio < MIN_CONTRAST {
+            failures.push(format!("editor/User: {ratio:.2}"));
+        }
+    }
+
+    #[test]
+    fn contrast_matches_known_wcag_values() {
+        let c = contrast(ega::BLACK, ega::WHITE).unwrap();
+        assert!((c - 21.0).abs() < 1e-9, "{c}");
+        assert!((contrast(ega::WHITE, ega::WHITE).unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    fn draw(app: &mut TuiApp) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        (0..40)
+            .map(|y| {
+                (0..140)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The hint needs calls with no selection. The first call is selected on arrival and a
+    /// later one takes over after eviction, so this state is set directly.
+    #[test]
+    fn hint_shows_only_while_calls_exist_and_none_is_selected() {
+        use turbo_rig_core::{
+            CallId, RuntimeEvent, TurnId,
+            config::{CliOverrides, ConfigLoader, ConfigPaths, EnvOverrides},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (project, global) = (dir.path().join("p"), dir.path().join("g"));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&global).unwrap();
+        let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
+        let snap =
+            ConfigLoader::load(&paths, &EnvOverrides::default(), &CliOverrides::default()).unwrap();
+        let mut app = TuiApp::new(snap);
+        assert!(!draw(&mut app).contains(TOOLS_HINT), "no calls, no hint");
+        app.update(RuntimeEvent::TurnStarted(TurnId(1))).unwrap();
+        for c in ["t1-c1", "t1-c2"] {
+            app.update(RuntimeEvent::ToolProposed {
+                turn: TurnId(1),
+                call: CallId(c.into()),
+                tool: "read_file".into(),
+            })
+            .unwrap();
+        }
+        let s = draw(&mut app);
+        assert!(!s.contains(TOOLS_HINT), "selected, so no hint:\n{s}");
+        assert!(s.contains('\u{25be}'), "{s}");
+        app.selected_tool = None;
+        let s = draw(&mut app);
+        assert!(s.contains(TOOLS_HINT), "{s}");
+        assert!(!s.contains('\u{25be}') && s.contains('\u{25b8}'), "{s}");
+        app.selected_tool = Some(1);
+        let s = draw(&mut app);
+        assert!(!s.contains(TOOLS_HINT), "{s}");
+        assert!(s.contains("\u{25be} . read_file t1-c2"), "{s}");
+    }
 }
