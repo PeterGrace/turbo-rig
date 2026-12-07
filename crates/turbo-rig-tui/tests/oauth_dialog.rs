@@ -284,7 +284,7 @@ fn the_copy_key_is_typed_text_once_something_is_pasted_and_never_copies_the_past
 }
 
 #[test]
-fn the_plain_view_shows_the_address_alone_and_any_key_returns() {
+fn the_plain_view_shows_the_address_alone_and_esc_returns() {
     let clipboard = FakeClipboard::default();
     let mut app = with_clipboard(&clipboard);
     app.handle(key(KeyCode::Char('v')));
@@ -330,6 +330,84 @@ fn a_long_address_in_the_plain_view_wraps_only_at_the_screen_edge() {
     });
     app.handle(key(KeyCode::Char('v')));
     let shown = screen(&mut app, 60, 30);
-    let joined: String = shown.lines().skip(2).take(4).map(str::trim_end).collect();
+    let joined: String = shown
+        .lines()
+        .skip_while(|l| !l.starts_with("Address:"))
+        .skip(1)
+        .take(4)
+        .map(str::trim_end)
+        .collect();
     assert_eq!(joined, long, "{shown}");
+}
+
+#[test]
+fn an_address_taller_than_the_screen_is_fully_reachable_by_scrolling() {
+    // 60x20 holds well under 1,000 address characters at once; this needs many screens.
+    let long: String = (0..2000)
+        .map(|i| char::from(b'a' + u8::try_from(i % 26).unwrap()))
+        .collect();
+    let long = format!("https://issuer.example.com/authorize?state={long}ENDMARK7Q");
+    let (app, _root) = app();
+    let mut app = app;
+    screen(&mut app, 60, 20);
+    app.auth_event(AuthEvent::SignInReady {
+        server: ServerId("alpha".into()),
+        pending: PendingSignIn {
+            id: FlowId("f1".into()),
+            authorization_url: SensitiveUrl::new(&long),
+            expires_at: std::time::SystemTime::now(),
+            redirect_origin_summary: "http://127.0.0.1:47683".into(),
+        },
+    });
+    app.handle(key(KeyCode::Char('v')));
+    let first = screen(&mut app, 60, 20);
+    assert!(
+        first.contains("lines 1-") && first.contains("scroll for the rest"),
+        "{first}"
+    );
+    assert!(
+        !first.contains(&long[long.len() - 20..]),
+        "the tail is off screen at first"
+    );
+
+    // Collect the address rows page by page; the union is the whole address, in order.
+    let rows = |shown: &str| -> Vec<String> {
+        shown
+            .lines()
+            .skip_while(|l| !l.starts_with("Address:"))
+            .skip(1)
+            .map(|l| l.trim_end().to_owned())
+            .filter(|l| !l.is_empty())
+            .collect()
+    };
+    let mut got = String::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..40 {
+        let shown = screen(&mut app, 60, 20);
+        let status = shown
+            .lines()
+            .find(|l| l.starts_with("Address:"))
+            .unwrap()
+            .to_owned();
+        if seen.insert(status) {
+            // Each new page: take only rows not shown by the previous page via full-address check below.
+            got = format!("{got}\n{}", rows(&shown).join(""));
+        }
+        app.handle(key(KeyCode::PageDown));
+    }
+    let end = screen(&mut app, 60, 20);
+    assert!(
+        rows(&end).join("").ends_with("ENDMARK7Q") && end.contains("that is the end"),
+        "the end is reachable: {end}"
+    );
+    // Every 60-character slice of the address appears on some page.
+    for chunk in long.as_bytes().chunks(60) {
+        let chunk = std::str::from_utf8(chunk).unwrap();
+        assert!(got.contains(chunk), "missing {chunk}");
+    }
+    // Other keys do not leave the view; Esc does, without cancelling.
+    app.handle(key(KeyCode::Char('x')));
+    assert!(screen(&mut app, 60, 20).contains("Address:"));
+    assert!(app.handle(key(KeyCode::Esc)).is_empty());
+    assert!(screen(&mut app, 60, 20).contains("Sign in"));
 }

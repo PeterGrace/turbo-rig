@@ -2,6 +2,8 @@
 //! to, pasted back. The paste buffer is separate from the prompt editor, is never drawn, and is
 //! cleared on submit and on cancel, so the callback cannot enter prompt history.
 
+use std::cell::Cell;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{Frame, layout::Rect};
 use ratatui_turbovision::{Surface, Theme, Window, centered, ega, text};
@@ -51,6 +53,10 @@ pub struct OAuthDialog {
     copy: Option<CopyStatus>,
     /// The address alone, unwrapped and borderless, for a terminal selection.
     plain: bool,
+    /// First address row shown in the plain view; render clamps it and records the limits.
+    plain_top: usize,
+    plain_max: Cell<usize>,
+    plain_page: Cell<usize>,
 }
 
 impl OAuthDialog {
@@ -66,6 +72,9 @@ impl OAuthDialog {
             error: None,
             copy: None,
             plain: false,
+            plain_top: 0,
+            plain_max: Cell::new(0),
+            plain_page: Cell::new(1),
         }
     }
 
@@ -114,8 +123,18 @@ impl OAuthDialog {
             return Outcome::None;
         }
         if self.plain {
-            // Any key leaves the plain view; Esc only closes it, it does not cancel sign-in.
-            self.plain = false;
+            // Esc or q leaves the plain view (Esc does not cancel sign-in); arrows scroll it.
+            let (max, page) = (self.plain_max.get(), self.plain_page.get().max(1));
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.plain = false,
+                KeyCode::Up => self.plain_top = self.plain_top.saturating_sub(1),
+                KeyCode::Down => self.plain_top = (self.plain_top + 1).min(max),
+                KeyCode::PageUp => self.plain_top = self.plain_top.saturating_sub(page),
+                KeyCode::PageDown => self.plain_top = (self.plain_top + page).min(max),
+                KeyCode::Home => self.plain_top = 0,
+                KeyCode::End => self.plain_top = max,
+                _ => {}
+            }
             return Outcome::None;
         }
         let idle = !self.submitting && self.pasted_len() == 0;
@@ -125,6 +144,7 @@ impl OAuthDialog {
             }
             KeyCode::Char('v') if idle && key.modifiers.is_empty() => {
                 self.plain = true;
+                self.plain_top = 0;
                 Outcome::None
             }
             KeyCode::Esc => {
@@ -263,19 +283,46 @@ pub fn render(
 }
 
 /// The address alone on a cleared screen: no border, no indent, wrapped only at the screen
-/// edge, so a Shift+drag selection takes it without frame characters.
+/// edge, so a Shift+drag selection takes it without frame characters. An address taller than
+/// the screen scrolls; the header always says which rows are shown, so it is never cut silently.
 fn render_plain(frame: &mut Frame, theme: Theme, dialog: &OAuthDialog) {
     let screen = frame.area();
     frame.render_widget(ratatui::widgets::Clear, screen);
     frame.buffer_mut().set_style(screen, theme.dialog);
-    let mut lines = vec![
-        "Hold Shift and drag over the address below to select it. Any key returns.".to_owned(),
-        String::new(),
-    ];
-    lines.extend(wrap(
-        &sanitize(dialog.url.expose()),
-        usize::from(screen.width),
-    ));
+    let width = usize::from(screen.width);
+    let rows = wrap(&sanitize(dialog.url.expose()), width);
+    let help = "Shift+drag selects. Up/Down/PgUp/PgDn scroll. Esc or q returns.";
+    let n = rows.len();
+    let worst = format!("Address: lines {n}-{n} of {n}; scroll for the rest.");
+    let header_rows = wrap(help, width).len() + wrap(&worst, width).len();
+    let capacity = usize::from(screen.height)
+        .saturating_sub(header_rows)
+        .max(1);
+    let max = rows.len().saturating_sub(capacity);
+    dialog.plain_max.set(max);
+    dialog.plain_page.set(capacity);
+    let top = dialog.plain_top.min(max);
+    let shown = &rows[top..(top + capacity).min(rows.len())];
+    let status = if rows.len() <= capacity {
+        format!("Address: all {} lines shown.", rows.len())
+    } else {
+        format!(
+            "Address: lines {}-{} of {}; {}.",
+            top + 1,
+            top + shown.len(),
+            rows.len(),
+            if top + shown.len() == rows.len() {
+                "that is the end"
+            } else {
+                "scroll for the rest"
+            }
+        )
+    };
+    let mut lines = wrap(help, width);
+    lines.extend(wrap(&status, width));
+    lines.truncate(header_rows);
+    lines.resize(header_rows, String::new());
+    lines.extend(shown.iter().cloned());
     for (y, line) in (screen.y..).zip(lines.iter().take(usize::from(screen.height))) {
         text(
             Rect::new(screen.x, y, screen.width, 1),

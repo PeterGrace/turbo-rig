@@ -43,9 +43,12 @@ never reused across those changes, or between server names.
      it", because a terminal never reports whether it copied. Some terminals, and tmux by default,
      ignore OSC 52.
    - If nothing copies, press `v`: the address alone fills the screen with no border, then hold
-     Shift and drag to select it (the mouse is captured, so a plain drag does not select). Any
-     key returns to the dialog; Esc there does not cancel the sign-in. A long address still wraps
-     at the screen edge, and the paste step ignores line breaks if you paste it back.
+     Shift and drag to select it (the mouse is captured, so a plain drag does not select).
+     Esc or `q` returns to the dialog (Esc there does not cancel the sign-in). A long address
+     wraps at the screen edge, and if it needs more rows than the screen has, Up/Down,
+     PgUp/PgDn, Home and End scroll it and a line reads "Address: lines X-Y of N", so it is
+     never cut silently; select and copy it one screenful at a time. The paste step ignores
+     line breaks if you paste it back.
    Only the consent address is ever copied, never the pasted redirect address or any token.
 3. The browser is sent to the redirect address and normally shows a connection error. Copy that
    page's full address from the address bar.
