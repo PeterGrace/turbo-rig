@@ -1585,3 +1585,45 @@ impl Actor {
         }
     }
 }
+
+#[cfg(test)]
+mod approval_error_tests {
+    use super::*;
+
+    /// Every refusal maps to its own fixed text: recovery advice differs per cause, and no
+    /// payload (a path or setting name inside the error) reaches the user.
+    #[test]
+    fn each_refusal_has_its_own_fixed_text_without_its_payload() {
+        let cases: [(AppError, &str); 9] = [
+            (AppError::ProjectUntrusted, "approved project settings"),
+            (AppError::ConfirmationRequired, "separate confirmation"),
+            (AppError::ConfigConflict, "changed on disk"),
+            (AppError::ConfigSaveUncertain, "could not be confirmed"),
+            (AppError::ConfigIo("/secret/path"), "settings file problem"),
+            (
+                AppError::InvalidConfig("/secret/path"),
+                "settings file problem",
+            ),
+            (AppError::ConfigInputType, "settings file problem"),
+            (AppError::ApprovalUnavailable, "busy or unavailable"),
+            (AppError::InvalidProposal, "stale or resolved"),
+        ];
+        for (error, needle) in &cases {
+            let text = approval_error_text(error);
+            assert!(text.contains(needle), "{error:?}: {text}");
+            assert!(!text.contains("secret"), "{error:?}: {text}");
+        }
+        // Only a stale or resolved call, and errors with no better text, say "stale".
+        for (error, _) in &cases[..8] {
+            assert!(!approval_error_text(error).contains("stale"), "{error:?}");
+        }
+        // The two outcomes that advise Global or Allow once differ from the rest.
+        let distinct: std::collections::HashSet<_> =
+            cases.iter().map(|(e, _)| approval_error_text(e)).collect();
+        assert_eq!(
+            distinct.len(),
+            7,
+            "one text per cause (file problems share)"
+        );
+    }
+}
