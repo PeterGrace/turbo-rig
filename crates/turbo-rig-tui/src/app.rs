@@ -1000,7 +1000,7 @@ impl TuiApp {
         let Some(pending) = self.approvals.front_mut() else {
             return;
         };
-        let outcome = pending.key(key);
+        let outcome = pending.key(key, self.size);
         self.apply_outcome(outcome);
     }
 
@@ -1032,7 +1032,7 @@ impl TuiApp {
         let Some(Modal::Confirm(confirm)) = self.modals.last_mut() else {
             return;
         };
-        let outcome = confirm.key(key);
+        let outcome = confirm.key(key, self.size);
         self.apply_confirm(outcome);
     }
 
@@ -1822,7 +1822,7 @@ impl TuiApp {
             (Top::Confirm, Target::ConfirmSlot(slot)) => {
                 if let Some(Modal::Confirm(confirm)) = self.modals.last_mut() {
                     confirm.focus = slot;
-                    let outcome = confirm.activate(slot);
+                    let outcome = confirm.activate(slot, self.size);
                     self.apply_confirm(outcome);
                 }
             }
@@ -1832,7 +1832,7 @@ impl TuiApp {
                     && pending.view.is_some()
                 {
                     pending.focus = slot;
-                    let outcome = pending.activate(slot);
+                    let outcome = pending.activate(slot, self.size);
                     self.apply_outcome(outcome);
                 }
             }
