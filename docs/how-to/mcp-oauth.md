@@ -4,8 +4,9 @@ turbo-rig signs in to a remote MCP server (Streamable HTTP) with OAuth 2.1 and P
 does not run a local web server: you open the consent address in any browser, then paste the
 address the browser was sent to back into turbo-rig. This works over SSH and in containers.
 
-Compatibility with a specific hosted service (for example Telekin) has not been verified; only
-fake issuer and resource services are covered by tests.
+Sign-in and tool use with Telekin were exercised once by hand on Linux (see
+[release evidence](../reference/release-evidence.md)); other services are not verified. Automated
+tests cover only fake issuer and resource services.
 
 ## Configure the server
 

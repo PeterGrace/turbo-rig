@@ -7,12 +7,11 @@ older run.
 ## Verdict
 
 - All default (offline) checks passed on the measured head.
-- **No live compatibility was verified.** No hosted model provider, no hosted MCP service
-  (including Telekin), no operating-system credential store and no real browser sign-in was
-  exercised. Every provider, MCP and OAuth service in the tests is a fake on loopback; credentials
-  use an in-memory store. This document and the README therefore make **no compatibility claim**
-  with any real service. The first release must not be called complete until those user-assisted
-  checks are run and recorded separately.
+- **Live compatibility is verified only for one hand-run smoke test** (see
+  [Live smoke test](#live-smoke-test-user-assisted)): Telekin sign-in and a tool call, through one
+  self-hosted OpenAI-compatible gateway, on Linux. The automated suites use fakes on loopback, with
+  an in-memory credential store. Nothing else is claimed: no other hosted MCP service or model
+  provider, no operating-system credential store, no non-Linux platform.
 - Two product bugs were found by the new suites and fixed (below). Eight follow-up issues remain
   open and are listed honestly at the end.
 
@@ -128,15 +127,48 @@ the same test, neither seen in CI:
 After those fixes the test passed 20 of 20 runs under the same load without the pause, and 20 of 20
 with it. No bound was lengthened and no assertion was removed.
 
-## Skipped: live checks
+## Live smoke test (user-assisted)
 
-Not run, because they need real external services, secrets or a person at a browser, and the task
-forbids them without explicit approval:
+Run by hand by the repository owner on 2026-12-07 and reported to this task; the agent that wrote
+this section did not observe it. It was run once at each of two heads, so it is not a repeatable
+suite. No secret is recorded here: the key was passed only through an environment variable named by
+`credential`.
 
-- Telekin (or any hosted MCP service) OAuth sign-in and tool use.
-- Any hosted model provider (a request with a real key), and live model-list pagination.
-- The operating-system credential store (Secret Service, Keychain, Credential Manager).
-- A real terminal emulator beyond a pseudo-terminal, and any non-Linux platform.
+Setup:
+
+- Binary: a release build of the milestone branch, first at `059de69` (run 1), then at `9d07f19`
+  (run 2, after issue 45).
+- Model provider: a self-hosted OpenAI-compatible gateway, backend `openrouter/openai`, `endpoint`
+  ending in `/v1`, model `glm-5.3`, `credential` naming an environment variable.
+- MCP: Telekin, `{"transport":"http","url":"https://app.telekin.ai/mcp","auth":"oauth"}`, with no
+  `client_id` (dynamic client registration) and the default redirect.
+- A fresh, never-approved git project (an untrusted project), `approval_mode = "ask"`, and
+  throwaway XDG config and state directories.
+
+Observed:
+
+| Run | Head | Result |
+| --- | --- | --- |
+| 1 | `059de69` | OAuth sign-in to Telekin through the Alt-C MCP menu, using the `c` copy key and the pasted redirect: connected |
+| 1 | `059de69` | The model issued a Telekin tool call; Allow once ran it |
+| 1 | `059de69` | **Failed:** Allow everything gave "approval could not be applied; it may be stale or resolved". Filed as issue 44, fixed by PR 45 |
+| 2 | `9d07f19` | A persistent grant from the approval dialog worked; the owner confirmed that the fix worked |
+
+**Not observed, not reported, and therefore unverified:**
+
+- The exact clipboard status text after `c` (system clipboard or OSC 52 only).
+- Whether the OAuth credential was persisted in the operating-system credential store and reused
+  on a later launch.
+- The content of the tool's results.
+- Live model-list pagination.
+- Any non-Linux platform.
+- Any other hosted MCP service or model provider.
+
+Not separately verified in the live run: terminal-emulator behaviour (the owner used a real
+terminal, but nothing about it was checked or reported) and the Secret Service, Keychain and
+Credential Manager stores (a store may have been used, but persistence and reuse were not
+checked; see the list above). The automated acceptance task for issue 16 ran none of these: it
+used only a pseudo-terminal and an in-memory credential store.
 
 ## How the new suites run the real system
 
@@ -209,7 +241,7 @@ the gate above (all passing); this task did not re-audit them line by line.
 | 2 | Precedence, origin, trust, invalidation, scope writes, config errors; projects cannot self-authorize | `configuration.rs`, `project_trust.rs`, `settings_save.rs`, `config_commands.rs` (PRs 19, 36); end-to-end project trust step |
 | 3 | Provider listings paginated and cancellable, failures isolated, unsupported discovery explicit, selection reaches the chosen provider | `model_discovery.rs`, `provider_registry.rs`, `stream_transport.rs` (PR 24); end-to-end picker and routing assertions. Native Anthropic and Gemini streaming fixtures are an open follow-up (25) |
 | 4 | stdio and HTTP MCP fixtures, paginated tools, approvals, change and loss, cleanup without replaying writes | `mcp_stdio.rs`, `mcp_http.rs`, `mcp_lifecycle.rs`, `mcp_runtime.rs` (PR 29); end-to-end and PTY. A test of the disconnect floor on reload paths is open (32) |
-| 5 | OAuth: pasted URL, mismatches, replay, expiry, denial, refresh rotation, secret-safe | `oauth_callback.rs`, `oauth_refresh.rs`, `oauth_runtime.rs`, `credential_store.rs` (PR 34); end-to-end sign-in with exactly one code exchange. **The Telekin smoke test was not run** |
+| 5 | OAuth: pasted URL, mismatches, replay, expiry, denial, refresh rotation, secret-safe | `oauth_callback.rs`, `oauth_refresh.rs`, `oauth_runtime.rs`, `credential_store.rs` (PR 34); end-to-end sign-in with exactly one code exchange. The Telekin smoke test was run once by hand (see [Live smoke test](#live-smoke-test-user-assisted)); its limits are listed there |
 | 6 | Approval matrix, exact-call binding, revocation, dangerous confirmation and banner, precedence | `approval_matrix.rs`, `approval_races.rs`, `approval_boundaries.rs`, `tool_gate_contract.rs` (PRs 21, 36); end-to-end grants, dangerous mode and revocation |
 | 7 | Auto allow, ask, deny, malformed, timeout, oversized, adversarial; no recursion or credential exposure | `auto_approval.rs` (PR 33); end-to-end Auto run with allow, deny and ask |
 | 8 | Terminal buffers and input: menus, dialogs, scrollback, narrow layouts, Unicode, paste, resize, sanitization, cancellation, restoration | `turbo-rig-tui/tests/*` (PRs 30, 36), `terminal_lifecycle.rs`; new PTY and workflow tests |
