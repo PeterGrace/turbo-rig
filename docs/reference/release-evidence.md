@@ -74,6 +74,7 @@ reviewed (PR 37), on the milestone head it merged into, and while issue 39 was f
 | Local gate (PR 37) | `0d2c57d` | `successful_shell_cleans_owned_descendant` (#31) | Same; documentation-only head; the rerun passed |
 | CI run 47688560678 (milestone push) | `c076e5b` | `a_hang_up_after_a_remote_write_never_repeats_it_on_resume` | "the MCP manager never showed the server connected" after the full 20 s bound |
 | CI run 47692083972 attempt 1 (PR 40) | `eaa0ba0` | `complete_coding_mcp_oauth_resume_workflow` (#41) | `timed out waiting for model selected`; attempt 2 of the same run, on the same head, passed |
+| CI run 47836237473 (`pull_request` run, PR 51) | `29dad8a` | `complete_coding_mcp_oauth_resume_workflow` (#56) | `timed out waiting for screen text "Models"`; the `push` run on the same head (47836220442) passed |
 
 The PTY test failed four times in CI in all, with three different matchers on the drawn text:
 `onnected` at `85c6515` and `64fa007`, `connected` outside `disconnected` at `fe1dc30`, and the
@@ -95,6 +96,21 @@ Fix: the PTY harness replays the output onto a screen grid (`Pty::screen`), and 
 the screen to show the row reading `[connected]`, and for the dialog to close after Esc instead of a
 150 ms pause. Bounds and the assertions about the write are unchanged. Evidence for the fix is in
 the pull request for issue 39.
+
+Issue 56 is the same class of bug as 39 and 41. After `ModelSelected` the test called
+`close_dialog("Models")`, which first waits for the title `Models` to be on screen and then presses
+Esc. Enter in the model picker closes it (`models.rs`: the Enter arm returns `close: true` with
+`SelectModel`), so if the redraw that removes the picker came before the test sampled the screen,
+the wait was for a title that never came back. The CI screen shows no dialog, `Model: local/coder-1`
+in the conversation and `local/coder-1` in the status bar: the selection had been applied. The
+product is right; the picker is meant to close on a selection. Red: with a 1.5 s pause added at the
+start of `close_dialog` (a local change, not committed), the old test failed 3 of 3 runs with
+`timed out waiting for screen text "Models"`. Fix: after `ModelSelected` the test calls the new
+`Harness::dialog_closed("Models")`, which waits for the title to be absent and presses nothing;
+`close_dialog` (title, Esc, absent) remains for the dialogs that stay open until Esc (Permissions,
+MCP servers), which have no such race. With the pause still in `close_dialog`, the fixed test
+passed 3 of 3. No bound was lengthened and no assertion was removed. The 20-run result is in the
+pull request for issue 56.
 
 Issue 31 (shell cleanup tests) remains open; both occurrences above are recorded there.
 
