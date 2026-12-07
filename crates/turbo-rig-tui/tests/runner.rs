@@ -594,3 +594,47 @@ async fn the_copy_key_writes_osc52_through_the_backend_writer() {
     .await;
     task.abort();
 }
+
+fn screen_text(term: &Terminal<TestBackend>) -> String {
+    let buffer = term.backend().buffer();
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The loop's own timer advances the elapsed seconds with no events and no input, on a paused
+/// clock (nothing sleeps).
+#[tokio::test(start_paused = true)]
+async fn the_loop_ticks_the_status_while_a_turn_runs_and_not_after() {
+    let (app, _) = app();
+    let port = FakePort::default();
+    let (_input_tx, input_rx) = input();
+    let (events_tx, events_rx) = mpsc::channel(8);
+    let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
+    let task = tokio::spawn(async move {
+        let result = run_loop(&mut term, input_rx, app, port, events_rx).await;
+        (result, term)
+    });
+    events_tx
+        .send(RuntimeEvent::TurnStarted(TurnId(1)))
+        .await
+        .unwrap();
+    // Let the loop take the event (and arm its timer) before the clock moves.
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    // Ending the event stream ends the loop, which draws its final state.
+    drop(events_tx);
+    let (result, term) = task.await.unwrap();
+    result.unwrap();
+    let text = screen_text(&term);
+    assert!(text.contains("Waiting for model… 3s"), "{text}");
+}

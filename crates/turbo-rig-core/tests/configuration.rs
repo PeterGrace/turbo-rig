@@ -276,7 +276,7 @@ proptest! {
         fs::write(paths.project.join("config.toml"), format!("[ui]\ntheme = '{project}'\n")).unwrap();
         let empty = ConfigLoader::load(&paths, &EnvOverrides::default(), &CliOverrides::default()).unwrap();
         TrustStore::new(&paths).approve(&empty.project_id, &empty.project_digest).unwrap();
-        let overrides = EnvOverrides { patch: SettingsPatch { ui: Some(turbo_rig_core::config::UiSettings { theme: Some(env) }), ..Default::default() } };
+        let overrides = EnvOverrides { patch: SettingsPatch { ui: Some(turbo_rig_core::config::UiSettings { theme: Some(env), ..Default::default() }), ..Default::default() } };
         let one = ConfigLoader::load(&paths, &overrides, &CliOverrides::default()).unwrap();
         let two = ConfigLoader::load(&paths, &overrides, &CliOverrides::default()).unwrap();
         prop_assert_eq!(one.settings, two.settings); prop_assert_eq!(one.origins, two.origins);

@@ -83,6 +83,9 @@ fn enabled() -> bool {
 pub struct UiSettings {
     /// Optional theme name.
     pub theme: Option<String>,
+    /// Animate the activity indicator in the status bar; `None` means yes. `false` keeps the
+    /// phase text and elapsed time but stops the moving glyph.
+    pub animation: Option<bool>,
 }
 
 /// Persisted permission configuration, not an authorization decision.

@@ -221,10 +221,13 @@ impl ConfigStore {
             return Err(AppError::InvalidConfig("save patch must address one file"));
         }
         let (name, bytes) = if changes_config {
-            if let Some(ui) = patch.ui
-                && ui.theme.is_some()
-            {
-                existing.ui.get_or_insert_default().theme = ui.theme;
+            if let Some(ui) = patch.ui {
+                if ui.theme.is_some() {
+                    existing.ui.get_or_insert_default().theme = ui.theme;
+                }
+                if ui.animation.is_some() {
+                    existing.ui.get_or_insert_default().animation = ui.animation;
+                }
             }
             existing.providers.extend(patch.providers);
             if patch.selected_model.is_some() {

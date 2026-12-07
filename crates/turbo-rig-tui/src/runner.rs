@@ -20,7 +20,7 @@ use ratatui::{Terminal, backend::Backend};
 use tokio::{
     sync::mpsc,
     task::{self, JoinSet},
-    time::{MissedTickBehavior, interval, sleep},
+    time::{Instant, MissedTickBehavior, interval, sleep, sleep_until},
 };
 use turbo_rig_core::{
     AppError, AppFuture, CallId, RuntimeCommand, RuntimeEvent, approval::ToolProposal,
@@ -229,11 +229,20 @@ where
     let mut auth = port.take_auth_events();
     let mut tick = interval(FRAME);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // The app's clock is an offset from here, so a paused tokio clock drives it in tests.
+    let start = Instant::now();
     let mut dirty = true;
     let mut result = Ok(());
     loop {
+        // Armed only while a turn is active (or a submission waits): idle means no timer.
+        let wake = app.next_wakeup().map(|offset| start + offset);
         tokio::select! {
+            () = wait_until(wake) => {
+                // Redraw only when the status text actually changed.
+                dirty |= app.set_now(start.elapsed());
+            }
             event = events.recv() => {
+                app.set_now(start.elapsed());
                 let Some(event) = event else { break };
                 apply_runtime(&mut app, event, &port, &notes_tx, &mut fetches);
                 for _ in 0..DRAIN_BATCH {
@@ -245,10 +254,12 @@ where
                 dirty = true;
             }
             Some(event) = next_auth(&mut auth) => {
+                app.set_now(start.elapsed());
                 app.auth_event(event);
                 dirty = true;
             }
             Some(joined) = fetches.set.join_next_with_id(), if !fetches.set.is_empty() => {
+                app.set_now(start.elapsed());
                 // A fetch that died without reporting must not leave the dialog loading forever.
                 if let Some(call) = fetches.reaped(joined) {
                     app.proposal_unavailable(&call);
@@ -256,6 +267,7 @@ where
                 dirty = true;
             }
             note = notes.recv() => {
+                app.set_now(start.elapsed());
                 match note {
                     Some(Internal::Proposal(call, result)) => match *result {
                         Ok(proposal) => app.set_proposal(&call, proposal.as_ref()),
@@ -279,6 +291,7 @@ where
                 dirty = true;
             }
             terminal_event = input.next() => {
+                app.set_now(start.elapsed());
                 match terminal_event {
                     Some(Ok(event)) => {
                         let commands = app.handle(event);
@@ -292,14 +305,13 @@ where
                     None => break,
                 }
             }
-            _ = tick.tick() => {
-                if dirty {
-                    if terminal.draw(|frame| app.render(frame)).is_err() {
-                        result = Err(AppError::Terminal("drawing"));
-                        break;
-                    }
-                    dirty = false;
+            // Only while something changed: an idle interface wakes for nothing.
+            _ = tick.tick(), if dirty => {
+                if terminal.draw(|frame| app.render(frame)).is_err() {
+                    result = Err(AppError::Terminal("drawing"));
+                    break;
                 }
+                dirty = false;
             }
         }
         let commands = app.take_commands();
@@ -328,6 +340,14 @@ where
     tasks.abort_all();
     fetches.set.abort_all();
     result
+}
+
+/// Sleep until `deadline`, or forever when there is none.
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => sleep_until(at).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// The next auth event, or never when the port has no auth channel or it closed.

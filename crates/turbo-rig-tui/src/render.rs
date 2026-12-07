@@ -574,19 +574,8 @@ impl TuiApp {
             || "no model".to_string(),
             |m| format!("{}/{}", m.provider.0, m.model),
         );
-        let activity = if !self.approvals.is_empty() {
-            "waiting for approval".to_string()
-        } else if self.turn_active {
-            if self.queued > 0 {
-                format!("running (+{} queued)", self.queued)
-            } else {
-                "running".to_string()
-            }
-        } else if self.queued > 0 {
-            "starting".to_string()
-        } else {
-            "idle".to_string()
-        };
+        self.sync_activity();
+        let activity = self.activity_text();
         let line = format!(
             " {model} | {} | MCP: n/a | turn {} | {activity} | tokens: n/a",
             self.project_name, self.last_turn

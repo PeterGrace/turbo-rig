@@ -258,6 +258,7 @@ pub struct TuiApp {
     /// Terminal escapes for the loop to write through the backend, in order.
     terminal_output: Vec<u8>,
     quit: bool,
+    pub(crate) activity: crate::activity::Activity,
 }
 
 impl TuiApp {
@@ -342,6 +343,7 @@ impl TuiApp {
             clipboard: Box::new(NoClipboard),
             terminal_output: Vec::new(),
             quit: false,
+            activity: crate::activity::Activity::default(),
         };
         app.note("turbo-rig ready. Type a request and press Enter; F1 shows the keys.");
         if snapshot.unapplied_project.is_some() {
@@ -444,6 +446,13 @@ impl TuiApp {
     /// Currently infallible; the signature leaves room for events that cannot be applied.
     #[allow(clippy::too_many_lines, clippy::unnecessary_wraps)]
     pub fn update(&mut self, event: RuntimeEvent) -> Result<(), AppError> {
+        let result = self.apply_event(event);
+        self.sync_activity();
+        result
+    }
+
+    #[allow(clippy::too_many_lines, clippy::unnecessary_wraps)]
+    fn apply_event(&mut self, event: RuntimeEvent) -> Result<(), AppError> {
         match event {
             RuntimeEvent::ApprovalRequested(call) => self.request_approval(call),
             RuntimeEvent::ApprovalAttemptRejected { id, record } => {

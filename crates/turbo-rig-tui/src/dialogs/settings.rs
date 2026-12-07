@@ -172,6 +172,7 @@ impl SettingsDialog {
                     }
                     patch.ui = Some(UiSettings {
                         theme: Some(value.to_owned()),
+                        ..Default::default()
                     });
                 }
                 label => {

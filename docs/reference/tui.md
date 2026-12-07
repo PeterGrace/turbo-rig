@@ -25,7 +25,25 @@ Opened by an auth-only event (`TuiApp::auth_event`, fed from `RuntimeHandle::tak
 
 ## Layout
 
-At least 100 columns: conversation (3/5) and inspector (2/5) side by side. Narrower: one pane with a tab row (`Alt+1` Conversation, `Alt+2` Changes, `Alt+3` Tools). Below 60x20 only a resize prompt is shown. Below the panes: prompt, status row (model, scope, MCP, turn, state, tokens) and a key-hint row with `[Ask]` or `[ALL]`. Dangerous mode adds a banner.
+At least 100 columns: conversation (3/5) and inspector (2/5) side by side. Narrower: one pane with a tab row (`Alt+1` Conversation, `Alt+2` Changes, `Alt+3` Tools). Below 60x20 only a resize prompt is shown. Below the panes: prompt, status row (model, project, MCP, turn, activity, tokens; see Status bar below) and a key-hint row with `[Ask]` or `[ALL]`. Dangerous mode adds a banner.
+
+## Status bar
+
+The activity field says what the running turn waits on and for how long in that phase, with a glyph that steps `.` `o` `O` `o` four times a second while a turn is active:
+
+| Phase | Text |
+|-------|------|
+| Submission queued, turn not started | `Starting… 0s` |
+| Request with the model | `o Waiting for model… 45s` |
+| Model text streaming in | `o Model replying… 3s` |
+| Tool call in the gate (policy or the Auto model) | `o Checking approval… 2s` |
+| Tool call waits for you | `o Waiting for your approval… 7s` |
+| Tool running | `o Running shell… 12s` (the tool's model-visible name) |
+| No turn | `idle` |
+
+Seconds restart at each phase change and show as `2m05s` from one minute. `(+N queued)` follows when submissions wait behind the turn. The glyph and text vanish at `TurnFinished` (completed, failed or cancelled), so after Esc the row reads `idle` once the runtime reports the cancel.
+
+The phase is derived from existing runtime events, so there is no activity event to drop or block on. Under event backpressure the row lags the runtime, never leads it. Time is a monotonic offset the loop feeds to `TuiApp::set_now`; `TuiApp::next_wakeup` says when the text next changes (the next glyph step or whole second). `run_loop` sleeps until then, so an idle interface has no timer and no frame tick, and a running one redraws only when the status text changed (the terminal then writes only the changed cells). Set `[ui] animation = false` to stop the glyph; the phase text and seconds remain, updating once a second. See [configuration](configuration.md).
 
 ## Keys
 
