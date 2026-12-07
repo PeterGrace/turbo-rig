@@ -14,6 +14,9 @@ use crate::app::TuiApp;
 /// Glyph cycle: `.` `o` `O` `o`, then around again.
 const FRAMES: [char; 4] = ['.', 'o', 'O', 'o'];
 const FRAME_MS: u128 = 250;
+/// Columns of a tool name shown; the longest row (glyph, phase, name, `2m05s`, `(+99 queued)`)
+/// then fits the 60-column minimum with the rest of the status row.
+const MAX_NAME: usize = 24;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
@@ -113,7 +116,9 @@ impl TuiApp {
             Phase::Gate => "Checking approval".to_string(),
             Phase::Tool(call) => {
                 let name = self.tools.iter().rev().find(|t| &t.call == call);
-                format!("Running {}", name.map_or("tool", |t| t.name.as_str()))
+                // Cut the name, never the phase word or the seconds after it.
+                let name = crate::text::clip(name.map_or("tool", |t| t.name.as_str()), MAX_NAME);
+                format!("Running {name}")
             }
         };
         let secs = self

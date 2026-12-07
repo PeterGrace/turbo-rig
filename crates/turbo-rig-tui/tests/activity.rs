@@ -231,3 +231,23 @@ model = "claude-sonnet-4-5-with-a-very-long-configured-name"
     let text = screen(&mut app, 80, 24);
     assert!(text.lines().any(|l| l.contains("| idle")), "{text}");
 }
+
+#[test]
+fn a_very_long_tool_name_is_cut_but_never_the_seconds_at_any_supported_width() {
+    let long = "t".repeat(80);
+    for width in [60, 80] {
+        let (mut app, _) = app();
+        start_turn(&mut app);
+        propose(&mut app, "c1", &long);
+        app.update(RuntimeEvent::ToolStarted(id("c1"))).unwrap();
+        app.set_now(Duration::from_secs(125));
+        // Queued submissions add the longest suffix.
+        type_str(&mut app, "next");
+        app.handle(key(KeyCode::Enter));
+        let text = screen(&mut app, width, 24);
+        let row = text.lines().find(|l| l.contains("Running")).expect("row");
+        assert!(row.contains("… 2m05s (+1 queued)"), "{width}: {row}");
+        assert!(row.contains("Running t"), "{width}: {row}");
+        assert!(!row.contains(&long), "{width}: {row}");
+    }
+}
