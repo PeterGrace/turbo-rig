@@ -353,6 +353,33 @@ fn build_host(
     Ok((host, source))
 }
 
+/// Fixed text for a refused approval; never the error's own text, a path or an argument.
+/// The call stays pending after every one of these except a stale or resolved call.
+fn approval_error_text(error: &AppError) -> &'static str {
+    match error {
+        AppError::ProjectUntrusted => {
+            "Project scope needs approved project settings, and this project has none; the call is still waiting. Choose Global (g) or Allow once"
+        }
+        AppError::ConfirmationRequired => {
+            "Allow everything needs its separate confirmation; the call is still waiting"
+        }
+        AppError::ConfigConflict => {
+            "settings changed on disk, so the grant was not saved; reload settings, then try again or Allow once"
+        }
+        AppError::ConfigSaveUncertain => {
+            "the grant may have been saved but could not be confirmed; reload and inspect permissions"
+        }
+        AppError::ConfigIo(_)
+        | AppError::InvalidConfig(_)
+        | AppError::ConfigInputType
+        | AppError::ConfigInputTooLarge => {
+            "the grant could not be saved (settings file problem); the call is still waiting, Allow once still works"
+        }
+        AppError::ApprovalUnavailable => "approval service busy or unavailable; try again",
+        _ => "approval could not be applied; it may be stale or resolved",
+    }
+}
+
 /// The fixed category of a failed configuration change; never the error's own text.
 fn settings_error(error: &AppError) -> SettingsError {
     match error {
@@ -773,13 +800,8 @@ impl Actor {
                 action,
                 confirmation,
             } => {
-                if self
-                    .host
-                    .broker
-                    .resolve(&call, action, confirmation)
-                    .is_err()
-                {
-                    self.error("approval could not be applied; it may be stale or resolved");
+                if let Err(e) = self.host.broker.resolve(&call, action, confirmation) {
+                    self.error(approval_error_text(&e));
                 }
             }
             RuntimeCommand::ReloadConfig => {
@@ -1561,5 +1583,47 @@ impl Actor {
             }
             _ => self.error("session could not be deleted"),
         }
+    }
+}
+
+#[cfg(test)]
+mod approval_error_tests {
+    use super::*;
+
+    /// Every refusal maps to its own fixed text: recovery advice differs per cause, and no
+    /// payload (a path or setting name inside the error) reaches the user.
+    #[test]
+    fn each_refusal_has_its_own_fixed_text_without_its_payload() {
+        let cases: [(AppError, &str); 9] = [
+            (AppError::ProjectUntrusted, "approved project settings"),
+            (AppError::ConfirmationRequired, "separate confirmation"),
+            (AppError::ConfigConflict, "changed on disk"),
+            (AppError::ConfigSaveUncertain, "could not be confirmed"),
+            (AppError::ConfigIo("/secret/path"), "settings file problem"),
+            (
+                AppError::InvalidConfig("/secret/path"),
+                "settings file problem",
+            ),
+            (AppError::ConfigInputType, "settings file problem"),
+            (AppError::ApprovalUnavailable, "busy or unavailable"),
+            (AppError::InvalidProposal, "stale or resolved"),
+        ];
+        for (error, needle) in &cases {
+            let text = approval_error_text(error);
+            assert!(text.contains(needle), "{error:?}: {text}");
+            assert!(!text.contains("secret"), "{error:?}: {text}");
+        }
+        // Only a stale or resolved call, and errors with no better text, say "stale".
+        for (error, _) in &cases[..8] {
+            assert!(!approval_error_text(error).contains("stale"), "{error:?}");
+        }
+        // The two outcomes that advise Global or Allow once differ from the rest.
+        let distinct: std::collections::HashSet<_> =
+            cases.iter().map(|(e, _)| approval_error_text(e)).collect();
+        assert_eq!(
+            distinct.len(),
+            7,
+            "one text per cause (file problems share)"
+        );
     }
 }

@@ -154,6 +154,8 @@ pub struct Pending {
     pub submitted: bool,
     /// Details scroll offset.
     pub scroll: usize,
+    /// Whether the project's settings are approved; Project grants fail without it.
+    pub project_trusted: bool,
     /// Why Auto declined to decide, when it did. Untrusted model text: sanitized and bounded.
     pub auto_reason: Option<String>,
 }
@@ -173,15 +175,22 @@ pub enum Outcome {
 
 impl Pending {
     /// A new pending approval. Focus starts on Deny so a stray Enter cannot allow a call.
+    /// `project_trusted` picks the initial grant scope: a Project grant is refused in an
+    /// untrusted project, so it starts on Global there.
     #[must_use]
-    pub fn new(call: CallId) -> Self {
+    pub fn new(call: CallId, project_trusted: bool) -> Self {
         Self {
             call,
             view: None,
-            scope: Scope::Project,
+            scope: if project_trusted {
+                Scope::Project
+            } else {
+                Scope::Global
+            },
             focus: DENY,
             submitted: false,
             scroll: 0,
+            project_trusted,
             auto_reason: None,
         }
     }
@@ -398,6 +407,10 @@ pub fn render(
             .to_string(),
         "Source grant: every tool of this source, including future ones.".to_string(),
         match pending.scope {
+            Scope::Project if !pending.project_trusted => {
+                "Project scope: refused, this project's settings are not approved. Press g for Global."
+                    .to_string()
+            }
             Scope::Project => {
                 "Project scope: suspends project trust and denies THIS call.".to_string()
             }
