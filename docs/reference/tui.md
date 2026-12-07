@@ -40,7 +40,7 @@ The inspector has two tabs, Changes (proposed and applied diffs) and Tool detail
 | `-` | cancelled or not run |
 | `…` / `.` | running / waiting |
 
-Status never depends on colour alone: the glyph and the status word are always drawn. While calls exist and none is selected, a dim line reads `Click a call or use ↑/↓ to see its details`. Normally the newest call is selected on arrival, so the hint shows only after the selection has been cleared; the `▸` markers are what show the other rows can be opened.
+Status never depends on colour alone: the glyph and the status word are always drawn. While calls exist and none is selected, a dim line reads `Click a call or use ↑/↓ to see its details`. The first call is selected on arrival and later calls keep that selection (a new call is selected only if eviction cleared it), so the hint shows only after the selection has been cleared; the `▸` markers are what show the other rows can be opened.
 
 Keyboard: Tab / Shift+Tab focus the inspector (or click it, or a row), Left/Right switch Changes and Tool details, Up/Down select a call, PageUp/PageDown/Home/End scroll. Clicking a row selects it.
 
