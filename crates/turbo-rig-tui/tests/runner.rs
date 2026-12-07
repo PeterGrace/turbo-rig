@@ -607,10 +607,9 @@ fn screen_text(term: &Terminal<TestBackend>) -> String {
         .join("\n")
 }
 
-/// The loop's own timer advances the elapsed seconds with no events and no input, on a paused
-/// clock (nothing sleeps).
-#[tokio::test(start_paused = true)]
-async fn the_loop_ticks_the_status_while_a_turn_runs_and_not_after() {
+/// Run the loop on a paused clock: a turn starts, three seconds pass, then optionally the turn
+/// finishes and ten more pass. Returns the final screen.
+async fn status_after(finish: bool) -> String {
     let (app, _) = app();
     let port = FakePort::default();
     let (_input_tx, input_rx) = input();
@@ -631,10 +630,38 @@ async fn the_loop_ticks_the_status_while_a_turn_runs_and_not_after() {
     for _ in 0..3 {
         tokio::time::advance(Duration::from_secs(1)).await;
     }
+    if finish {
+        events_tx
+            .send(RuntimeEvent::TurnFinished {
+                turn: TurnId(1),
+                outcome: turbo_rig_core::TurnOutcome::Completed,
+            })
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(10)).await;
+    }
     // Ending the event stream ends the loop, which draws its final state.
     drop(events_tx);
     let (result, term) = task.await.unwrap();
     result.unwrap();
-    let text = screen_text(&term);
+    screen_text(&term)
+}
+
+/// The loop's own timer advances the elapsed seconds with no events and no input, on a paused
+/// clock (nothing sleeps).
+#[tokio::test(start_paused = true)]
+async fn the_loop_ticks_the_status_while_a_turn_runs() {
+    let text = status_after(false).await;
     assert!(text.contains("Waiting for model… 3s"), "{text}");
+}
+
+/// After the turn ends the row is idle, and the clock moving on does not bring text back.
+#[tokio::test(start_paused = true)]
+async fn the_status_is_idle_after_the_turn_ends_even_as_time_passes() {
+    let text = status_after(true).await;
+    assert!(text.contains("| idle |"), "{text}");
+    assert!(!text.contains("Waiting for model"), "{text}");
 }
