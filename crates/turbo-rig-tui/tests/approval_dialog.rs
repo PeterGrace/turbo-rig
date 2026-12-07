@@ -793,3 +793,143 @@ fn project_scope_stays_selectable_in_an_untrusted_project_and_the_dialog_warns()
         )]
     );
 }
+
+/// A longest-possible Auto reason (the app keeps 160 characters) of double-width characters.
+fn wide_auto_ask() -> DecisionRecord {
+    DecisionRecord::new(
+        Decision::Ask,
+        Box::leak("\u{754c}".repeat(160).into_boxed_str()),
+    )
+    .with_provenance(turbo_rig_core::approval::AutoProvenance {
+        model: turbo_rig_core::ModelSelection {
+            provider: turbo_rig_core::ProviderName("local".into()),
+            model: "judge".into(),
+        },
+        prompt_digest: "abc".into(),
+    })
+}
+
+/// Open an approval at 60x20 whose Auto reason is the longest wide-character text.
+fn open_with_wide_reason(
+    app: &mut turbo_rig_tui::TuiApp,
+    root: &std::path::Path,
+    cwd: Option<&std::path::Path>,
+) -> String {
+    app.update(RuntimeEvent::TurnStarted(TurnId(1))).unwrap();
+    app.update(RuntimeEvent::ApprovalDecision {
+        id: id("w1"),
+        record: wide_auto_ask(),
+    })
+    .unwrap();
+    app.update(RuntimeEvent::ToolProposed {
+        turn: TurnId(1),
+        call: id("w1"),
+        tool: "shell".into(),
+    })
+    .unwrap();
+    app.update(RuntimeEvent::ApprovalRequested(id("w1")))
+        .unwrap();
+    let p = proposal(
+        "w1",
+        "shell",
+        serde_json::json!({"command": "echo hi"}),
+        cwd.unwrap_or(root).to_path_buf(),
+        None,
+    );
+    app.set_proposal(&id("w1"), Some(&p));
+    app.handle(Event::Resize(60, 20));
+    screen(app, 60, 20)
+}
+
+fn details_shown(s: &str) -> bool {
+    ["Source:", "Tool:", "Cwd:", "Arguments:"]
+        .iter()
+        .all(|m| s.contains(m))
+}
+
+#[test]
+fn a_maximum_wide_auto_reason_cannot_hide_the_details_it_would_approve() {
+    let (mut app, root) = trusted_app();
+    let s = open_with_wide_reason(&mut app, &root, None);
+    assert!(s.contains("Auto passed this to you"), "{s}");
+    // The reason yields to the details: they are drawn and the cut is marked.
+    assert!(details_shown(&s), "{s}");
+    assert!(s.contains("[reason cut]"), "{s}");
+    let cmds = keys(&mut app, "o");
+    assert_eq!(cmds, vec![resolve("w1", ApprovalAction::AllowOnce, false)]);
+}
+
+#[test]
+fn allowing_is_refused_while_the_details_cannot_be_shown() {
+    let (mut app, _root) = trusted_app();
+    // A working directory outside the project adds a warning row; with the wide reason that
+    // leaves fewer than the minimum rows for the details at 60x20.
+    let root = std::path::PathBuf::from("/nonexistent-project-root");
+    let outside = std::path::PathBuf::from("/elsewhere");
+    let s = open_with_wide_reason(&mut app, &root, Some(&outside));
+    assert!(!details_shown(&s), "the case must hide the arguments:\n{s}");
+    assert!(s.contains("Too small: Deny only."), "{s}");
+    // No key and no click on an allowing control resolves anything.
+    let mut cmds = keys(&mut app, "otse");
+    cmds.extend(app.handle(key(KeyCode::Enter)));
+    let row = s.lines().position(|l| l.contains("Allow once")).unwrap();
+    let col = s.lines().nth(row).unwrap().find("Allow once").unwrap();
+    cmds.extend(app.handle(click(
+        u16::try_from(col + 2).unwrap(),
+        u16::try_from(row).unwrap(),
+    )));
+    assert_eq!(cmds, vec![], "nothing may be allowed while hidden:\n{s}");
+    // The details can still be read by scrolling.
+    for _ in 0..3 {
+        app.handle(key(KeyCode::Down));
+    }
+    let scrolled = screen(&mut app, 60, 20);
+    assert!(
+        scrolled.contains("Arguments:") && scrolled.contains("echo hi"),
+        "{scrolled}"
+    );
+    // Allowing stays refused after scrolling; Deny works.
+    assert_eq!(keys(&mut app, "o"), vec![]);
+    assert_eq!(
+        keys(&mut app, "d"),
+        vec![resolve("w1", ApprovalAction::Deny, false)]
+    );
+}
+
+#[test]
+fn allowing_works_once_the_window_is_large_enough_for_the_details() {
+    let (mut app, _root) = trusted_app();
+    let root = std::path::PathBuf::from("/nonexistent-project-root");
+    let outside = std::path::PathBuf::from("/elsewhere");
+    open_with_wide_reason(&mut app, &root, Some(&outside));
+    assert_eq!(keys(&mut app, "o"), vec![]);
+    app.handle(Event::Resize(100, 30));
+    let s = screen(&mut app, 100, 30);
+    assert!(details_shown(&s), "{s}");
+    assert_eq!(
+        keys(&mut app, "o"),
+        vec![resolve("w1", ApprovalAction::AllowOnce, false)]
+    );
+}
+
+#[test]
+fn the_dangerous_confirmation_shows_its_whole_message_at_the_minimum_size() {
+    let (mut app, root) = trusted_app();
+    open(&mut app, &root);
+    assert!(keys(&mut app, "e").is_empty());
+    // At the minimum size the whole message fits and Confirm works.
+    app.handle(Event::Resize(60, 20));
+    let s = screen(&mut app, 60, 20);
+    assert!(
+        s.contains("is no sandbox") && s.contains("Esc cancels."),
+        "{s}"
+    );
+    assert_eq!(
+        keys(&mut app, "y"),
+        vec![RuntimeCommand::ResolveApproval {
+            call: id("t1-c1"),
+            action: ApprovalAction::AllowEverything(Scope::Project),
+            confirmation: true,
+        }]
+    );
+}

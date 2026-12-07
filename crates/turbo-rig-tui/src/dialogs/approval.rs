@@ -35,6 +35,11 @@ const DENY: usize = 1;
 pub const MAX_ARGS_BYTES: usize = 128 * 1024;
 /// Upper bound on retained preview text (a proposed diff).
 pub const MAX_PREVIEW_BYTES: usize = 32 * 1024;
+/// Rows the scrolling details keep, whatever the Auto reason and warnings need. Below this
+/// the dialog cannot show what it authorizes and every allowing action is refused.
+pub const MIN_DETAILS: u16 = 4;
+/// Marker on an Auto reason cut to make room for the details.
+const REASON_CUT: &str = " [reason cut]";
 
 /// A line of proposal detail.
 pub type Detail = (String, LineKind);
@@ -195,11 +200,20 @@ impl Pending {
         }
     }
 
+    /// True when the proposal details are drawn, and can be scrolled through, on a terminal
+    /// of this size: the arguments were small enough to show in full and the dialog keeps at
+    /// least [`MIN_DETAILS`] rows for them.
+    #[must_use]
+    pub fn details_readable(&self, screen: Rect) -> bool {
+        self.view
+            .as_ref()
+            .is_some_and(|v| v.complete && plan(self, v, screen).ok)
+    }
+
     /// Activate a focus slot (Enter, Space, or a click). Every allowing action is refused
-    /// when the arguments could not be shown in full.
-    pub fn activate(&mut self, slot: usize) -> Outcome {
-        let shown_in_full = self.view.as_ref().is_some_and(|v| v.complete);
-        if matches!(slot, 0 | 2 | 3 | 4) && !shown_in_full {
+    /// unless the details are shown in full and readable at this screen size.
+    pub fn activate(&mut self, slot: usize, screen: Rect) -> Outcome {
+        if matches!(slot, 0 | 2 | 3 | 4) && !self.details_readable(screen) {
             return Outcome::None;
         }
         match slot {
@@ -221,7 +235,7 @@ impl Pending {
     }
 
     /// Handle a key press. Repeats and releases never act, so a held key cannot approve.
-    pub fn key(&mut self, key: KeyEvent) -> Outcome {
+    pub fn key(&mut self, key: KeyEvent, screen: Rect) -> Outcome {
         if key.kind != KeyEventKind::Press {
             return Outcome::None;
         }
@@ -240,7 +254,7 @@ impl Pending {
             KeyCode::Down => self.scroll = self.scroll.saturating_add(1),
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(8),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_add(8),
-            KeyCode::Enter | KeyCode::Char(' ') => return self.activate(self.focus),
+            KeyCode::Enter | KeyCode::Char(' ') => return self.activate(self.focus, screen),
             KeyCode::Char(c)
                 if !key
                     .modifiers
@@ -257,7 +271,7 @@ impl Pending {
                     _ => return Outcome::None,
                 };
                 self.focus = slot;
-                return self.activate(slot);
+                return self.activate(slot, screen);
             }
             _ => {}
         }
@@ -300,8 +314,8 @@ impl Confirm {
 
     /// Activate a button.
     #[must_use]
-    pub fn activate(&self, slot: usize) -> ConfirmOutcome {
-        if slot == 1 {
+    pub fn activate(&self, slot: usize, screen: Rect) -> ConfirmOutcome {
+        if slot == 1 && confirm_fits(self.scope, screen) {
             ConfirmOutcome::Confirm
         } else {
             ConfirmOutcome::Cancel
@@ -310,7 +324,7 @@ impl Confirm {
 
     /// Handle a key press. Only a distinct, deliberate key (`y`, or Enter on the focused
     /// Confirm button) confirms; the key that opened this dialog and repeats do not.
-    pub fn key(&mut self, key: KeyEvent) -> ConfirmOutcome {
+    pub fn key(&mut self, key: KeyEvent, screen: Rect) -> ConfirmOutcome {
         if key.kind != KeyEventKind::Press {
             return ConfirmOutcome::None;
         }
@@ -320,14 +334,14 @@ impl Confirm {
                 self.focus ^= 1;
                 ConfirmOutcome::None
             }
-            KeyCode::Enter | KeyCode::Char(' ') => self.activate(self.focus),
+            KeyCode::Enter | KeyCode::Char(' ') => self.activate(self.focus, screen),
             KeyCode::Char(c)
                 if !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 match c.to_ascii_lowercase() {
-                    'y' => ConfirmOutcome::Confirm,
+                    'y' => self.activate(1, screen),
                     'c' | 'n' => ConfirmOutcome::Cancel,
                     _ => ConfirmOutcome::None,
                 }
@@ -344,16 +358,24 @@ fn button_width(label: &str) -> u16 {
         .saturating_add(4)
 }
 
-/// Draw the approval dialog and register its hit regions on top of a blocker.
-pub fn render(
-    frame: &mut Frame,
-    theme: Theme,
-    hits: &mut HitMap<Target>,
-    pending: &mut Pending,
-    queued_behind: usize,
-) {
-    let screen = frame.area();
-    hits.block(screen);
+/// Geometry of the approval dialog for one screen size, shared by drawing and by the
+/// decision to accept an allowing action, so what is refused is what is not shown.
+struct Plan {
+    area: Rect,
+    inner: Rect,
+    /// Text width in display columns.
+    w: usize,
+    /// First row of the scrolling details (below the call id and any outside warning).
+    top: u16,
+    warn_rows: Vec<String>,
+    /// Button slots: `(index, x offset, y offset, width)`.
+    slots: Vec<(usize, u16, u16, u16)>,
+    details_h: u16,
+    /// True when the details viewport has at least [`MIN_DETAILS`] rows.
+    ok: bool,
+}
+
+fn plan(pending: &Pending, view: &ProposalView, screen: Rect) -> Plan {
     let area = centered(
         Rect::new(
             screen.x,
@@ -364,23 +386,135 @@ pub fn render(
         78,
         screen.height.saturating_sub(1).min(24),
     );
-    let win = Window::new("Approve tool call", Surface::Dialog, theme);
-    frame.render_widget(win, area);
-    hits.block(area);
-    let inner = win.inner(area);
+    let inner = Rect::new(
+        area.x.saturating_add(1),
+        area.y.saturating_add(1),
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
     let w = usize::from(inner.width.saturating_sub(2));
-    let mut y = inner.y;
-    let x = inner.x + 1;
-    let buf = frame.buffer_mut();
+    let top = inner.y + 1 + u16::from(view.outside);
+    let fixed = [
+        "Tool grant: all later calls of this tool, any arguments (shell: any command; no sandbox)."
+            .to_string(),
+        "Source grant: every tool of this source, including future ones.".to_string(),
+        match pending.scope {
+            Scope::Project if !pending.project_trusted => {
+                "Project scope: refused, this project's settings are not approved. Press g for Global."
+                    .to_string()
+            }
+            Scope::Project => {
+                "Project scope: suspends project trust and denies THIS call.".to_string()
+            }
+            Scope::Global => "Global scope: applies to all your projects.".to_string(),
+        },
+    ];
+    let fixed_rows: Vec<String> = fixed.iter().flat_map(|l| wrap(l, w)).collect();
+    // Buttons flow onto as many two-row lines as the width needs.
+    let mut slots = Vec::new();
+    let (mut bx, mut by) = (0u16, 0u16);
+    for (i, label) in BUTTONS.iter().enumerate() {
+        let bw = button_width(label);
+        if bx > 0 && usize::from(bx + bw) > w {
+            bx = 0;
+            by += 2;
+        }
+        slots.push((i, bx, by, bw));
+        bx += bw + 2;
+    }
+    let button_rows = by + 2;
+    let avail = inner.bottom().saturating_sub(top);
+    let chrome = |warn: usize| u16::try_from(warn).unwrap_or(u16::MAX) + 1 + button_rows;
+    // The Auto reason is model text: it yields first. It is cut, with a marker, to the rows
+    // left once the details have their minimum; at least one row of it stays.
+    let mut reason_rows = pending
+        .auto_reason
+        .as_ref()
+        .map(|r| {
+            wrap(
+                &format!(
+                    "Auto passed this to you. Its stated reason (model output, not verified): \"{r}\""
+                ),
+                w,
+            )
+        })
+        .unwrap_or_default();
+    let room = usize::from(
+        avail
+            .saturating_sub(MIN_DETAILS)
+            .saturating_sub(chrome(fixed_rows.len())),
+    );
+    if reason_rows.len() > room.max(1) {
+        reason_rows.truncate(room.max(1));
+        if let Some(last) = reason_rows.last_mut() {
+            let keep = w.saturating_sub(width(REASON_CUT));
+            *last = format!("{}{REASON_CUT}", clip(last, keep).trim_end_matches('…'));
+        }
+    }
+    let mut warn_rows = reason_rows;
+    warn_rows.extend(fixed_rows);
+    let footer_h = chrome(warn_rows.len());
+    let details_h = avail.saturating_sub(footer_h);
+    Plan {
+        area,
+        inner,
+        w,
+        top,
+        warn_rows,
+        slots,
+        details_h,
+        ok: details_h >= MIN_DETAILS,
+    }
+}
+
+/// Draw the approval dialog and register its hit regions on top of a blocker.
+pub fn render(
+    frame: &mut Frame,
+    theme: Theme,
+    hits: &mut HitMap<Target>,
+    pending: &mut Pending,
+    queued_behind: usize,
+) {
+    let screen = frame.area();
+    hits.block(screen);
+    let win = Window::new("Approve tool call", Surface::Dialog, theme);
     let Some(view) = pending.view.clone() else {
+        let area = centered(
+            Rect::new(
+                screen.x,
+                screen.y,
+                screen.width.saturating_sub(2),
+                screen.height.saturating_sub(1),
+            ),
+            78,
+            screen.height.saturating_sub(1).min(24),
+        );
+        frame.render_widget(win, area);
+        hits.block(area);
+        let inner = win.inner(area);
         text(
-            Rect::new(x, y, inner.width.saturating_sub(2), 1),
-            buf,
+            Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), 1),
+            frame.buffer_mut(),
             "Loading the exact proposal...  (Esc cancels the turn)",
             theme.dialog,
         );
         return;
     };
+    let Plan {
+        area,
+        inner,
+        w,
+        top,
+        warn_rows,
+        slots,
+        details_h,
+        ok,
+    } = plan(pending, &view, screen);
+    frame.render_widget(win, area);
+    hits.block(area);
+    let x = inner.x + 1;
+    let mut y = inner.y;
+    let buf = frame.buffer_mut();
     // Source, tool and cwd lead the scrolling details, so none of them is ever cut.
     text(
         Rect::new(x, y, inner.width.saturating_sub(2), 1),
@@ -398,41 +532,7 @@ pub fn render(
         );
         y += 1;
     }
-    // Fixed footer, measured first so the scrollable details get whatever remains.
-    let auto_note = pending.auto_reason.as_ref().map(|r| {
-        format!("Auto passed this to you. Its stated reason (model output, not verified): \"{r}\"")
-    });
-    let warnings = auto_note.into_iter().chain([
-        "Tool grant: all later calls of this tool, any arguments (shell: any command; no sandbox)."
-            .to_string(),
-        "Source grant: every tool of this source, including future ones.".to_string(),
-        match pending.scope {
-            Scope::Project if !pending.project_trusted => {
-                "Project scope: refused, this project's settings are not approved. Press g for Global."
-                    .to_string()
-            }
-            Scope::Project => {
-                "Project scope: suspends project trust and denies THIS call.".to_string()
-            }
-            Scope::Global => "Global scope: applies to all your projects.".to_string(),
-        },
-    ]).collect::<Vec<String>>();
-    let warn_rows: Vec<String> = warnings.iter().flat_map(|l| wrap(l, w)).collect();
-    // Buttons flow onto as many two-row lines as the width needs.
-    let mut slots = Vec::new();
-    let (mut bx, mut by) = (0u16, 0u16);
-    for (i, label) in BUTTONS.iter().enumerate() {
-        let bw = button_width(label);
-        if bx > 0 && usize::from(bx + bw) > w {
-            bx = 0;
-            by += 2;
-        }
-        slots.push((i, bx, by, bw));
-        bx += bw + 2;
-    }
-    let button_rows = by + 2;
-    let footer_h = u16::try_from(warn_rows.len()).unwrap_or(u16::MAX) + 1 + button_rows;
-    let details_h = inner.bottom().saturating_sub(y).saturating_sub(footer_h);
+    debug_assert_eq!(y, top);
     let area_details = Rect::new(x, y, inner.width.saturating_sub(2), details_h);
     let mut lines: Vec<Detail> = Vec::new();
     for (line, kind) in &view.details {
@@ -484,6 +584,8 @@ pub fn render(
     }
     let status = if !view.complete {
         "Arguments too large: Deny only.".to_string()
+    } else if !ok {
+        "Too small: Deny only.".to_string()
     } else if pending.submitted {
         "Sent; waiting for the decision...".to_string()
     } else if max_scroll > 0 {
@@ -514,15 +616,19 @@ pub fn render(
     }
 }
 
-/// Draw the dangerous-mode confirmation.
-pub fn render_confirm(
-    frame: &mut Frame,
-    theme: Theme,
-    hits: &mut HitMap<Target>,
-    confirm: &Confirm,
-) {
-    let screen = frame.area();
-    hits.block(screen);
+/// The text the confirmation authorizes; it must be shown whole.
+fn confirm_message(scope: Scope) -> String {
+    let scope = match scope {
+        Scope::Project => "project",
+        Scope::Global => "global",
+    };
+    format!(
+        "This turns on dangerous bypass in {scope} settings: EVERY tool call, including shell commands and MCP tools, runs with no prompt until you revoke it. There is no sandbox. Press y or choose Confirm to enable; Esc cancels."
+    )
+}
+
+/// Dialog area, text width in columns and message rows available on this screen.
+fn confirm_layout(screen: Rect) -> (Rect, usize, usize) {
     let area = centered(
         Rect::new(
             screen.x,
@@ -533,22 +639,34 @@ pub fn render_confirm(
         62,
         13,
     );
+    let w = usize::from(area.width.saturating_sub(4));
+    let rows = usize::from(area.height.saturating_sub(2).saturating_sub(3));
+    (area, w, rows)
+}
+
+/// True when the whole confirmation message is drawn; otherwise Confirm is refused.
+fn confirm_fits(scope: Scope, screen: Rect) -> bool {
+    let (_, w, rows) = confirm_layout(screen);
+    wrap(&confirm_message(scope), w).len() <= rows
+}
+
+/// Draw the dangerous-mode confirmation.
+pub fn render_confirm(
+    frame: &mut Frame,
+    theme: Theme,
+    hits: &mut HitMap<Target>,
+    confirm: &Confirm,
+) {
+    let screen = frame.area();
+    hits.block(screen);
+    let (area, w, rows) = confirm_layout(screen);
     let win = Window::new("Confirm: allow everything", Surface::Dialog, theme);
     frame.render_widget(win, area);
     hits.block(area);
     let inner = win.inner(area);
-    let w = usize::from(inner.width.saturating_sub(2));
-    let scope = match confirm.scope {
-        Scope::Project => "project",
-        Scope::Global => "global",
-    };
-    let message = format!(
-        "This turns on dangerous bypass in {scope} settings: EVERY tool call, including shell commands and MCP tools, runs with no prompt until you revoke it. There is no sandbox. Press y or choose Confirm to enable; Esc cancels."
-    );
-    for (y, row) in (inner.y..).zip(wrap(&message, w)) {
-        if y + 3 >= inner.bottom() {
-            break;
-        }
+    let message = confirm_message(confirm.scope);
+    let fits = confirm_fits(confirm.scope, screen);
+    for (y, row) in (inner.y..).zip(wrap(&message, w).into_iter().take(rows)) {
         text(
             Rect::new(inner.x + 1, y, inner.width.saturating_sub(2), 1),
             frame.buffer_mut(),
@@ -557,6 +675,22 @@ pub fn render_confirm(
         );
     }
     let by = inner.bottom().saturating_sub(3);
+    if !fits {
+        text(
+            Rect::new(
+                inner.x + 1,
+                by.saturating_sub(1),
+                inner.width.saturating_sub(2),
+                1,
+            ),
+            frame.buffer_mut(),
+            &clip(
+                "Too small to show this in full: enlarge the window. Esc cancels.",
+                w,
+            ),
+            theme.dialog.fg(ega::RED),
+        );
+    }
     for (i, (label, bx)) in [("~Cancel", inner.x + 2), ("~Yes, enable ALL", inner.x + 14)]
         .into_iter()
         .enumerate()
