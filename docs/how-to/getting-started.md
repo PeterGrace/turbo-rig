@@ -61,8 +61,12 @@ never approve itself.
 2. When the model wants to run a tool a dialog shows the source, tool, working directory and the
    exact arguments or diff. `o` allows this call once, `d` denies it (the default focus, so a stray
    `Enter` denies). `t` and `s` save a tool or source grant; `p` and `g` first choose Project or
-   Global scope. A Project grant suspends project trust and denies the current call, as the dialog
-   says.
+   Global scope. In a project whose settings you have not approved (every fresh repository) the
+   scope starts as Global, so `t`, `s` and `e` work at once and save to your global settings. A
+   project can never approve itself: choosing Project there is refused with a message saying
+   Project scope needs approved project settings, and the call stays waiting so you can press `g`
+   or `o`. Once the project's settings are approved the scope starts as Project, and a Project
+   grant suspends project trust and denies the current call, as the dialog says.
 3. `Esc` cancels the running turn. It never exits. `Ctrl+Q` exits and stops everything turbo-rig
    started.
 

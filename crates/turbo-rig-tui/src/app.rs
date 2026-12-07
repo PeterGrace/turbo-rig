@@ -771,7 +771,7 @@ impl TuiApp {
         // Configuration changes in flight finish on their own; the dialog is gone.
         self.chain.clear();
         let reason = self.auto_reasons.remove(&call);
-        let mut pending = Pending::new(call);
+        let mut pending = Pending::new(call, self.snapshot.project_trusted);
         pending.auto_reason = reason;
         self.approvals.push_back(pending);
     }

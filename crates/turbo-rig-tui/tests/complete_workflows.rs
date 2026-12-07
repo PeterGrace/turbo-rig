@@ -148,7 +148,7 @@ fn dangerous_mode_needs_two_deliberate_steps_and_leaving_is_visible() {
         confirmed,
         vec![resolve(
             "t1-c1",
-            ApprovalAction::AllowEverything(turbo_rig_core::Scope::Project),
+            ApprovalAction::AllowEverything(turbo_rig_core::Scope::Global),
             true
         )]
     );

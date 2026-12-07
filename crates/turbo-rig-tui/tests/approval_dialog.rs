@@ -14,6 +14,14 @@ fn resolve(call: &str, action: ApprovalAction, confirmation: bool) -> RuntimeCom
     }
 }
 
+/// An app whose project settings are approved, so the dialog starts on Project scope.
+fn trusted_app() -> (turbo_rig_tui::TuiApp, std::path::PathBuf) {
+    let snap = snapshot_trusted(CONFIG, &[]);
+    assert!(snap.project_trusted);
+    let root = std::path::PathBuf::from(&snap.project_id.0);
+    (turbo_rig_tui::TuiApp::new(snap), root)
+}
+
 fn open(app: &mut turbo_rig_tui::TuiApp, root: &std::path::Path) {
     open_approval(app, root, "t1-c1", "shell", None);
     screen(app, 100, 30);
@@ -25,7 +33,7 @@ fn keys(app: &mut turbo_rig_tui::TuiApp, s: &str) -> Vec<RuntimeCommand> {
 
 #[test]
 fn all_five_actions_resolve_the_exact_call() {
-    let (mut app, root) = app();
+    let (mut app, root) = trusted_app();
     for (k, action) in [
         ('o', ApprovalAction::AllowOnce),
         ('d', ApprovalAction::Deny),
@@ -54,7 +62,7 @@ fn all_five_actions_resolve_the_exact_call() {
 
 #[test]
 fn scope_choice_emits_project_and_global() {
-    let (mut app, root) = app();
+    let (mut app, root) = trusted_app();
     open(&mut app, &root);
     assert_eq!(
         keys(&mut app, "gt"),
@@ -138,7 +146,7 @@ fn buttons_and_keyboard_focus_work_and_default_focus_is_deny() {
         app.handle(click(x + 1, y)),
         vec![resolve(
             "t1-c1",
-            ApprovalAction::AllowSource(Scope::Project),
+            ApprovalAction::AllowSource(Scope::Global),
             false
         )]
     );
@@ -735,4 +743,53 @@ fn every_focusable_control_is_drawn_at_the_minimum_size() {
     ] {
         assert!(s.contains(label), "control {label:?} not drawn:\n{s}");
     }
+}
+
+#[test]
+fn untrusted_project_defaults_to_global_scope_for_every_persistent_action() {
+    for (k, action) in [
+        ('t', ApprovalAction::AllowTool(Scope::Global)),
+        ('s', ApprovalAction::AllowSource(Scope::Global)),
+    ] {
+        let (mut app, root) = app();
+        assert!(!app.snapshot().project_trusted);
+        open(&mut app, &root);
+        let shown = screen(&mut app, 100, 30);
+        assert!(shown.contains("applies to all your projects"), "{shown}");
+        assert_eq!(
+            keys(&mut app, &k.to_string()),
+            vec![resolve("t1-c1", action, false)],
+            "key {k}"
+        );
+    }
+    // Allow everything: the confirmation carries the same default scope.
+    let (mut app, root) = app();
+    open(&mut app, &root);
+    assert!(keys(&mut app, "e").is_empty());
+    assert_eq!(
+        keys(&mut app, "y"),
+        vec![resolve(
+            "t1-c1",
+            ApprovalAction::AllowEverything(Scope::Global),
+            true
+        )]
+    );
+}
+
+#[test]
+fn project_scope_stays_selectable_in_an_untrusted_project_and_the_dialog_warns() {
+    let (mut app, root) = app();
+    open(&mut app, &root);
+    keys(&mut app, "p");
+    let shown = screen(&mut app, 100, 30);
+    assert!(shown.contains("settings are not approved"), "{shown}");
+    assert!(!shown.contains("suspends project trust"), "{shown}");
+    assert_eq!(
+        keys(&mut app, "t"),
+        vec![resolve(
+            "t1-c1",
+            ApprovalAction::AllowTool(Scope::Project),
+            false
+        )]
+    );
 }

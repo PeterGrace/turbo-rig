@@ -353,6 +353,33 @@ fn build_host(
     Ok((host, source))
 }
 
+/// Fixed text for a refused approval; never the error's own text, a path or an argument.
+/// The call stays pending after every one of these except a stale or resolved call.
+fn approval_error_text(error: &AppError) -> &'static str {
+    match error {
+        AppError::ProjectUntrusted => {
+            "Project scope needs approved project settings, and this project has none; the call is still waiting. Choose Global (g) or Allow once"
+        }
+        AppError::ConfirmationRequired => {
+            "Allow everything needs its separate confirmation; the call is still waiting"
+        }
+        AppError::ConfigConflict => {
+            "settings changed on disk, so the grant was not saved; reload settings, then try again or Allow once"
+        }
+        AppError::ConfigSaveUncertain => {
+            "the grant may have been saved but could not be confirmed; reload and inspect permissions"
+        }
+        AppError::ConfigIo(_)
+        | AppError::InvalidConfig(_)
+        | AppError::ConfigInputType
+        | AppError::ConfigInputTooLarge => {
+            "the grant could not be saved (settings file problem); the call is still waiting, Allow once still works"
+        }
+        AppError::ApprovalUnavailable => "approval service busy or unavailable; try again",
+        _ => "approval could not be applied; it may be stale or resolved",
+    }
+}
+
 /// The fixed category of a failed configuration change; never the error's own text.
 fn settings_error(error: &AppError) -> SettingsError {
     match error {
@@ -773,13 +800,8 @@ impl Actor {
                 action,
                 confirmation,
             } => {
-                if self
-                    .host
-                    .broker
-                    .resolve(&call, action, confirmation)
-                    .is_err()
-                {
-                    self.error("approval could not be applied; it may be stale or resolved");
+                if let Err(e) = self.host.broker.resolve(&call, action, confirmation) {
+                    self.error(approval_error_text(&e));
                 }
             }
             RuntimeCommand::ReloadConfig => {
