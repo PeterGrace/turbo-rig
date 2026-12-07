@@ -40,11 +40,11 @@ The inspector has two tabs, Changes (proposed and applied diffs) and Tool detail
 | `-` | cancelled or not run |
 | `…` / `.` | running / waiting |
 
-Status never depends on colour alone: the glyph and the status word are always drawn. While calls exist and none is selected, a dim line reads `Click a call or use ↑/↓ to see its details`.
+Status never depends on colour alone: the glyph and the status word are always drawn. While calls exist and none is selected, a dim line reads `Click a call or use ↑/↓ to see its details`. Normally the newest call is selected on arrival, so the hint shows only after the selection has been cleared; the `▸` markers are what show the other rows can be opened.
 
 Keyboard: Tab / Shift+Tab focus the inspector (or click it, or a row), Left/Right switch Changes and Tool details, Up/Down select a call, PageUp/PageDown/Home/End scroll. Clicking a row selects it.
 
-Text colours are chosen against the background they are drawn on (editor, panel or dialog), not a fixed pairing: the first colour of each kind's preference list with a WCAG contrast ratio of at least 4.5:1 (relative luminance from the RGB values) is used, else the highest-contrast one. On the default theme's cyan panel and grey dialogs the status colours therefore fall back to blue or bold black; the glyph and word carry the meaning.
+Text colours are chosen against the background they are drawn on (editor, panel or dialog), not a fixed pairing: the first colour of each kind's preference list with a WCAG contrast ratio of at least 4.5:1 (relative luminance from the RGB values) is used, else the highest-contrast one. On the default theme's cyan panel and grey dialogs the status colours therefore fall back to blue, or black (bold for errors); the glyph and word carry the meaning.
 
 ## Keys
 
