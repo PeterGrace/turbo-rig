@@ -1,0 +1,33 @@
+[package]
+name = "turbo-rig"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
+clap.workspace = true
+crossterm.workspace = true
+futures.workspace = true
+ratatui.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+turbo-rig-core.workspace = true
+turbo-rig-tui.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+oauth2.workspace = true
+rmcp = { workspace = true, features = ["server", "macros", "transport-streamable-http-server"] }
+rustix = { workspace = true, features = ["pty", "termios", "event", "time"] }
+secrecy.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util", "io-std"] }
+tokio-util.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

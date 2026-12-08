@@ -1,2 +1,5 @@
 # Worktree-local agent logs, never task evidence committed as source.
 .agentic/logs/
+/target/
+/.env
+/.turbo-rig/

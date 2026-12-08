@@ -22,6 +22,12 @@ A repository could choose explicit recoverable errors, bounded concurrent tests,
 
 These are examples of concrete, checkable wording, not active repository-wide Rust requirements. Keep unrelated database, frontend, or deployment policy in its own triggered topic instead of growing this file into another global instruction dump.
 
+## Adopted test and OAuth policy
+
+- Use native Rust `#[test]` and `#[tokio::test]` tests, with `proptest` for useful invariants. No Hegel or dylint requirement is implied.
+- Never put credentials in source, project settings, logs, or session history. MCP OAuth tokens may be kept in the OS credential store; if unavailable, use a visibly session-only in-memory fallback, never plaintext project storage.
+- The T01 workspace uses edition 2024, Rust minimum 1.97.1, and the pinned 1.100.0 toolchain. Run the configured `fmt`, `lint`, `test`, `doc`, `deny`, and `build-release` gates through `tools/agentic/gate.sh`; `narrow` runs `cargo test` with literal arguments.
+
 ## Adoption checklist
 
 Before activating the routing entry as repository policy, the maintainer should specify:

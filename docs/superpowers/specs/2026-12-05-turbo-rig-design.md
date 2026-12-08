@@ -126,7 +126,7 @@ trust. In particular, do not auto-launch repository-defined stdio commands, redi
 load repository prompts into Auto, or adopt always-allow rules before approval.
 
 Settings writes and persistent grants have an explicit Project/Global scope choice, defaulting
-to Project. A change made through the trusted settings UI updates its trust record. Approval
+to Project. A project save invalidates trust; a separately consented approval updates its trust record. Approval
 UI inputs are not agent tools; the coding agent cannot grant itself permissions by editing files.
 Recheck trusted configuration before every tool-policy decision and hold changes until the
 current turn is stopped or completed. Any out-of-band modification to project settings, prompts,
@@ -137,6 +137,8 @@ trusted digest matches. Store the trust record outside the repository. This prev
 repository edits from self-authorizing through the configuration loader, not a hostile process
 with the same user's filesystem authority: unrestricted shell access can tamper with user state,
 and this design does not claim resistance to that or OS confinement.
+
+> **Corrected (issue #5).** 2026-12-05: Harness saves serialize using a bounded lock, recheck the loaded generation and current disk digest, preserve an owner-private recoverable previous version, and atomically replace one file. Non-cooperating editors do not take this lock and can race the final check and rename or replace a directory after the final identity check; this is not a filesystem compare-and-swap guarantee. The user explicitly approved this boundary. Project saves require separate explicit approval of the resulting digest; neither a save nor recovery auto-approves project configuration.
 
 Model provider identity and tool source identity are separate. A tool identity includes source
 kind, stable source ID, and tool name; source grants bind to an endpoint/launch-config fingerprint.
@@ -285,6 +287,21 @@ Shell receives explicit cwd, timeout, and output bounds, runs in an owned proces
 sanitized output, and reports exit/timeout/cancel separately. Shell can access the host beyond the
 project and is not a confinement boundary. Escape terminal control sequences from external output
 before rendering. File or command failures become structured tool results the model can handle.
+
+**Accepted T04 boundaries (2026-12-05, issue #7):** If the OS cannot confirm leader/group
+ownership before TERM or KILL, stop unsafe numeric group signalling. Prominently report
+`cleanup_uncertain`, retain the structured result, and drain the worker within a bound; surviving
+descendants may require operator intervention. Never claim successful cleanup or automatically
+replay the command. Unconditional cleanup under lost ownership is not required. Force persistent
+wait errors through the real execution path at both stages with an owned descendant and an
+unrelated process, verify residual state and safety, then clean only fixture-owned processes.
+
+Search/glob ignore filtering is a convenience, not a security boundary. Matchers and digests must
+use the same captured bytes; record and revalidate effective system/global/repository/worktree
+Git config, global excludes, and `info/exclude` absence/presence (unsupported config fails
+closed). Earlier capture-to-parse and missing-input revalidation gaps are bugs, not accepted
+limits. Only the unavoidable final-validation-to-return race with noncooperating writers is
+accepted; do not claim transactional ignore security.
 
 Use Rig's streamed agent/tool loop with a configurable turn/tool budget. On context exhaustion,
 stop with a recoverable error; automatic lossy compaction is out of scope. Do not resend uncertain

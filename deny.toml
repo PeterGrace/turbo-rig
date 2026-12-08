@@ -1,0 +1,20 @@
+[advisories]
+version = 2
+# rmcp 3.9 and oauth2 5 require chrono; no maintained replacement is available
+# within the approved dependency stack. Reassess when either dependency changes.
+ignore = ["RUSTSEC-2026-0543"]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = ["Apache-2.0", "MIT", "Unicode-3.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "CDLA-Permissive-2.0", "BSL-1.0"]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/PeterGrace/ratatui-turbovision"]
