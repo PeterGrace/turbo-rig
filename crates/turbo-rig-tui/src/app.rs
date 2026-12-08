@@ -1719,6 +1719,15 @@ impl TuiApp {
             for tool in &mut self.tools {
                 tool.viewed = true;
             }
+            // Tab mode shows one pane. Focus kept on the other, hidden one would send the
+            // keys to what cannot be seen. The prompt keeps focus.
+            if self.focus != Focus::Prompt && self.layout(self.size).mode == InspectorMode::Tabs {
+                self.focus = if self.tab == Tab::Conversation {
+                    Focus::Conversation
+                } else {
+                    Focus::Inspector
+                };
+            }
         } else if self.focus == Focus::Inspector {
             self.focus = Focus::Conversation;
         }
@@ -2079,8 +2088,20 @@ impl TuiApp {
                         Some(Target::Pane(Focus::Inspector) | Target::ToolRow(_)) => {
                             self.scroll_inspector(up, WHEEL_LINES);
                         }
-                        Some(Target::Pane(Focus::Conversation)) => {
+                        Some(Target::Pane(Focus::Conversation) | Target::ConversationTool(_)) => {
                             self.scroll_conversation(up, WHEEL_LINES);
+                        }
+                        // The shared border belongs to both panes: scroll the one it is in.
+                        Some(Target::Divider) => {
+                            if self
+                                .layout(self.size)
+                                .inspector
+                                .is_some_and(|r| r.contains(position))
+                            {
+                                self.scroll_inspector(up, WHEEL_LINES);
+                            } else {
+                                self.scroll_conversation(up, WHEEL_LINES);
+                            }
                         }
                         _ => {}
                     },

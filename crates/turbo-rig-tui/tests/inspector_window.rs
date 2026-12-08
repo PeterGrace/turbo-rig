@@ -634,3 +634,74 @@ fn the_divider_is_drawn_as_border_cells_in_both_docks() {
         }
     }
 }
+
+fn two_tools(app: &mut TuiApp) {
+    app.update(RuntimeEvent::TurnStarted(TurnId(1))).unwrap();
+    for call in ["t1-c1", "t1-c2"] {
+        app.update(RuntimeEvent::ToolProposed {
+            turn: TurnId(1),
+            call: id(call),
+            tool: "read_file".into(),
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn showing_the_inspector_again_in_tab_mode_keeps_the_arrows_on_the_visible_tab() {
+    let (mut app, _) = app();
+    two_tools(&mut app);
+    type_str(&mut app, "a");
+    app.handle(keym(KeyCode::Enter, KeyModifiers::ALT));
+    type_str(&mut app, "b");
+    screen(&mut app, 62, 20);
+    app.handle(alt('3'));
+    app.handle(key(KeyCode::F(6)));
+    app.handle(key(KeyCode::F(6)));
+    let s = screen(&mut app, 62, 20);
+    assert!(
+        s.contains("Tool details") && s.contains("\u{25be} . read_file t1-c1"),
+        "{s}"
+    );
+    app.handle(key(KeyCode::Down));
+    let s = screen(&mut app, 62, 20);
+    assert!(
+        s.contains("\u{25be} . read_file t1-c2"),
+        "the arrow moved the displayed inspector's selection:\n{s}"
+    );
+}
+
+#[test]
+fn showing_the_inspector_keeps_prompt_focus() {
+    let (mut app, _) = app();
+    screen(&mut app, W, H);
+    app.handle(key(KeyCode::F(6)));
+    app.handle(key(KeyCode::F(6)));
+    assert!(
+        screen_cursor(&mut app, W, H).1.is_some(),
+        "prompt still focused"
+    );
+}
+
+#[test]
+fn the_wheel_over_a_tool_row_or_the_divider_scrolls_the_conversation() {
+    let (mut app, _) = app();
+    for i in 0..300 {
+        app.update(RuntimeEvent::AssistantMessage {
+            turn: TurnId(1),
+            text: format!("line number {i}"),
+        })
+        .unwrap();
+    }
+    two_tools(&mut app);
+    let s = shown(&mut app);
+    assert!(!s.contains("scrolled up"), "{s}");
+    let (x, y) = find(&s, "[tool] read_file t1-c2").unwrap();
+    app.handle(wheel(x + 2, y, true));
+    let s = shown(&mut app);
+    assert!(s.contains("scrolled up 3"), "wheel over a [tool] row:\n{s}");
+    // The shared border's conversation side scrolls the conversation too.
+    app.handle(wheel(71, MID as u16, true));
+    let s = shown(&mut app);
+    assert!(s.contains("scrolled up 6"), "wheel over the divider:\n{s}");
+}
