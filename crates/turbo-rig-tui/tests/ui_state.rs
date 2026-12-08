@@ -227,3 +227,154 @@ fn a_failed_save_is_reported_in_the_status_row_and_changes_nothing_else() {
         "the change still applies for this run"
     );
 }
+
+fn saved(dir: &Path) -> InspectorLayout {
+    UiStateStore::new(dir).load().layout
+}
+
+/// A cell on the divider, as the app draws it at `w` x `h`.
+fn grab(app: &mut TuiApp, w: u16, h: u16) -> (u16, u16) {
+    screen(app, w, h);
+    app.divider_cell().expect("split")
+}
+
+#[test]
+fn f6_during_a_drag_hides_and_saves_hidden_and_a_later_release_is_harmless() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_with(dir.path());
+    let (x, y) = grab(&mut app, 120, 30);
+    app.handle(click(x, y));
+    app.handle(drag(x - 20, y));
+    assert!(app.is_adjusting());
+    app.handle(key(KeyCode::F(6)));
+    let s = screen(&mut app, 120, 30);
+    assert!(!s.contains("Tool details") && !s.contains("Changes"), "{s}");
+    assert!(!app.inspector_layout().visible);
+    assert!(!app.is_adjusting());
+    assert_eq!(saved(dir.path()), app.inspector_layout());
+    assert_eq!(app.inspector_layout().right_fraction, 600, "drag undone");
+    app.handle(release(x - 20, y));
+    assert!(!app.inspector_layout().visible);
+    assert_eq!(saved(dir.path()), app.inspector_layout());
+}
+
+#[test]
+fn a_dock_change_or_reset_during_a_drag_ends_it_first_and_agrees_with_the_file() {
+    for entry in ['b', 'e'] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(dir.path());
+        let (x, y) = grab(&mut app, 120, 30);
+        app.handle(click(x, y));
+        app.handle(drag(x - 20, y));
+        app.handle(alt('w'));
+        app.handle(ch(entry));
+        assert!(!app.is_adjusting());
+        app.handle(release(x - 20, y));
+        assert_eq!(saved(dir.path()), app.inspector_layout(), "entry {entry}");
+        assert!(app.inspector_layout().visible);
+        assert_eq!(app.inspector_layout().right_fraction, 600);
+    }
+}
+
+#[test]
+fn f6_or_a_dock_change_in_resize_mode_leaves_memory_and_file_in_agreement() {
+    for follow in [KeyCode::F(6), KeyCode::Char('b')] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with(dir.path());
+        screen(&mut app, 120, 30);
+        app.handle(keym(KeyCode::F(5), KeyModifiers::CONTROL));
+        app.handle(key(KeyCode::Left));
+        assert!(app.is_adjusting());
+        app.handle(key(follow));
+        app.handle(key(KeyCode::Esc));
+        screen(&mut app, 120, 30);
+        assert!(!app.is_adjusting());
+        assert_eq!(saved(dir.path()), app.inspector_layout(), "{follow:?}");
+    }
+}
+
+mod agreement {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        F6,
+        Dock(char),
+        Reset,
+        Press,
+        Move(i16),
+        Release,
+        CtrlF5,
+        Arrow(bool),
+        Enter,
+        Esc,
+        Resize(u16, u16),
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            Just(Op::F6),
+            prop_oneof![Just('r'), Just('b')].prop_map(Op::Dock),
+            Just(Op::Reset),
+            Just(Op::Press),
+            (-30i16..30).prop_map(Op::Move),
+            Just(Op::Release),
+            Just(Op::CtrlF5),
+            any::<bool>().prop_map(Op::Arrow),
+            Just(Op::Enter),
+            Just(Op::Esc),
+            (60u16..160, 16u16..40).prop_map(|(w, h)| Op::Resize(w, h)),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        #[test]
+        fn the_saved_state_equals_the_preference_whenever_nothing_is_being_adjusted(
+            ops in proptest::collection::vec(op(), 1..30),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = app_with(dir.path());
+            let (mut w, mut h) = (120, 30);
+            screen(&mut app, w, h);
+            let mut at = (0, 0);
+            for op in ops {
+                match op {
+                    Op::F6 => { app.handle(key(KeyCode::F(6))); }
+                    Op::Dock(c) => { app.handle(alt('w')); app.handle(ch(c)); }
+                    Op::Reset => { app.handle(alt('w')); app.handle(ch('e')); }
+                    Op::Press => {
+                        if let Some((x, y)) = app.divider_cell() {
+                            at = (x, y);
+                            app.handle(click(x, y));
+                        }
+                    }
+                    Op::Move(d) => {
+                        let x = at.0.saturating_add_signed(d);
+                        app.handle(drag(x, at.1.saturating_add_signed(d)));
+                    }
+                    Op::Release => { app.handle(release(at.0, at.1)); }
+                    Op::CtrlF5 => { app.handle(keym(KeyCode::F(5), KeyModifiers::CONTROL)); }
+                    Op::Arrow(left) => {
+                        app.handle(key(if left { KeyCode::Left } else { KeyCode::Up }));
+                    }
+                    Op::Enter => { app.handle(key(KeyCode::Enter)); }
+                    Op::Esc => { app.handle(key(KeyCode::Esc)); }
+                    Op::Resize(nw, nh) => {
+                        (w, h) = (nw, nh);
+                        app.handle(crossterm::event::Event::Resize(w, h));
+                    }
+                }
+                screen(&mut app, w, h);
+                if !app.is_adjusting() {
+                    prop_assert_eq!(
+                        UiStateStore::new(dir.path()).load().layout,
+                        app.inspector_layout(),
+                        "after {:?}", op
+                    );
+                }
+            }
+        }
+    }
+}

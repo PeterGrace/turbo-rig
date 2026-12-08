@@ -315,6 +315,21 @@ impl TuiApp {
         self.inspector
     }
 
+    /// True while a drag or keyboard resize holds a split size not yet committed.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_adjusting(&self) -> bool {
+        self.resize.is_some() || self.drag.is_some()
+    }
+
+    /// A cell on the drawn divider, when the layout is split.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn divider_cell(&self) -> Option<(u16, u16)> {
+        let d = self.layout(self.size).divider?;
+        Some((d.x, d.y + d.height / 2))
+    }
+
     /// How the inspector is arranged at the current terminal size.
     #[must_use]
     pub fn inspector_mode(&self) -> InspectorMode {
@@ -1452,6 +1467,7 @@ impl TuiApp {
             }
             Some(MenuAction::ToggleInspector) => self.set_visible(!self.inspector.visible),
             Some(MenuAction::Dock(dock)) => {
+                self.cancel_adjust();
                 self.inspector.dock = dock;
                 self.commit_layout();
                 self.sync_layout();
@@ -1463,6 +1479,7 @@ impl TuiApp {
                     InspectorMode::Bottom => Dock::Bottom,
                     _ => self.inspector.dock,
                 };
+                self.cancel_adjust();
                 self.inspector.reset_split(dock);
                 self.commit_layout();
             }
@@ -1718,6 +1735,7 @@ impl TuiApp {
     /// Show or hide the inspector. Nothing is discarded; hiding moves focus off it, showing
     /// counts every change as seen.
     fn set_visible(&mut self, visible: bool) {
+        self.cancel_adjust();
         self.inspector.visible = visible;
         if visible {
             for tool in &mut self.tools {
@@ -1802,12 +1820,14 @@ impl TuiApp {
         }
     }
 
-    /// End keyboard resize or a drag, restoring the layout it began with.
+    /// End keyboard resize or a drag, restoring only the split sizes it began with. Visibility
+    /// and dock are never touched here: a layout change must call this first, then apply itself.
     fn cancel_adjust(&mut self) {
         let resize = self.resize.take();
         let drag = self.drag.take();
         if let Some(original) = resize.or(drag.map(|d| d.original)) {
-            self.inspector = original;
+            self.inspector.right_fraction = original.right_fraction;
+            self.inspector.bottom_fraction = original.bottom_fraction;
         }
     }
 
