@@ -11,7 +11,8 @@ Opened by an auth-only event (`TuiApp::auth_event`, fed from `RuntimeHandle::tak
 | Piece | Where |
 | --- | --- |
 | State, input handling, modal stack, hit map | `turbo-rig-tui/src/app.rs` |
-| Pure layout (`compute`) | `layout.rs` |
+| Pure layout (`compute`, `arrange`, `InspectorLayout`) | `layout.rs` |
+| Inspector layout persistence (`UiStateStore`) | `ui_state.rs` |
 | Drawing with `ratatui-turbovision` windows, menus, buttons and status bar | `render.rs` |
 | Approval dialog and dangerous-mode confirmation | `dialogs/approval.rs` |
 | Management dialogs: model picker, MCP manager, settings, permissions, and their shared sheet and field form | `dialogs/{models,mcp,settings,permissions,form}.rs`, `dialogs/mod.rs` |
@@ -25,7 +26,53 @@ Opened by an auth-only event (`TuiApp::auth_event`, fed from `RuntimeHandle::tak
 
 ## Layout
 
-At least 100 columns: conversation (3/5) and inspector (2/5) side by side. Narrower: one pane with a tab row (`Alt+1` Conversation, `Alt+2` Changes, `Alt+3` Tools). Below 60x20 only a resize prompt is shown. Below the panes: prompt, status row (model, project, MCP, turn, activity, tokens; see Status bar below) and a key-hint row with `[Ask]` or `[ALL]`. Dangerous mode adds a banner.
+Below the menu bar the body holds the conversation and, unless hidden, the inspector; below it are the prompt, the status row (model, project, MCP, turn, activity, tokens; see Status bar below) and a key-hint row with `[Ask]` or `[ALL]`. Those rows always span the full width. Dangerous mode adds a banner. Below 60x20 only a resize prompt is shown.
+
+What you choose is the *preferred* layout: shown or hidden, docked right or bottom, and one split fraction per dock (default 60/40, conversation first). `layout::arrange` fits it to the body and returns the effective arrangement (pane rectangles, divider, mode); drawing and the mouse hit map both use that one result.
+
+| Fits | Mode |
+| --- | --- |
+| Right dock and body at least 64 columns (40 + 24) and 8 rows | side by side, vertical divider |
+| otherwise, body at least 14 rows (8 + 6) and 40 columns | inspector under the conversation, horizontal divider |
+| otherwise | one pane with a tab row (`Alt+1` Conversation, `Alt+2` Changes, `Alt+3` Tools) |
+
+A bottom preference skips the first row: if it does not fit, the screen uses tabs. The conversation never gets fewer than 40 columns or 8 rows, nor the inspector fewer than 24 columns or 6 rows; a split is clamped to that. A fallback never changes the preference, so enlarging the terminal restores it. (This replaces the old fixed 100-column threshold: side by side now starts at 64 columns.)
+
+### Window menu
+
+`Alt+W` (between Settings and Help):
+
+| Item | Key | Meaning |
+| --- | --- | --- |
+| `√ Changes / Tool details` | F6 | Show or hide the inspector; the check is shown while visible |
+| `• Dock right` / `○ Dock bottom` | | Radio pair: vertical or horizontal split |
+| `Resize split...` | Ctrl+F5 | Keyboard resize; disabled while the inspector is hidden or in tab mode |
+| `Reset split size` | | 60/40 for the dock in use |
+
+### Resizing
+
+- Mouse: the two border lines the panes share are the divider. Press on it, drag (the split follows live) and release to keep the size.
+- Keyboard: `Ctrl+F5` or Window > Resize split enters resize mode. Arrow keys along the split (Left/Right docked right, Up/Down docked bottom) move the divider one cell, Shift+arrow five. Enter keeps the change, Esc restores the size from before. The status row lists these keys and no other input is delivered (typing, focus, menus, mouse and paste are ignored; Ctrl+Q still exits). An approval or sign-in dialog arriving ends the mode and restores the size, as does a terminal resize that removes the split.
+- Each dock keeps its own fraction, so switching dock restores that dock's last size.
+
+### Hiding
+
+Hiding discards no tool event or change; showing it again restores the tab and selection. Focus leaves a hidden inspector for the conversation and Tab / Shift+Tab skip it. Opening a tool call from the conversation (click its `[tool]` row) or choosing Alt+2 / Alt+3 shows it again. While hidden, the status row shows `Δ n` for changes (diff previews) not yet viewed; it clears when the inspector is shown.
+
+### `ui-state.toml`
+
+The preference lives in `<config dir>/ui-state.toml` (default `~/.config/turbo-rig/`; the `--config-dir` option and `XDG_CONFIG_HOME` apply as for the settings). It is per-user interface state, separate from settings and not subject to project trust.
+
+```toml
+version = 1
+[inspector]
+visible = true
+dock = "right"          # or "bottom"
+right_fraction = 600    # conversation share of the width, in thousandths
+bottom_fraction = 600   # conversation share of the height
+```
+
+It is written atomically (temporary file, sync, rename) only when a change is committed: toggle, dock, reset, Enter in resize mode, or releasing a drag, and only if it differs from what was saved. A missing file means the defaults (visible, dock right, 60/40). An unreadable, corrupt, oversized (over 16 KiB), out-of-range or unknown-version file also gives the defaults, plus a fixed warning in the status row; it never blocks startup and is replaced only by the next committed change. A failed write shows `layout not saved: <reason>` and the change still applies for the session.
 
 ## Status bar
 
@@ -71,11 +118,13 @@ Text colours are chosen against the background they are drawn on (editor, panel 
 | Enter / Alt+Enter, Ctrl+J | Send / new line |
 | Esc | Cancel the running turn (never exits) |
 | Ctrl+Q, Ctrl+C | Exit (shuts the runtime down) |
-| F1, F2, F3, F4, F10, Alt+P/S/M/C/T/H | Help, Model menu (F2 again: model picker), MCP manager, Permissions, menu bar, menus |
-| Tab, Shift+Tab | Move focus |
+| F1, F2, F3, F4, F10, Alt+P/S/M/C/T/W/H | Help, Model menu (F2 again: model picker), MCP manager, Permissions, menu bar, menus (W is Window) |
+| F6 | Show or hide the inspector |
+| Ctrl+F5 | Resize the split with the keyboard |
+| Tab, Shift+Tab | Move focus (skips a hidden inspector) |
 | PageUp/PageDown, wheel | Scroll the focused pane |
 
-Menus: Project (Reload settings), Session (New session, Cancel turn, then Resume and Delete entries for up to six other saved sessions of this project, titled by their first message, then Exit), Model (configured models), Help (Keys). MCP lists, for each server configured for OAuth, `Sign in: <server>` when no credentials are stored (or the stored ones were rejected) and `Sign out: <server>` when they are, from configuration and stored state rather than failures seen this run (otherwise a disabled "No server needs sign-in"); `Manage servers...` (F3) is always its last entry. Model ends with `Browse models...` (F2 again opens it too). Settings has `Edit settings...` and `Permissions...` (F4). Only actions with working commands are bound.
+Menus: Project (Reload settings), Session (New session, Cancel turn, then Resume and Delete entries for up to six other saved sessions of this project, titled by their first message, then Exit), Model (configured models), Window (inspector toggle, dock, resize, reset; see Layout), Help (Keys). MCP lists, for each server configured for OAuth, `Sign in: <server>` when no credentials are stored (or the stored ones were rejected) and `Sign out: <server>` when they are, from configuration and stored state rather than failures seen this run (otherwise a disabled "No server needs sign-in"); `Manage servers...` (F3) is always its last entry. Model ends with `Browse models...` (F2 again opens it too). Settings has `Edit settings...` and `Permissions...` (F4). Only actions with working commands are bound.
 
 ## Management dialogs
 

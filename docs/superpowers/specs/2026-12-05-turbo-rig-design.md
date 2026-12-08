@@ -322,7 +322,7 @@ hit testing. turbo-rig owns focus, events, stacking, and interaction; the widget
 window manager or event loop. Proposed first layout (not a full editor):
 
 ```text
- Project   Session   Model   MCP   Settings   Help
+ Project   Session   Model   MCP   Settings   Window   Help
 + Conversation ----------------+ Changes / Tool details --------+
 | streamed assistant/user text | selected diff, call or output   |
 | approval events and reasons  |                                  |
@@ -332,10 +332,26 @@ window manager or event loop. Proposed first layout (not a full editor):
  F1 Help  F2 Models  F3 MCP  F4 Permissions  Esc Cancel  [Ask/Auto/ALL]
 ```
 
-Conversation is primary; the right inspector has Changes and Tools tabs. On narrow terminals,
-use one primary pane with inspector tabs instead of overlapping unreadable columns. Support
-keyboard navigation, Tab/Shift-Tab focus, menu accelerators, scrollback, and basic mouse hits.
-A resize updates both rendering and hit regions; too-small screens show a resize prompt.
+Conversation is primary; the inspector (Changes and Tools tabs) is a window the user can show or
+hide (F6), dock right or bottom, and resize. Menus are Project, Session, Model, MCP, Settings,
+Window, Help; Window holds the inspector toggle, the dock choice, `Resize split...` (Ctrl+F5) and
+`Reset split size`. What the user chose is the *preferred* layout (visible, dock, and a split
+fraction per dock, default 60/40); one pure function fits it to the terminal and returns the
+effective arrangement (pane rectangles, the divider and a mode: split right, split bottom, tabs or
+hidden) that both drawing and hit maps use. The conversation keeps at least 40 columns or 8 rows
+and the inspector at least 24 columns or 6 rows. A right dock that cannot meet both column
+minimums falls back to bottom, and a bottom dock that cannot meet both row minimums falls back to
+one primary pane with inspector tabs; a fallback never changes the preference, so a larger
+terminal restores it. The divider resizes by mouse drag or keyboard resize mode (arrows move one
+cell, Shift+arrow five, Enter keeps, Esc restores; no other input is delivered meanwhile). Hiding
+discards nothing: focus leaves the inspector, Tab skips it, opening a tool event shows it again,
+and the status row counts changes not yet viewed. The preference is per-user UI state in
+`ui-state.toml` beside the settings (versioned, written atomically on committed changes only; a
+missing, unreadable or unknown-version file gives the defaults and a status warning, never a
+failed start). Support keyboard navigation, Tab/Shift-Tab focus, menu accelerators, scrollback,
+and basic mouse hits.
+A terminal resize updates both rendering and hit regions; too-small screens (below 60x20) show a
+resize prompt.
 Modals block background input. OAuth callback fields use bracketed paste and do not enter prompt
 history. Settings/MCP/model dialogs must perform real operations, not placeholder actions.
 

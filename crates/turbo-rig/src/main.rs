@@ -108,6 +108,7 @@ fn run(cli: &Cli) -> Result<(), AppError> {
     let cli_overrides = CliOverrides::default();
     let snapshot = ConfigLoader::load(&paths, &env, &cli_overrides)?;
     logging::init_private_log(&paths.global)?;
+    let ui_state = turbo_rig_tui::UiStateStore::new(&paths.global);
     tracing::info!("starting turbo-rig");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -148,7 +149,7 @@ fn run(cli: &Cli) -> Result<(), AppError> {
                 let _ = handle.shutdown().await;
             }
         });
-        let result = terminal::run_tui(snapshot, handle.clone(), receiver).await;
+        let result = terminal::run_tui(snapshot, handle.clone(), receiver, ui_state).await;
         watcher.abort();
         let _ = handle.shutdown().await;
         result

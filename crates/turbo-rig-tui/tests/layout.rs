@@ -22,10 +22,40 @@ fn wide_layout_shows_menu_panes_prompt_status_and_mode() {
     assert!(ix > cx);
 }
 
+/// A two-row prompt leaves 13 body rows at 62x20: too few for a bottom dock (8 + 6) and too
+/// narrow for a right one (40 + 24), so the screen falls back to tabs.
+fn tabbed_app() -> turbo_rig_tui::TuiApp {
+    let (mut app, _) = app();
+    type_str(&mut app, "a");
+    app.handle(keym(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::ALT,
+    ));
+    type_str(&mut app, "b");
+    app
+}
+
 #[test]
-fn narrow_layout_uses_one_pane_with_tabs() {
+fn eighty_columns_now_split_side_by_side() {
     let (mut app, _) = app();
     let s = screen(&mut app, 80, 24);
+    assert!(
+        s.contains("Conversation") && s.contains("Tool details"),
+        "{s}"
+    );
+    assert!(
+        !s.contains("1 Conversation"),
+        "no tabs when a split fits:\n{s}"
+    );
+    let (cx, cy) = find(&s, "Conversation").unwrap();
+    let (ix, iy) = find(&s, "Tool details").unwrap();
+    assert!(ix > cx && cy == iy, "{s}");
+}
+
+#[test]
+fn narrow_layout_uses_one_pane_with_tabs() {
+    let mut app = tabbed_app();
+    let s = screen(&mut app, 62, 20);
     assert!(
         s.contains("1 Conversation") && s.contains("2 Changes") && s.contains("3 Tools"),
         "{s}"
@@ -37,7 +67,7 @@ fn narrow_layout_uses_one_pane_with_tabs() {
     // Selecting the Tools tab swaps the primary pane.
     let (x, y) = find(&s, "3 Tools").unwrap();
     app.handle(click(x + 1, y));
-    let s = screen(&mut app, 80, 24);
+    let s = screen(&mut app, 62, 20);
     assert!(s.contains("Tool details"), "{s}");
     assert!(s.contains("No tool calls yet"), "{s}");
 }
@@ -57,19 +87,19 @@ fn too_small_terminal_shows_resize_prompt_and_blocks_clicks() {
 
 #[test]
 fn resize_refreshes_the_hit_map() {
-    let (mut app, _) = app();
+    let mut app = tabbed_app();
     let wide = screen(&mut app, 120, 30);
     let (tx, ty) = find(&wide, "3 Tools").unwrap();
-    // Shrink to the narrow layout. Until the next render, stale regions must not act.
-    app.handle(crossterm::event::Event::Resize(80, 24));
+    // Shrink to the tabbed layout. Until the next render, stale regions must not act.
+    app.handle(crossterm::event::Event::Resize(62, 20));
     app.handle(click(tx + 1, ty));
-    let narrow = screen(&mut app, 80, 24);
+    let narrow = screen(&mut app, 62, 20);
     assert!(narrow.contains("1 Conversation"), "{narrow}");
     // The narrow layout's tab row now answers clicks at its own position.
     let (nx, ny) = find(&narrow, "2 Changes").unwrap();
     assert_ne!((nx, ny), (tx, ty), "layout moved");
     app.handle(click(nx + 1, ny));
-    let s = screen(&mut app, 80, 24);
+    let s = screen(&mut app, 62, 20);
     assert!(s.contains("No proposed or applied changes yet"), "{s}");
     // And back out: the wide hit map is rebuilt for the larger screen.
     app.handle(crossterm::event::Event::Resize(120, 30));

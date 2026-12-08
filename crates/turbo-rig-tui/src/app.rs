@@ -34,9 +34,10 @@ use crate::{
         settings::SettingsDialog,
     },
     input::Editor,
-    layout::{self, Layout},
+    layout::{self, Dock, InspectorLayout, InspectorMode, Layout},
     render::LineKind,
     text::{sanitize, truncate_bytes},
+    ui_state::UiStateStore,
 };
 
 /// Bounds on what the view retains; older material is evicted.
@@ -70,7 +71,7 @@ pub enum Focus {
 /// A pane selectable by tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
-    /// Conversation (narrow layouts only).
+    /// Conversation (tab mode only).
     Conversation,
     /// Proposed and applied changes.
     Changes,
@@ -93,6 +94,10 @@ pub enum Target {
     Tab(Tab),
     /// A row of the tool list.
     ToolRow(usize),
+    /// A tool call in the conversation; opens it in the inspector.
+    ConversationTool(usize),
+    /// The border the conversation and inspector share; drag to resize.
+    Divider,
     /// Focus slot of the approval dialog (buttons and scope).
     ApprovalSlot(usize),
     /// Button of the dangerous confirmation.
@@ -133,6 +138,8 @@ pub(crate) struct ToolEntry {
     pub output: String,
     pub truncated: bool,
     pub preview: Option<String>,
+    /// The change (preview) was shown, or arrived while the inspector was visible.
+    pub viewed: bool,
 }
 
 pub(crate) enum Modal {
@@ -170,6 +177,10 @@ pub(crate) enum MenuAction {
     SignOut(ServerId),
     ResumeSession(SessionId),
     DeleteSession(SessionId),
+    ToggleInspector,
+    Dock(Dock),
+    ResizeSplit,
+    ResetSplit,
 }
 
 pub(crate) struct MenuEntry {
@@ -180,16 +191,28 @@ pub(crate) struct MenuEntry {
 }
 
 /// Menu titles with `~` marking the mnemonic.
-pub(crate) const MENUS: [&str; 6] = [
+pub(crate) const MENUS: [&str; 7] = [
     "~Project",
     "~Session",
     "~Model",
     "M~CP",
     "Se~ttings",
+    "~Window",
     "~Help",
 ];
-const MENU_KEYS: [char; 6] = ['p', 's', 'm', 'c', 't', 'h'];
+const MENU_KEYS: [char; 7] = ['p', 's', 'm', 'c', 't', 'w', 'h'];
 const MODEL_MENU: usize = 2;
+const WINDOW_MENU: usize = 5;
+/// Cells a Shift+arrow moves the divider in resize mode.
+const BIG_STEP: i32 = 5;
+
+/// A mouse drag of the divider: the layout to restore if it is abandoned, and where in the
+/// border the pointer grabbed it.
+#[derive(Clone, Copy)]
+struct Drag {
+    original: InspectorLayout,
+    grab: i32,
+}
 
 enum Top {
     OAuth,
@@ -259,9 +282,43 @@ pub struct TuiApp {
     terminal_output: Vec<u8>,
     quit: bool,
     pub(crate) activity: crate::activity::Activity,
+    /// What the user chose for the inspector; the effective layout is derived from it.
+    pub(crate) inspector: InspectorLayout,
+    /// The preference last written (or loaded), to write only real changes.
+    saved_layout: InspectorLayout,
+    ui_store: Option<UiStateStore>,
+    /// A fixed message for the status row about the saved layout.
+    pub(crate) ui_warning: Option<String>,
+    /// Keyboard resize mode, holding the layout to restore on Esc.
+    pub(crate) resize: Option<InspectorLayout>,
+    drag: Option<Drag>,
 }
 
 impl TuiApp {
+    /// Keep the inspector layout in this store: load it now, save it on each committed change.
+    /// Without a store the layout lives only for this run.
+    #[must_use]
+    pub fn with_ui_state(mut self, store: UiStateStore) -> Self {
+        let loaded = store.load();
+        self.inspector = loaded.layout;
+        self.saved_layout = loaded.layout;
+        self.ui_warning = loaded.warning.map(str::to_string);
+        self.ui_store = Some(store);
+        self
+    }
+
+    /// The inspector layout the user chose (what is saved), not what fits right now.
+    #[must_use]
+    pub fn inspector_layout(&self) -> InspectorLayout {
+        self.inspector
+    }
+
+    /// How the inspector is arranged at the current terminal size.
+    #[must_use]
+    pub fn inspector_mode(&self) -> InspectorMode {
+        self.layout(self.size).mode
+    }
+
     /// Use this system clipboard for copy actions (the default has none).
     #[must_use]
     pub fn with_clipboard(mut self, clipboard: Box<dyn Clipboard>) -> Self {
@@ -344,6 +401,12 @@ impl TuiApp {
             terminal_output: Vec::new(),
             quit: false,
             activity: crate::activity::Activity::default(),
+            inspector: InspectorLayout::default(),
+            saved_layout: InspectorLayout::default(),
+            ui_store: None,
+            ui_warning: None,
+            resize: None,
+            drag: None,
         };
         app.note("turbo-rig ready. Type a request and press Enter; F1 shows the keys.");
         if snapshot.unapplied_project.is_some() {
@@ -429,7 +492,7 @@ impl TuiApp {
         self.push(EntryKind::Note, text);
     }
 
-    fn tool_index(&self, call: &CallId) -> Option<usize> {
+    pub(crate) fn tool_index(&self, call: &CallId) -> Option<usize> {
         self.tools.iter().rposition(|t| &t.call == call)
     }
 
@@ -530,6 +593,7 @@ impl TuiApp {
                     output: String::new(),
                     truncated: false,
                     preview: None,
+                    viewed: false,
                 });
                 if self.selected_tool.is_none() {
                     self.selected_tool = Some(self.tools.len() - 1);
@@ -755,6 +819,7 @@ impl TuiApp {
                     output: sanitize(truncate_bytes(&content, MAX_TOOL_OUTPUT)),
                     truncated: content.len() > MAX_TOOL_OUTPUT,
                     preview: None,
+                    viewed: false,
                 });
                 self.push(EntryKind::Tool(call), "");
             }
@@ -774,6 +839,8 @@ impl TuiApp {
             });
             return;
         }
+        // A resize in progress must not be left holding the keyboard under a dialog.
+        self.cancel_adjust();
         // A menu or help window must not sit under (or be mistaken for) the dialog.
         self.modals
             .retain(|m| matches!(m, Modal::Confirm(_) | Modal::OAuth(_)));
@@ -794,10 +861,12 @@ impl TuiApp {
             return;
         };
         let view = ProposalView::new(proposal, &self.project_root);
+        let seen = self.inspector.visible;
         if let Some(preview) = view.preview.clone()
             && let Some(tool) = self.tool_mut(call)
         {
             tool.preview = Some(preview);
+            tool.viewed = seen;
         }
         if let Some(pending) = self.approvals.iter_mut().find(|p| &p.call == call) {
             pending.view = Some(view);
@@ -856,6 +925,7 @@ impl TuiApp {
 
     fn resize(&mut self, w: u16, h: u16) {
         self.size = Rect::new(0, 0, w, h);
+        self.sync_layout();
         // Stale regions must not receive clicks before the next render rebuilds them.
         self.hits.clear(self.size);
     }
@@ -903,6 +973,11 @@ impl TuiApp {
             if key.code == KeyCode::Esc && key.kind == KeyEventKind::Press {
                 self.cancel_turn();
             }
+            return;
+        }
+        self.sync_layout();
+        if self.resize.is_some() {
+            self.resize_key(key);
             return;
         }
         match self.top() {
@@ -965,6 +1040,7 @@ impl TuiApp {
     pub fn auth_event(&mut self, event: AuthEvent) {
         match event {
             AuthEvent::SignInReady { server, pending } => {
+                self.cancel_adjust();
                 self.set_oauth(&server, false);
                 self.modals.retain(|m| !matches!(m, Modal::OAuth(_)));
                 self.modals
@@ -1174,6 +1250,41 @@ impl TuiApp {
                 entry("~Edit settings...", "", true, MenuAction::EditSettings),
                 entry("~Permissions...", "F4", true, MenuAction::Permissions),
             ],
+            WINDOW_MENU => {
+                let mode = self.layout(self.size).mode;
+                let (visible, dock) = (self.inspector.visible, self.inspector.dock);
+                let radio = |on: bool| if on { '\u{2022}' } else { '\u{25cb}' };
+                vec![
+                    entry(
+                        &format!(
+                            "{} ~Changes / Tool details",
+                            if visible { '\u{221a}' } else { ' ' }
+                        ),
+                        "F6",
+                        true,
+                        MenuAction::ToggleInspector,
+                    ),
+                    entry(
+                        &format!("{} Dock ~right", radio(dock == Dock::Right)),
+                        "",
+                        true,
+                        MenuAction::Dock(Dock::Right),
+                    ),
+                    entry(
+                        &format!("{} Dock ~bottom", radio(dock == Dock::Bottom)),
+                        "",
+                        true,
+                        MenuAction::Dock(Dock::Bottom),
+                    ),
+                    entry(
+                        "  Re~size split...",
+                        "Ctrl+F5",
+                        mode.is_split(),
+                        MenuAction::ResizeSplit,
+                    ),
+                    entry("  R~eset split size", "", true, MenuAction::ResetSplit),
+                ]
+            }
             _ => vec![entry("~Keys", "F1", true, MenuAction::Help)],
         }
     }
@@ -1335,6 +1446,21 @@ impl TuiApp {
             }
             Some(MenuAction::DeleteSession(session)) => {
                 self.commands.push(RuntimeCommand::DeleteSession(session));
+            }
+            Some(MenuAction::ToggleInspector) => self.set_visible(!self.inspector.visible),
+            Some(MenuAction::Dock(dock)) => {
+                self.inspector.dock = dock;
+                self.commit_layout();
+            }
+            Some(MenuAction::ResizeSplit) => self.start_resize(),
+            Some(MenuAction::ResetSplit) => {
+                let dock = match self.layout(self.size).mode {
+                    InspectorMode::Right => Dock::Right,
+                    InspectorMode::Bottom => Dock::Bottom,
+                    _ => self.inspector.dock,
+                };
+                self.inspector.reset_split(dock);
+                self.commit_layout();
             }
             None => {}
         }
@@ -1546,24 +1672,18 @@ impl TuiApp {
 
     // ---- main keys ------------------------------------------------------------------
 
-    fn visible_pane_focus(&self, layout_narrow: bool) -> Focus {
-        if layout_narrow && self.tab == Tab::Conversation {
-            Focus::Conversation
-        } else {
-            Focus::Inspector
-        }
-    }
-
-    fn is_narrow(&self) -> bool {
-        self.size.width < layout::WIDE_FROM
-    }
-
     fn cycle_focus(&mut self, forward: bool) {
-        let narrow = self.is_narrow();
-        let order: Vec<Focus> = if narrow {
-            vec![Focus::Prompt, self.visible_pane_focus(true)]
-        } else {
-            vec![Focus::Prompt, Focus::Conversation, Focus::Inspector]
+        let order: Vec<Focus> = match self.layout(self.size).mode {
+            InspectorMode::Hidden => vec![Focus::Prompt, Focus::Conversation],
+            InspectorMode::Tabs => vec![
+                Focus::Prompt,
+                if self.tab == Tab::Conversation {
+                    Focus::Conversation
+                } else {
+                    Focus::Inspector
+                },
+            ],
+            _ => vec![Focus::Prompt, Focus::Conversation, Focus::Inspector],
         };
         let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         let n = order.len();
@@ -1579,13 +1699,143 @@ impl TuiApp {
             self.tab = tab;
             self.focus = Focus::Conversation;
         } else {
+            self.set_visible(true);
             self.inspector_tab = tab;
             self.insp_top = 0;
-            if self.is_narrow() {
+            if self.layout(self.size).mode == InspectorMode::Tabs {
                 self.tab = tab;
             }
             self.focus = Focus::Inspector;
         }
+    }
+
+    // ---- inspector layout -----------------------------------------------------------
+
+    /// Show or hide the inspector. Nothing is discarded; hiding moves focus off it, showing
+    /// counts every change as seen.
+    fn set_visible(&mut self, visible: bool) {
+        self.inspector.visible = visible;
+        if visible {
+            for tool in &mut self.tools {
+                tool.viewed = true;
+            }
+        } else if self.focus == Focus::Inspector {
+            self.focus = Focus::Conversation;
+        }
+        self.commit_layout();
+    }
+
+    /// Changes proposed or applied that were never on screen, counted while hidden.
+    pub(crate) fn unviewed_changes(&self) -> usize {
+        if self.inspector.visible {
+            return 0;
+        }
+        self.tools
+            .iter()
+            .filter(|t| t.preview.is_some() && !t.viewed)
+            .count()
+    }
+
+    /// Write the preference if it differs from what is saved. A failed write is reported in
+    /// the status row and never blocks anything.
+    fn commit_layout(&mut self) {
+        if self.inspector == self.saved_layout {
+            return;
+        }
+        self.saved_layout = self.inspector;
+        if let Some(store) = &self.ui_store {
+            self.ui_warning = match store.save(&self.inspector) {
+                Ok(()) => None,
+                Err(e) => Some(format!("layout not saved: {}", e.kind())),
+            };
+        }
+    }
+
+    /// Abandon a resize or drag when the layout can no longer be split.
+    pub(crate) fn sync_layout(&mut self) {
+        if (self.resize.is_some() || self.drag.is_some()) && !self.layout(self.size).mode.is_split()
+        {
+            self.cancel_adjust();
+        }
+    }
+
+    /// End keyboard resize or a drag, restoring the layout it began with.
+    fn cancel_adjust(&mut self) {
+        let resize = self.resize.take();
+        let drag = self.drag.take();
+        if let Some(original) = resize.or(drag.map(|d| d.original)) {
+            self.inspector = original;
+        }
+    }
+
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    fn start_resize(&mut self) {
+        if self.layout(self.size).mode.is_split() {
+            self.resize = Some(self.inspector);
+        }
+    }
+
+    /// Move the divider so the conversation has `delta` more cells (or fewer).
+    fn nudge_split(&mut self, delta: i32) {
+        let lay = self.layout(self.size);
+        let (dock, total, conv) = match lay.mode {
+            InspectorMode::Right => (Dock::Right, lay.body.width, lay.left.width),
+            InspectorMode::Bottom => (Dock::Bottom, lay.body.height, lay.left.height),
+            _ => return,
+        };
+        self.inspector
+            .set_cells(dock, total, i32::from(conv) + delta);
+    }
+
+    fn resize_key(&mut self, key: KeyEvent) {
+        let step = if key.modifiers.contains(KeyModifiers::SHIFT) {
+            BIG_STEP
+        } else {
+            1
+        };
+        let right = self.layout(self.size).mode == InspectorMode::Right;
+        match key.code {
+            KeyCode::Enter if key.kind == KeyEventKind::Press => {
+                self.resize = None;
+                self.commit_layout();
+            }
+            KeyCode::Esc if key.kind == KeyEventKind::Press => self.cancel_adjust(),
+            KeyCode::Left if right => self.nudge_split(-step),
+            KeyCode::Right if right => self.nudge_split(step),
+            KeyCode::Up if !right => self.nudge_split(-step),
+            KeyCode::Down if !right => self.nudge_split(step),
+            _ => {}
+        }
+    }
+
+    fn begin_drag(&mut self, at: Position) {
+        let lay = self.layout(self.size);
+        let (Some(inspector), true) = (lay.inspector, lay.mode.is_split()) else {
+            return;
+        };
+        let (pointer, boundary) = if lay.mode == InspectorMode::Right {
+            (at.x, inspector.x)
+        } else {
+            (at.y, inspector.y)
+        };
+        self.drag = Some(Drag {
+            original: self.inspector,
+            grab: i32::from(pointer) - i32::from(boundary),
+        });
+    }
+
+    fn drag_to(&mut self, drag: Drag, at: Position) {
+        let lay = self.layout(self.size);
+        let (dock, total, pointer, origin) = match lay.mode {
+            InspectorMode::Right => (Dock::Right, lay.body.width, at.x, lay.body.x),
+            InspectorMode::Bottom => (Dock::Bottom, lay.body.height, at.y, lay.body.y),
+            _ => return,
+        };
+        let cells = i32::from(pointer) - drag.grab - i32::from(origin);
+        self.inspector.set_cells(dock, total, cells);
     }
 
     fn scroll_conversation(&mut self, up: bool, lines: usize) {
@@ -1624,6 +1874,8 @@ impl TuiApp {
             KeyCode::F(2) => self.open_menu(MODEL_MENU),
             KeyCode::F(3) => self.open_mcp(),
             KeyCode::F(4) => self.open_permissions(),
+            KeyCode::F(5) if ctrl => self.start_resize(),
+            KeyCode::F(6) => self.set_visible(!self.inspector.visible),
             KeyCode::F(10) => self.open_menu(0),
             KeyCode::Esc => {
                 if self.busy() {
@@ -1757,7 +2009,7 @@ impl TuiApp {
     fn paste(&mut self, text: &str) {
         // Modals own the keyboard; a paste must never type into the hidden prompt or act as a
         // confirmation.
-        if self.hidden() {
+        if self.hidden() || self.resize.is_some() {
             return;
         }
         match self.top() {
@@ -1782,13 +2034,33 @@ impl TuiApp {
         if self.hidden() {
             return;
         }
+        self.sync_layout();
+        if self.resize.is_some() {
+            return;
+        }
         let position = Position::new(mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(target) = self.hits.hit(position).copied() {
-                    self.activate_target(target);
+                    if target == Target::Divider {
+                        if matches!(self.top(), Top::None) {
+                            self.begin_drag(position);
+                        }
+                    } else {
+                        self.activate_target(target);
+                    }
                 } else if matches!(self.top(), Top::Menu) {
                     self.close_menu();
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(drag) = self.drag {
+                    self.drag_to(drag, position);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if self.drag.take().is_some() {
+                    self.commit_layout();
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
@@ -1879,6 +2151,15 @@ impl TuiApp {
                 self.inspector_tab = Tab::Tools;
                 self.focus = Focus::Inspector;
             }
+            (Top::None, Target::ConversationTool(i)) => {
+                self.set_visible(true);
+                self.selected_tool = Some(i);
+                self.inspector_tab = Tab::Tools;
+                if self.layout(self.size).mode == InspectorMode::Tabs {
+                    self.tab = Tab::Tools;
+                }
+                self.focus = Focus::Inspector;
+            }
             (Top::None, Target::Hint(i)) => match i {
                 0 => self.modals.push(Modal::Help),
                 1 => self.open_menu(MODEL_MENU),
@@ -1905,7 +2186,7 @@ impl TuiApp {
             .editor
             .rows(crate::render::prompt_text_width(area.width, self.theme))
             .len();
-        layout::compute(area, self.dangerous, rows)
+        layout::compute(area, self.dangerous, rows, &self.inspector)
     }
 
     /// Conversation rows for an entry's `Tool` summary.
