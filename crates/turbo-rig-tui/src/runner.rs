@@ -242,7 +242,8 @@ where
                 dirty |= app.set_now(start.elapsed());
             }
             event = events.recv() => {
-                app.set_now(start.elapsed());
+                // Even when the stream ended: the final frame must show the clock's latest text.
+                dirty |= app.set_now(start.elapsed());
                 let Some(event) = event else { break };
                 apply_runtime(&mut app, event, &port, &notes_tx, &mut fetches);
                 for _ in 0..DRAIN_BATCH {
