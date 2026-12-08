@@ -75,6 +75,7 @@ reviewed (PR 37), on the milestone head it merged into, and while issue 39 was f
 | CI run 47688560678 (milestone push) | `c076e5b` | `a_hang_up_after_a_remote_write_never_repeats_it_on_resume` | "the MCP manager never showed the server connected" after the full 20 s bound |
 | CI run 47692083972 attempt 1 (PR 40) | `eaa0ba0` | `complete_coding_mcp_oauth_resume_workflow` (#41) | `timed out waiting for model selected`; attempt 2 of the same run, on the same head, passed |
 | CI run 47836237473 (`pull_request` run, PR 51) | `29dad8a` | `complete_coding_mcp_oauth_resume_workflow` (#56) | `timed out waiting for screen text "Models"`; the `push` run on the same head (47836220442) passed |
+| CI runs 48179070438, 48181707668, 48182927227 (PR 61) | `881f7c2`, `64d6b76`, `615c781` | `the_loop_ticks_the_status_while_a_turn_runs` (#62) | status read `Waiting for model… 2s`, expected `3s`; also 6/40 local runs of `main` (`05198f9`), 9/40 pinned to one CPU. Cause in the run loop, not the test: see issue 62 |
 
 The PTY test failed four times in CI in all, with three different matchers on the drawn text:
 `onnected` at `85c6515` and `64fa007`, `connected` outside `disconnected` at `fe1dc30`, and the

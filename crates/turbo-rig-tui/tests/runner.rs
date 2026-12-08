@@ -607,6 +607,19 @@ fn screen_text(term: &Terminal<TestBackend>) -> String {
         .join("\n")
 }
 
+/// Yield until the loop has received every sent event (the channel's capacity is back to full);
+/// it applies an event in the same poll that receives it. A fixed yield count is not enough:
+/// the loop's `select!` polls its branches in random order (#62).
+async fn taken(events: &mpsc::Sender<RuntimeEvent>) {
+    for _ in 0..10_000 {
+        if events.capacity() == events.max_capacity() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the loop never took the sent event");
+}
+
 /// Run the loop on a paused clock: a turn starts, three seconds pass, then optionally the turn
 /// finishes and ten more pass. Returns the final screen.
 async fn status_after(finish: bool) -> String {
@@ -623,10 +636,8 @@ async fn status_after(finish: bool) -> String {
         .send(RuntimeEvent::TurnStarted(TurnId(1)))
         .await
         .unwrap();
-    // Let the loop take the event (and arm its timer) before the clock moves.
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
+    // The clock must not move until the loop has taken the event: it stamps the turn's start.
+    taken(&events_tx).await;
     for _ in 0..3 {
         tokio::time::advance(Duration::from_secs(1)).await;
     }
@@ -638,9 +649,7 @@ async fn status_after(finish: bool) -> String {
             })
             .await
             .unwrap();
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
+        taken(&events_tx).await;
         tokio::time::advance(Duration::from_secs(10)).await;
     }
     // Ending the event stream ends the loop, which draws its final state.
