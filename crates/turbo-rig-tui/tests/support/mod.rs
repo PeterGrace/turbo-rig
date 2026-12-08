@@ -205,6 +205,24 @@ pub fn click(x: u16, y: u16) -> Event {
     })
 }
 
+pub fn drag(x: u16, y: u16) -> Event {
+    Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+pub fn release(x: u16, y: u16) -> Event {
+    Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
 pub fn wheel(x: u16, y: u16, up: bool) -> Event {
     Event::Mouse(MouseEvent {
         kind: if up {

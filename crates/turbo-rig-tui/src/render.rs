@@ -14,7 +14,7 @@ use turbo_rig_core::ToolStatus;
 use crate::{
     app::{EntryKind, Focus, MENUS, Modal, Tab, Target, TuiApp},
     dialogs::approval::{self, diff_kind},
-    layout::{self, Layout},
+    layout::{self, InspectorMode, Layout},
     text::{clip, width, wrap},
 };
 
@@ -163,6 +163,9 @@ pub fn draw_lines(
     }
 }
 
+/// Status row text while the keyboard resizes the split.
+const RESIZE_KEYS: &str = " RESIZE  Arrows move 1  Shift+Arrows move 5  Enter keeps  Esc cancels";
+
 const HINTS: [(&str, &str); 6] = [
     ("F1", "Help"),
     ("F2", "Model"),
@@ -172,11 +175,12 @@ const HINTS: [(&str, &str); 6] = [
     ("^Q", "Exit"),
 ];
 
-const HELP: [&str; 9] = [
+const HELP: [&str; 10] = [
     "F1 help  F2 models  F3 MCP  F4 permissions  F10 or Alt+letter opens a menu",
     "Enter sends. Alt+Enter or Ctrl+J adds a line. Pasting is safe.",
     "Tab / Shift+Tab move focus. Alt+1/2/3 pick Conversation, Changes, Tools.",
-    "PageUp / PageDown scroll. The mouse wheel scrolls the pane under it.",
+    "F6 hides or shows the inspector. Ctrl+F5 resizes it.",
+    "PageUp/PageDown or the wheel scroll the pane under it.",
     "Esc cancels the running turn. It never exits: use Ctrl+Q or Ctrl+C.",
     "Approvals: o allow once, d deny, t always tool, s always source,",
     "  e allow everything (asks a second time), p / g choose Project / Global.",
@@ -223,6 +227,7 @@ impl TuiApp {
         self.hits.clear(area);
         let theme = self.theme;
         fill(area, frame.buffer_mut(), " ", theme.dialog);
+        self.sync_layout();
         let layout = self.layout(area);
         if layout.too_small {
             self.render_too_small(frame, area);
@@ -232,6 +237,7 @@ impl TuiApp {
         self.render_banner(frame, &layout);
         self.render_conversation(frame, &layout);
         self.render_inspector(frame, &layout);
+        self.render_divider(frame, &layout);
         self.render_prompt(frame, &layout);
         self.render_status(frame, &layout);
         self.render_modals(frame, &layout);
@@ -330,7 +336,7 @@ impl TuiApp {
 
     fn render_conversation(&mut self, frame: &mut Frame, layout: &Layout) {
         let theme = self.theme;
-        let narrow = layout.narrow;
+        let narrow = layout.mode == InspectorMode::Tabs;
         if narrow && self.tab != Tab::Conversation {
             self.render_inspector_into(frame, layout.left, layout);
             return;
@@ -400,6 +406,7 @@ impl TuiApp {
         let start = end.saturating_sub(h);
         // Pass 2: collect only the visible rows.
         let mut visible: Vec<(String, LineKind)> = Vec::with_capacity(h);
+        let mut tool_rows: Vec<(usize, usize)> = Vec::new();
         let mut index = 0;
         let mut push = |rows: Vec<(String, LineKind)>, index: &mut usize| {
             for row in rows {
@@ -412,6 +419,12 @@ impl TuiApp {
         for entry in &self.entries {
             match &entry.kind {
                 EntryKind::Tool(call) => {
+                    if index >= start
+                        && index < end
+                        && let Some(tool) = self.tool_index(call)
+                    {
+                        tool_rows.push((index - start, tool));
+                    }
                     let (line, kind) = self.tool_summary(call);
                     push(vec![(clip(&line, w), kind)], &mut index);
                 }
@@ -450,21 +463,42 @@ impl TuiApp {
             );
         }
         draw_lines(frame, inner, &visible, theme, theme.editor);
+        for (row, tool) in tool_rows {
+            let y = inner.y + u16::try_from(row).unwrap_or(0);
+            self.hits.register(
+                Rect::new(inner.x, y, inner.width, 1),
+                Target::ConversationTool(tool),
+            );
+        }
+    }
+
+    /// Mark the shared border while it is being moved, and make it the drag handle. The
+    /// registered cells are exactly the drawn ones, from the same arrangement as the panes.
+    fn render_divider(&mut self, frame: &mut Frame, layout: &Layout) {
+        let Some(divider) = layout.divider else {
+            return;
+        };
+        if self.resize.is_some() || self.is_dragging() {
+            let style = self.theme.selection;
+            for y in divider.y..divider.bottom() {
+                for x in divider.x..divider.right() {
+                    frame.buffer_mut()[(x, y)].set_style(style);
+                }
+            }
+        }
+        self.hits.register(divider, Target::Divider);
     }
 
     fn render_inspector(&mut self, frame: &mut Frame, layout: &Layout) {
-        if let Some(area) = layout.right {
+        if let Some(area) = layout.inspector {
             self.render_inspector_into(frame, area, layout);
         }
     }
 
     fn render_inspector_into(&mut self, frame: &mut Frame, area: Rect, layout: &Layout) {
         let theme = self.theme;
-        let current = if layout.narrow {
-            self.tab
-        } else {
-            self.inspector_tab
-        };
+        let tabbed = layout.mode == InspectorMode::Tabs;
+        let current = if tabbed { self.tab } else { self.inspector_tab };
         let current = if current == Tab::Conversation {
             Tab::Tools
         } else {
@@ -485,7 +519,7 @@ impl TuiApp {
         let mut inner = win.inner(area);
         if inner.height > 1 {
             let row = Rect::new(inner.x, inner.y, inner.width, 1);
-            let tabs: &[(Tab, &str)] = if layout.narrow {
+            let tabs: &[(Tab, &str)] = if tabbed {
                 &[
                     (Tab::Conversation, "1 Conversation"),
                     (Tab::Changes, "2 Changes"),
@@ -647,7 +681,14 @@ impl TuiApp {
             |m| format!("{}/{}", m.provider.0, m.model),
         );
         self.sync_activity();
-        let activity = self.activity_text();
+        let mut activity = self.activity_text();
+        let unviewed = self.unviewed_changes();
+        if unviewed > 0 {
+            activity = format!("{activity} | \u{394} {unviewed}");
+        }
+        if let Some(warning) = &self.ui_warning {
+            activity = format!("{activity} | {warning}");
+        }
         let line = status_line(
             &format!(
                 " {model} | {} | MCP: n/a | turn {}",
@@ -656,6 +697,12 @@ impl TuiApp {
             &activity,
             usize::from(layout.status.width),
         );
+        // Resize mode delivers no other input, so the row says which keys it takes.
+        let line = if self.resize.is_some() {
+            clip(RESIZE_KEYS, usize::from(layout.status.width))
+        } else {
+            line
+        };
         fill(layout.status, frame.buffer_mut(), " ", theme.menu);
         text(
             layout.status,

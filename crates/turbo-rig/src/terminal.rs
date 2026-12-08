@@ -19,7 +19,7 @@ use futures::Stream;
 use ratatui::{Terminal, backend::Backend, backend::CrosstermBackend};
 use tokio::sync::mpsc::Receiver;
 use turbo_rig_core::{AppError, RuntimeEvent, config::ConfigSnapshot, runtime::RuntimeHandle};
-use turbo_rig_tui::{BackendOutput, RuntimePort, TuiApp, run_loop};
+use turbo_rig_tui::{BackendOutput, RuntimePort, TuiApp, UiStateStore, run_loop};
 
 use crate::clipboard::NativeClipboard;
 
@@ -156,6 +156,7 @@ pub async fn run_tui(
     snapshot: ConfigSnapshot,
     handle: RuntimeHandle,
     events: Receiver<RuntimeEvent>,
+    ui_state: UiStateStore,
 ) -> Result<(), AppError> {
     let terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
         .map_err(|_| AppError::Terminal("opening the terminal"))?;
@@ -164,7 +165,9 @@ pub async fn run_tui(
         CrosstermDriver,
         terminal,
         EventStream::new(),
-        TuiApp::new(snapshot).with_clipboard(Box::new(NativeClipboard::default())),
+        TuiApp::new(snapshot)
+            .with_clipboard(Box::new(NativeClipboard::default()))
+            .with_ui_state(ui_state),
         handle,
         events,
     )
