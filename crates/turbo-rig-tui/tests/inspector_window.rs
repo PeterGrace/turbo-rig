@@ -1,7 +1,7 @@
 //! The Window menu, F6 / Ctrl+F5, docking, resizing, fallbacks and hiding, asserted on the
 //! screen cells of a TestBackend frame.
 mod support;
-use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyModifiers};
 use support::*;
 use turbo_rig_core::{RuntimeEvent, TurnId};
 use turbo_rig_tui::{Dock, InspectorMode, TuiApp};
@@ -704,4 +704,121 @@ fn the_wheel_over_a_tool_row_or_the_divider_scrolls_the_conversation() {
     app.handle(wheel(71, MID as u16, true));
     let s = shown(&mut app);
     assert!(s.contains("scrolled up 6"), "wheel over the divider:\n{s}");
+}
+
+fn two_line_prompt(app: &mut TuiApp) {
+    type_str(app, "a");
+    app.handle(keym(KeyCode::Enter, KeyModifiers::ALT));
+    type_str(app, "b");
+}
+
+#[test]
+fn a_dock_change_that_falls_back_to_tabs_keeps_focus_on_the_displayed_pane() {
+    let (mut app, _) = app();
+    two_tools(&mut app);
+    two_line_prompt(&mut app);
+    screen(&mut app, 120, 20);
+    app.handle(alt('3'));
+    assert_eq!(app.inspector_mode(), InspectorMode::Right);
+    app.handle(alt('w'));
+    app.handle(ch('b'));
+    assert_eq!(app.inspector_mode(), InspectorMode::Tabs);
+    let s = screen(&mut app, 120, 20);
+    assert!(
+        s.contains("Tool details") && s.contains("\u{25be} . read_file t1-c1"),
+        "the focused inspector's tab is the one shown:\n{s}"
+    );
+    app.handle(key(KeyCode::Down));
+    let s = screen(&mut app, 120, 20);
+    assert!(
+        s.contains("\u{25be} . read_file t1-c2"),
+        "the arrow moved the displayed selection:\n{s}"
+    );
+}
+
+#[test]
+fn a_terminal_resize_from_split_to_tabs_keeps_focus_on_the_displayed_pane() {
+    let (mut app, _) = app();
+    two_tools(&mut app);
+    two_line_prompt(&mut app);
+    screen(&mut app, 120, 20);
+    app.handle(alt('3'));
+    app.handle(Event::Resize(62, 20));
+    assert_eq!(app.inspector_mode(), InspectorMode::Tabs);
+    let s = screen(&mut app, 62, 20);
+    assert!(s.contains("Tool details"), "{s}");
+    app.handle(key(KeyCode::Down));
+    let s = screen(&mut app, 62, 20);
+    assert!(s.contains("\u{25be} . read_file t1-c2"), "{s}");
+}
+
+#[test]
+fn a_conversation_focus_stays_on_the_conversation_when_the_split_falls_back_to_tabs() {
+    let (mut app, _) = app();
+    two_tools(&mut app);
+    two_line_prompt(&mut app);
+    screen(&mut app, 120, 20);
+    app.handle(alt('3'));
+    app.handle(alt('1'));
+    app.handle(Event::Resize(62, 20));
+    let s = screen(&mut app, 62, 20);
+    assert!(
+        !s.contains("Tool details"),
+        "the conversation is shown:\n{s}"
+    );
+    assert!(app.focus_is_displayed());
+}
+
+mod focus_invariant {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        F6,
+        Tab,
+        Pane(char),
+        Dock(char),
+        Resize(u16, u16),
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            Just(Op::F6),
+            Just(Op::Tab),
+            prop_oneof![Just('1'), Just('2'), Just('3')].prop_map(Op::Pane),
+            prop_oneof![Just('r'), Just('b')].prop_map(Op::Dock),
+            (60u16..160, 16u16..40).prop_map(|(w, h)| Op::Resize(w, h)),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        #[test]
+        fn focus_always_names_a_displayed_pane(ops in proptest::collection::vec(op(), 1..24)) {
+            let (mut app, _) = app();
+            two_tools(&mut app);
+            two_line_prompt(&mut app);
+            let (mut w, mut h) = (120, 20);
+            screen(&mut app, w, h);
+            for op in ops {
+                match op {
+                    Op::F6 => { app.handle(key(KeyCode::F(6))); }
+                    Op::Tab => { app.handle(key(KeyCode::Tab)); }
+                    Op::Pane(c) => { app.handle(alt(c)); }
+                    Op::Dock(c) => {
+                        app.handle(alt('w'));
+                        app.handle(ch(c));
+                    }
+                    Op::Resize(nw, nh) => {
+                        (w, h) = (nw, nh);
+                        app.handle(Event::Resize(w, h));
+                    }
+                }
+                prop_assert!(app.focus_is_displayed(), "after {op:?}");
+                screen(&mut app, w, h);
+                prop_assert!(app.focus_is_displayed(), "after render of {op:?}");
+            }
+        }
+    }
 }

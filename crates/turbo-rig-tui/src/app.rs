@@ -292,6 +292,8 @@ pub struct TuiApp {
     /// Keyboard resize mode, holding the layout to restore on Esc.
     pub(crate) resize: Option<InspectorLayout>,
     drag: Option<Drag>,
+    /// The mode at the last `sync_layout`, to tell a change of mode from a steady one.
+    last_mode: Option<InspectorMode>,
 }
 
 impl TuiApp {
@@ -407,6 +409,7 @@ impl TuiApp {
             ui_warning: None,
             resize: None,
             drag: None,
+            last_mode: None,
         };
         app.note("turbo-rig ready. Type a request and press Enter; F1 shows the keys.");
         if snapshot.unapplied_project.is_some() {
@@ -1451,6 +1454,7 @@ impl TuiApp {
             Some(MenuAction::Dock(dock)) => {
                 self.inspector.dock = dock;
                 self.commit_layout();
+                self.sync_layout();
             }
             Some(MenuAction::ResizeSplit) => self.start_resize(),
             Some(MenuAction::ResetSplit) => {
@@ -1719,19 +1723,11 @@ impl TuiApp {
             for tool in &mut self.tools {
                 tool.viewed = true;
             }
-            // Tab mode shows one pane. Focus kept on the other, hidden one would send the
-            // keys to what cannot be seen. The prompt keeps focus.
-            if self.focus != Focus::Prompt && self.layout(self.size).mode == InspectorMode::Tabs {
-                self.focus = if self.tab == Tab::Conversation {
-                    Focus::Conversation
-                } else {
-                    Focus::Inspector
-                };
-            }
         } else if self.focus == Focus::Inspector {
             self.focus = Focus::Conversation;
         }
         self.commit_layout();
+        self.sync_layout();
     }
 
     /// Changes proposed or applied that were never on screen, counted while hidden.
@@ -1760,11 +1756,49 @@ impl TuiApp {
         }
     }
 
-    /// Abandon a resize or drag when the layout can no longer be split.
+    /// Bring state in line with the effective mode, whatever changed it (a dock change, F6, a
+    /// terminal resize). A resize or drag is abandoned when the layout can no longer be split,
+    /// and keyboard focus is kept on a pane that is displayed. The prompt always is.
     pub(crate) fn sync_layout(&mut self) {
-        if (self.resize.is_some() || self.drag.is_some()) && !self.layout(self.size).mode.is_split()
-        {
+        let mode = self.layout(self.size).mode;
+        if (self.resize.is_some() || self.drag.is_some()) && !mode.is_split() {
             self.cancel_adjust();
+        }
+        match mode {
+            InspectorMode::Hidden => {
+                if self.focus == Focus::Inspector {
+                    self.focus = Focus::Conversation;
+                }
+            }
+            InspectorMode::Tabs if self.focus != Focus::Prompt => {
+                if self.last_mode == Some(InspectorMode::Hidden) && self.tab != Tab::Conversation {
+                    // Shown again: the tab that was selected is what appears, so focus follows it.
+                    self.focus = Focus::Inspector;
+                } else if self.focus == Focus::Inspector {
+                    self.tab = if self.inspector_tab == Tab::Changes {
+                        Tab::Changes
+                    } else {
+                        Tab::Tools
+                    };
+                } else {
+                    self.tab = Tab::Conversation;
+                }
+            }
+            _ => {}
+        }
+        self.last_mode = Some(mode);
+    }
+
+    /// True when keyboard focus is on a pane that is displayed.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn focus_is_displayed(&self) -> bool {
+        match (self.layout(self.size).mode, self.focus) {
+            (_, Focus::Prompt) => true,
+            (InspectorMode::Hidden, f) => f == Focus::Conversation,
+            (InspectorMode::Tabs, Focus::Conversation) => self.tab == Tab::Conversation,
+            (InspectorMode::Tabs, Focus::Inspector) => self.tab != Tab::Conversation,
+            _ => true,
         }
     }
 
