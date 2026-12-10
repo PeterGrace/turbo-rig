@@ -42,6 +42,10 @@ pub struct Origins {
     pub permissions: Origin,
     /// Evaluator prompt origin.
     pub auto_prompt: Origin,
+    /// System prompt origin.
+    pub system_prompt: Origin,
+    /// Tool set origin.
+    pub tools: Origin,
 }
 
 impl Default for Origins {
@@ -73,6 +77,8 @@ impl Default for Origins {
             limits,
             permissions: Origin::Default,
             auto_prompt: Origin::Default,
+            system_prompt: Origin::Default,
+            tools: Origin::Default,
         }
     }
 }
@@ -107,6 +113,26 @@ impl EnvOverrides {
 pub struct CliOverrides {
     /// Supported override values.
     pub patch: SettingsPatch,
+}
+impl CliOverrides {
+    /// Build the overrides for `--system-prompt-file` and `--tools`. The prompt file gets the
+    /// checks a `prompts/system.md` gets: regular file, no symlink, 256 KiB, UTF-8.
+    ///
+    /// # Errors
+    /// Returns an error when the prompt file cannot be read or fails those checks.
+    pub fn from_args(
+        system_prompt_file: Option<&std::path::Path>,
+        tools: Option<super::ToolSet>,
+    ) -> Result<Self, AppError> {
+        let mut patch = SettingsPatch::default();
+        if let Some(path) = system_prompt_file {
+            patch.system_prompt = Some(super::trust::read_prompt_file(path)?);
+        }
+        if tools.is_some() {
+            patch.agent = Some(super::AgentSettings { tools });
+        }
+        Ok(Self { patch })
+    }
 }
 
 /// Loaded state and the fingerprints needed to reject stale decisions and saves.
@@ -216,6 +242,7 @@ pub(crate) fn parse(files: &[(&str, Option<Vec<u8>>)]) -> Result<SettingsPatch, 
         );
     }
     patch.auto_prompt = text(files, "prompts/auto-approval.md")?.map(str::to_owned);
+    patch.system_prompt = text(files, "prompts/system.md")?.map(str::to_owned);
     let mut settings = Settings::default();
     apply(
         &mut settings,
@@ -288,6 +315,14 @@ pub(crate) fn apply(
     if let Some(value) = &patch.auto_prompt {
         settings.auto_prompt = Some(value.clone());
         origins.auto_prompt = origin;
+    }
+    if let Some(value) = &patch.system_prompt {
+        settings.system_prompt = Some(value.clone());
+        origins.system_prompt = origin;
+    }
+    if let Some(tools) = patch.agent.as_ref().and_then(|agent| agent.tools) {
+        settings.tools = tools;
+        origins.tools = origin;
     }
     for (name, value) in &patch.providers {
         settings.providers.insert(name.clone(), value.clone());

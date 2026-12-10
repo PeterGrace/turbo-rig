@@ -215,6 +215,8 @@ pub struct Setup {
     pub sessions: Option<turbo_rig_core::sessions::SessionStore>,
     /// Reuse these project and global directories (a restart) instead of fresh ones.
     pub reuse: Option<(PathBuf, PathBuf)>,
+    /// Command-line overrides.
+    pub cli: CliOverrides,
 }
 
 impl Setup {
@@ -238,6 +240,7 @@ impl Setup {
             inventories: Vec::new(),
             sessions: None,
             reuse: None,
+            cli: CliOverrides::default(),
         }
     }
 }
@@ -280,7 +283,7 @@ impl Harness {
                 ..Default::default()
             },
         };
-        let cli = CliOverrides::default();
+        let cli = setup.cli.clone();
         let snapshot = ConfigLoader::load(&paths, &env, &cli).unwrap();
         let (tx, events) = mpsc::channel(setup.events);
         let table = setup.models;

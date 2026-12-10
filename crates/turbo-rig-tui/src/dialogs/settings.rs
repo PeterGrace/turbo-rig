@@ -326,6 +326,16 @@ impl SettingsDialog {
                 origin_label(o.limits.get(key).copied().unwrap_or_default())
             ));
         }
+        line(format!(
+            "System prompt: {} ({})",
+            if s.system_prompt.is_some() {
+                "custom"
+            } else {
+                "built in"
+            },
+            origin_label(o.system_prompt)
+        ));
+        line(format!("Tools: {:?} ({})", s.tools, origin_label(o.tools)));
         for (name, origin) in &o.providers {
             line(format!(
                 "Provider {}: {}",

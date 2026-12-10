@@ -26,15 +26,29 @@ use super::{
 use crate::{
     AppError, CallId, Limits, RuntimeEvent, ToolStatus, TurnId,
     approval::{ApprovalBroker, GuardedExecutor, ToolOutcome, ToolProposal},
-    config::{ConfigPaths, ConfigSnapshot, ConfigStore},
+    config::{ConfigPaths, ConfigSnapshot, ConfigStore, ToolSet},
     mcp::{GuardedToolRegistration, McpManager},
     tools::{BuiltinTools, OutputChunk},
 };
 
-const PREAMBLE: &str = "You are a coding agent working in the user's project. Paths are \
-relative to the project root. Every tool call needs the user's approval and may be refused; \
+/// Introduction used when no custom system prompt is configured.
+const CODING_INTRO: &str = "You are a coding agent working in the user's project. Paths are \
+relative to the project root.";
+
+/// Appended whenever tools are offered, so a custom prompt cannot drop it.
+const TOOL_GUIDANCE: &str = "Every tool call needs the user's approval and may be refused; \
 if a call is denied, do not retry it unless asked. If a result says the outcome is uncertain, \
 verify the state with a read-only tool before acting again; never repeat it blindly.";
+
+/// The system prompt for a turn: the custom prompt verbatim, else the coding intro; tool
+/// guidance follows whenever tools are offered. With no tools a custom prompt is sent alone.
+pub(super) fn compose_preamble(custom: Option<&str>, tools: ToolSet) -> String {
+    let intro = custom.unwrap_or(CODING_INTRO);
+    match tools {
+        ToolSet::All => format!("{intro} {TOOL_GUIDANCE}"),
+        ToolSet::None => intro.to_owned(),
+    }
+}
 
 struct Spec {
     name: &'static str,
@@ -110,6 +124,10 @@ pub(super) struct Host {
     pub oauth: Option<crate::auth::OAuthService>,
     pub project_root: PathBuf,
     pub limits: Limits,
+    /// Custom system prompt from this generation's settings, if any.
+    pub system_prompt: Option<String>,
+    /// Tool set offered to the model.
+    pub tools: ToolSet,
     /// Calls whose incremental output may still be forwarded.
     outputs: Arc<OpenOutputs>,
 }
@@ -192,6 +210,8 @@ impl Host {
             oauth,
             project_root: paths.project_root.clone(),
             limits,
+            system_prompt: snapshot.settings.system_prompt.clone(),
+            tools: snapshot.settings.tools,
             outputs,
         })
     }
@@ -381,6 +401,11 @@ pub(super) fn describe(outcome: &ToolOutcome) -> (ToolStatus, &'static str) {
 
 /// Build an agent whose only tools are the guarded closures for `ctx`.
 pub(super) fn build_agent(model: DynModel<Completion>, ctx: &ToolCtx) -> Agent {
+    let host = &ctx.host;
+    let preamble = compose_preamble(host.system_prompt.as_deref(), host.tools);
+    if host.tools == ToolSet::None {
+        return AgentBuilder::new(model).preamble(&preamble).build();
+    }
     let mut tools = SPECS
         .iter()
         .filter_map(|spec| {
@@ -411,7 +436,7 @@ pub(super) fn build_agent(model: DynModel<Completion>, ctx: &ToolCtx) -> Agent {
         }))
     }));
     AgentBuilder::new(model)
-        .preamble(PREAMBLE)
+        .preamble(&preamble)
         .dynamic_tools(tools)
         .build()
 }
@@ -419,6 +444,24 @@ pub(super) fn build_agent(model: DynModel<Completion>, ctx: &ToolCtx) -> Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preamble_composition() {
+        // The default is the long-standing wording, unchanged.
+        assert_eq!(
+            compose_preamble(None, ToolSet::All),
+            "You are a coding agent working in the user's project. Paths are relative to the \
+project root. Every tool call needs the user's approval and may be refused; if a call is \
+denied, do not retry it unless asked. If a result says the outcome is uncertain, verify the \
+state with a read-only tool before acting again; never repeat it blindly."
+        );
+        assert_eq!(
+            compose_preamble(Some("Be Pip."), ToolSet::All),
+            format!("Be Pip. {TOOL_GUIDANCE}")
+        );
+        assert_eq!(compose_preamble(Some("Be Pip."), ToolSet::None), "Be Pip.");
+        assert_eq!(compose_preamble(None, ToolSet::None), CODING_INTRO);
+    }
 
     #[tokio::test]
     async fn output_is_forwarded_only_while_its_call_is_open() {

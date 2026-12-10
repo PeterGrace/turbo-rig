@@ -212,6 +212,7 @@ impl ConfigStore {
             || patch.selected_model.is_some()
             || patch.auto_model.is_some()
             || patch.approval_mode.is_some()
+            || patch.agent.is_some()
             || patch.limits.is_some();
         let groups = usize::from(changes_config)
             + usize::from(!patch.servers.is_empty() || !patch.removed_servers.is_empty())
@@ -238,6 +239,9 @@ impl ConfigStore {
             }
             if patch.approval_mode.is_some() {
                 existing.approval_mode = patch.approval_mode;
+            }
+            if let Some(tools) = patch.agent.and_then(|agent| agent.tools) {
+                existing.agent.get_or_insert_default().tools = Some(tools);
             }
             if let Some(limits) = patch.limits {
                 existing.limits.get_or_insert_default().merge(limits);

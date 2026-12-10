@@ -229,3 +229,46 @@ fn a_link_made_after_startup_is_refused_by_the_store() {
     ));
     assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
 }
+
+#[test]
+fn config_check_validates_the_prompt_and_tools_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let global = dir.path().join("global");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&global).unwrap();
+    let prompt = dir.path().join("companion.md");
+    std::fs::write(&prompt, "You are Pip.").unwrap();
+    let check = |args: &[&std::ffi::OsStr]| {
+        Command::new(env!("CARGO_BIN_EXE_turbo-rig"))
+            .env_clear()
+            .arg("--check-config")
+            .arg("--project")
+            .arg(&project)
+            .arg("--config-dir")
+            .arg(&global)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let ok = check(&[
+        "--system-prompt-file".as_ref(),
+        prompt.as_os_str(),
+        "--tools".as_ref(),
+        "none".as_ref(),
+    ]);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let missing = dir.path().join("missing.md");
+    let bad = check(&["--system-prompt-file".as_ref(), missing.as_os_str()]);
+    assert!(!bad.status.success());
+    assert!(!String::from_utf8_lossy(&bad.stderr).contains("You are Pip"));
+    assert!(
+        !check(&["--tools".as_ref(), "some".as_ref()])
+            .status
+            .success()
+    );
+}

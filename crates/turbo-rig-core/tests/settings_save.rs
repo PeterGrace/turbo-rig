@@ -485,3 +485,36 @@ fn successful_save_increments_generation_and_rejects_stale_generation() {
     assert_eq!(saved.settings.ui.theme.as_deref(), Some("retro"));
     assert!(store.save(Scope::Global, patch, 0).is_err());
 }
+
+#[test]
+fn saving_another_key_preserves_the_agent_tool_set() {
+    use turbo_rig_core::config::{AgentSettings, ToolSet};
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let global = dir.path().join("global");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&global).unwrap();
+    fs::write(global.join("config.toml"), "[agent]\ntools = 'none'\n").unwrap();
+    let paths = ConfigPaths::discover(Some(&project), Some(&global)).unwrap();
+    let env = EnvOverrides::default();
+    let cli = CliOverrides::default();
+    let snapshot = ConfigLoader::load(&paths, &env, &cli).unwrap();
+    let store = ConfigStore::new(paths, env, cli, snapshot);
+    let ui = SettingsPatch {
+        ui: Some(UiSettings {
+            theme: Some("t".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let saved = store.save(Scope::Global, ui, 0).unwrap();
+    assert_eq!(saved.settings.tools, ToolSet::None);
+    let all = SettingsPatch {
+        agent: Some(AgentSettings {
+            tools: Some(ToolSet::All),
+        }),
+        ..Default::default()
+    };
+    let saved = store.save(Scope::Global, all, saved.generation).unwrap();
+    assert_eq!(saved.settings.tools, ToolSet::All);
+}
