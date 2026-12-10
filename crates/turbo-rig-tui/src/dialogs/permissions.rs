@@ -258,6 +258,18 @@ fn preview_rows(p: &SettingsPatch) -> (Vec<(String, LineKind)>, bool) {
             b.value(&format!("    line {}:", i + 1), line, Normal);
         }
     }
+    if let Some(tools) = p.agent.as_ref().and_then(|agent| agent.tools) {
+        b.label(format!("  tools offered to the model: {tools:?}"), Error);
+    }
+    if let Some(prompt) = &p.system_prompt {
+        b.label(
+            format!("  replaces the system prompt ({} bytes):", prompt.len()),
+            Error,
+        );
+        for (i, line) in prompt.split('\n').enumerate() {
+            b.value(&format!("    line {}:", i + 1), line, Normal);
+        }
+    }
     if p == &SettingsPatch::default() {
         b.label("  (no recognised settings)", LineKind::Dim);
     }
@@ -696,5 +708,35 @@ impl PermissionsDialog {
 impl Default for PermissionsDialog {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use turbo_rig_core::config::{AgentSettings, ToolSet};
+
+    #[test]
+    fn preview_shows_a_waiting_system_prompt_and_tool_set() {
+        let patch = SettingsPatch {
+            system_prompt: Some("You are Pip.\nBe kind.".into()),
+            agent: Some(AgentSettings {
+                tools: Some(ToolSet::None),
+            }),
+            ..SettingsPatch::default()
+        };
+        let (rows, _) = preview_rows(&patch);
+        let text: Vec<&str> = rows.iter().map(|(t, _)| t.as_str()).collect();
+        let all = text.join("\n");
+        assert!(all.contains("tools offered to the model: None"), "{all}");
+        assert!(
+            all.contains("replaces the system prompt (21 bytes)"),
+            "{all}"
+        );
+        assert!(
+            all.contains("You␣are␣Pip.") && all.contains("Be␣kind."),
+            "{all}"
+        );
+        assert!(!all.contains("no recognised settings"));
     }
 }

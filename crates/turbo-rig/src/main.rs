@@ -5,7 +5,7 @@ use turbo_rig::{cli::Cli, logging, terminal};
 use turbo_rig_core::{
     AppError, RuntimeCommand, SessionId,
     auth::OAuthService,
-    config::{CliOverrides, ConfigLoader, ConfigPaths, EnvOverrides},
+    config::{ConfigLoader, ConfigPaths, EnvOverrides},
     runtime::{Runtime, RuntimeConfig, RuntimeOptions},
     sessions::SessionStore,
 };
@@ -16,7 +16,7 @@ fn main() -> std::process::ExitCode {
         let result = ConfigPaths::discover(cli.project.as_deref(), cli.config_dir.as_deref())
             .and_then(|paths| {
                 let env = EnvOverrides::from_process()?;
-                ConfigLoader::load(&paths, &env, &Default::default())
+                ConfigLoader::load(&paths, &env, &cli.overrides()?)
             });
         return match result {
             Ok(snapshot) if snapshot.unapplied_project.is_some() => {
@@ -105,7 +105,7 @@ fn run(cli: &Cli) -> Result<(), AppError> {
     }
     let paths = ConfigPaths::discover(cli.project.as_deref(), cli.config_dir.as_deref())?;
     let env = EnvOverrides::from_process()?;
-    let cli_overrides = CliOverrides::default();
+    let cli_overrides = cli.overrides()?;
     let snapshot = ConfigLoader::load(&paths, &env, &cli_overrides)?;
     logging::init_private_log(&paths.global)?;
     let ui_state = turbo_rig_tui::UiStateStore::new(&paths.global);

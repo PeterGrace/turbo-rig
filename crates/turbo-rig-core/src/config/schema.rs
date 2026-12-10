@@ -88,6 +88,37 @@ pub struct UiSettings {
     pub animation: Option<bool>,
 }
 
+/// Which tools the coding model is offered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSet {
+    /// Every built-in tool and every MCP tool (the default).
+    #[default]
+    All,
+    /// No tools at all: a plain chat.
+    None,
+}
+
+impl std::str::FromStr for ToolSet {
+    type Err = AppError;
+
+    fn from_str(value: &str) -> Result<Self, AppError> {
+        match value {
+            "all" => Ok(Self::All),
+            "none" => Ok(Self::None),
+            _ => Err(AppError::InvalidConfig("tools")),
+        }
+    }
+}
+
+/// Coding-agent settings (`[agent]` in `config.toml`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentSettings {
+    /// Tool set offered to the model; `None` keeps the lower layer's value.
+    pub tools: Option<ToolSet>,
+}
+
 /// Persisted permission configuration, not an authorization decision.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -208,6 +239,11 @@ pub struct SettingsPatch {
     /// Evaluator prompt contents, persisted as a separate file.
     #[serde(skip)]
     pub auto_prompt: Option<String>,
+    /// Coding-agent settings.
+    pub agent: Option<AgentSettings>,
+    /// Custom system prompt, loaded from `prompts/system.md`.
+    #[serde(skip)]
+    pub system_prompt: Option<String>,
 }
 
 /// Effective settings after trusted layering.
@@ -231,6 +267,10 @@ pub struct Settings {
     pub permissions: Permissions,
     /// Configured evaluator prompt, if present.
     pub auto_prompt: Option<String>,
+    /// Custom system prompt replacing the built-in coding-agent intro, if present.
+    pub system_prompt: Option<String>,
+    /// Tool set offered to the coding model.
+    pub tools: ToolSet,
 }
 
 #[derive(Default, Serialize, Deserialize)]

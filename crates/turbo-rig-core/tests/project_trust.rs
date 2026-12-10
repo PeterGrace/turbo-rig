@@ -16,6 +16,7 @@ proptest! {
             ("mcp.json", "{\"mcpServers\":{}}".to_string(), "{ \"mcpServers\":{} }".to_string()),
             ("permissions.toml", format!("# {seed}\n"), format!("# {seed}!\n")),
             ("prompts/auto-approval.md", seed.clone(), format!("{seed}!")),
+            ("prompts/system.md", seed.clone(), format!("{seed}!")),
         ] {
             let file = project.join(".turbo-rig").join(name);
             fs::write(&file, a).unwrap();

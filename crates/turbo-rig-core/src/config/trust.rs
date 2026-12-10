@@ -11,11 +11,12 @@ use sha2::{Digest, Sha256};
 use super::ConfigPaths;
 use crate::{AppError, Fingerprint, ProjectId};
 
-pub(crate) const FILES: [&str; 4] = [
+pub(crate) const FILES: [&str; 5] = [
     "config.toml",
     "mcp.json",
     "permissions.toml",
     "prompts/auto-approval.md",
+    "prompts/system.md",
 ];
 
 pub(crate) fn fingerprint(parts: &[(&str, Option<Vec<u8>>)]) -> Fingerprint {
@@ -39,8 +40,41 @@ type SettingsFiles = Vec<(&'static str, Option<Vec<u8>>)>;
 const CONFIG_MAX_BYTES: u64 = 1024 * 1024;
 const PROMPT_MAX_BYTES: u64 = 256 * 1024;
 
+/// Prompt files live under `prompts/` and share the prompt size limit.
+fn prompt_file(name: &str) -> Option<&str> {
+    name.strip_prefix("prompts/")
+}
+
+/// Read a prompt file named by `--system-prompt-file`, with the same checks as a settings
+/// file: regular file, no symlink, at most 256 KiB, UTF-8.
+///
+/// # Errors
+/// Returns an error for a missing, special, oversized or non-UTF-8 file.
+pub(crate) fn read_prompt_file(path: &Path) -> Result<String, AppError> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(AppError::InvalidConfig("system prompt file"))?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let directory = openat(
+        CWD,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| AppError::ConfigIo("open system prompt directory"))?;
+    let bytes = open_regular_at(&directory, name)?
+        .map(|file| bounded_read(file, PROMPT_MAX_BYTES))
+        .transpose()?
+        .ok_or(AppError::ConfigIo("system prompt file not found"))?;
+    String::from_utf8(bytes).map_err(|_| AppError::InvalidConfig("system prompt file"))
+}
+
 pub(crate) fn validate_size(name: &str, bytes: &[u8]) -> Result<(), AppError> {
-    let limit = if name == "prompts/auto-approval.md" {
+    let limit = if prompt_file(name).is_some() {
         PROMPT_MAX_BYTES
     } else {
         CONFIG_MAX_BYTES
@@ -132,9 +166,9 @@ pub(crate) fn read_files(root: &Path) -> Result<SettingsFiles, AppError> {
     FILES
         .iter()
         .map(|name| {
-            let bytes = if *name == "prompts/auto-approval.md" {
+            let bytes = if let Some(file) = prompt_file(name) {
                 match &prompts {
-                    Some(dir) => read_regular_at(dir, "auto-approval.md", PROMPT_MAX_BYTES)?,
+                    Some(dir) => read_regular_at(dir, file, PROMPT_MAX_BYTES)?,
                     None => None,
                 }
             } else {
